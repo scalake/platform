@@ -28,5 +28,3 @@ deno task deploy
 ```
 
 You need a Cloudflare account with the `scalake.com` zone, and to be logged in (`deno run -A npm:wrangler login`). Wrangler needs permission to edit DNS so Custom Domains can create records; if `scalake.com` does not resolve after deploy, refresh login or add the hostname under the Worker’s **Domains & Routes** in the Cloudflare dashboard.
-
-Preview URL (always available): https://scalake.authdog.workers.dev
