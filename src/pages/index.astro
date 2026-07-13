@@ -1,0 +1,1012 @@
+---
+const capabilities = [
+	{
+		index: '01',
+		title: 'Query the words',
+		copy: 'Filter by frontmatter, headings, links, code blocks, or full text. Markdown becomes structured without losing what makes it simple.',
+	},
+	{
+		index: '02',
+		title: 'Keep the files',
+		copy: 'Your lake stays plain Markdown in S3-compatible storage. No proprietary index, no migration, and no second source of truth.',
+	},
+	{
+		index: '03',
+		title: 'Scale the question',
+		copy: 'Run the same query over one folder or millions of documents. Scalake handles the scan, pruning, and parallel execution.',
+	},
+];
+
+const resultRows = [
+	{ path: 'research/iceberg.md', title: 'Open table formats', score: '0.98' },
+	{ path: 'notes/duckdb.md', title: 'Local analytics at scale', score: '0.94' },
+	{ path: 'docs/storage.md', title: 'The object store is the lake', score: '0.91' },
+];
+---
+
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width" />
+		<meta
+			name="description"
+			content="Scalake is one query language for large Markdown lakes."
+		/>
+		<meta name="theme-color" content="#f5f4ef" />
+		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+		<title>Scalake — Query your Markdown lake</title>
+	</head>
+	<body>
+		<header>
+			<a class="brand" href="/" aria-label="Scalake home">
+				<span class="brand-mark">S</span>
+				<span>scalake</span>
+			</a>
+			<nav aria-label="Primary navigation">
+				<a href="#language">Language</a>
+				<a href="#principles">Principles</a>
+			</nav>
+			<a class="header-cta" href="mailto:hello@scalake.com">Join the beta <span>↗</span></a>
+		</header>
+
+		<main>
+			<section class="hero">
+				<div class="hero-copy">
+					<p class="eyebrow"><span></span> Query engine for Markdown</p>
+					<h1>One language for<br />large <em>Markdown lakes.</em></h1>
+					<p class="hero-lead">
+						Turn millions of <code>.md</code> files into one queryable surface.
+						Ask in SQL. Keep everything open.
+					</p>
+					<div class="hero-actions">
+						<a class="button primary" href="mailto:hello@scalake.com">Start querying</a>
+						<a class="button secondary" href="#language">See the language ↓</a>
+					</div>
+				</div>
+
+				<div class="lake" aria-label="Markdown documents forming a queryable lake">
+					<div class="lake-label label-source">S3 / MARKDOWN</div>
+					<div class="lake-label label-scale">1,204,882 FILES</div>
+					<div class="document document-a">
+						<span>#</span><i></i><i></i><i></i>
+					</div>
+					<div class="document document-b">
+						<span>##</span><i></i><i></i><i></i>
+					</div>
+					<div class="document document-c">
+						<span>---</span><i></i><i></i><i></i>
+					</div>
+					<div class="document document-d">
+						<span>```</span><i></i><i></i><i></i>
+					</div>
+					<div class="document document-focus">
+						<div class="doc-meta">MARKDOWN / 0042</div>
+						<strong># The lake is the database</strong>
+						<i></i><i></i><i></i><i></i>
+						<small>status: published</small>
+					</div>
+					<div class="query-line"></div>
+					<div class="query-node">?</div>
+					<div class="lake-grid"></div>
+				</div>
+			</section>
+
+			<section class="statement" aria-label="Product statement">
+				<p>Markdown in.</p>
+				<span>→</span>
+				<p>SQL through.</p>
+				<span>→</span>
+				<p>Answers out.</p>
+			</section>
+
+			<section class="language" id="language">
+				<div class="section-intro">
+					<p class="section-label">THE LANGUAGE / 01</p>
+					<h2>Ask the lake<br />a precise question.</h2>
+					<p>
+						Files, frontmatter, and content are exposed as familiar columns.
+						One query works locally and at lake scale.
+					</p>
+				</div>
+
+				<div class="query-window">
+					<div class="query-bar">
+						<div class="window-dots"><i></i><i></i><i></i></div>
+						<span>query.sql</span>
+						<kbd>⌘ ↵</kbd>
+					</div>
+					<pre><code><span class="muted">-- Search every Markdown file in the lake</span>
+<span class="keyword">SELECT</span> path, title, score
+<span class="keyword">FROM</span> markdown(<span class="string">'s3://knowledge/**/*.md'</span>)
+<span class="keyword">WHERE</span> content <span class="operator">MATCHES</span> <span class="string">'open analytics'</span>
+<span class="keyword">ORDER BY</span> score <span class="keyword">DESC</span>
+<span class="keyword">LIMIT</span> 3;</code></pre>
+					<div class="result">
+						<div class="result-head">
+							<span>path</span><span>title</span><span>score</span>
+						</div>
+						{resultRows.map((row) => (
+							<div class="result-row">
+								<span>{row.path}</span><span>{row.title}</span><span>{row.score}</span>
+							</div>
+						))}
+					</div>
+					<div class="query-status">
+						<span><i></i> Query complete</span>
+						<span>1.2M files · 184ms</span>
+					</div>
+				</div>
+			</section>
+
+			<section class="scale-strip">
+				<div>
+					<strong>01</strong>
+					<span>query language</span>
+				</div>
+				<div>
+					<strong>∞</strong>
+					<span>Markdown files</span>
+				</div>
+				<div>
+					<strong>00</strong>
+					<span>format migrations</span>
+				</div>
+			</section>
+
+			<section class="principles" id="principles">
+				<div class="principles-heading">
+					<p class="section-label">PRINCIPLES / 02</p>
+					<h2>A lake should feel<br />like a folder.</h2>
+				</div>
+				<div class="capability-list">
+					{capabilities.map((capability) => (
+						<article>
+							<span>{capability.index}</span>
+							<h3>{capability.title}</h3>
+							<p>{capability.copy}</p>
+						</article>
+					))}
+				</div>
+			</section>
+
+			<section class="architecture">
+				<div class="architecture-copy">
+					<p class="section-label">THE STACK / 03</p>
+					<h2>Plain files.<br />Serious engine.</h2>
+					<p>
+						Scalake sits directly above your object store. DuckDB executes the
+						query. Iceberg keeps large collections organized. Markdown remains
+						the interface humans can read.
+					</p>
+				</div>
+				<div class="stack" aria-label="Scalake architecture">
+					<div class="stack-layer stack-query">
+						<span>01</span><strong>QUERY</strong><small>SQL</small>
+					</div>
+					<div class="stack-layer stack-engine">
+						<span>02</span><strong>SCALAKE</strong><small>DUCKDB + ICEBERG</small>
+					</div>
+					<div class="stack-layer stack-data">
+						<span>03</span><strong>MARKDOWN LAKE</strong><small>S3 + COMPATIBLE</small>
+					</div>
+				</div>
+			</section>
+
+			<section class="closing">
+				<p class="eyebrow"><span></span> Private beta</p>
+				<h2>Bring the lake.<br /><em>Ask anything.</em></h2>
+				<a class="button closing-button" href="mailto:hello@scalake.com">
+					Join the beta <span>↗</span>
+				</a>
+			</section>
+		</main>
+
+		<footer>
+			<a class="brand" href="/">
+				<span class="brand-mark">S</span>
+				<span>scalake</span>
+			</a>
+			<p>One query language for large Markdown lakes.</p>
+			<div>
+				<a href="mailto:hello@scalake.com">hello@scalake.com</a>
+				<span>© 2026</span>
+			</div>
+		</footer>
+	</body>
+</html>
+
+<style is:global>
+	@import url('https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@400;500;600&display=swap');
+
+	:root {
+		--paper: #f5f4ef;
+		--ink: #151613;
+		--muted: #73756e;
+		--line: #d5d4cd;
+		--blue: #5367ff;
+		--acid: #d7ff64;
+		--dark: #171916;
+		--mono: 'DM Mono', monospace;
+		--sans: 'Manrope', sans-serif;
+	}
+
+	* {
+		box-sizing: border-box;
+	}
+
+	html {
+		scroll-behavior: smooth;
+		background: var(--paper);
+	}
+
+	body {
+		margin: 0;
+		color: var(--ink);
+		background: var(--paper);
+		font-family: var(--sans);
+		-webkit-font-smoothing: antialiased;
+	}
+
+	a {
+		color: inherit;
+		text-decoration: none;
+	}
+
+	h1, h2, h3, p {
+		margin-top: 0;
+	}
+
+	header,
+	main > section,
+	footer {
+		max-width: 1280px;
+		margin: 0 auto;
+		padding-left: 5vw;
+		padding-right: 5vw;
+	}
+
+	header {
+		height: 88px;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		border-bottom: 1px solid var(--line);
+	}
+
+	.brand {
+		display: inline-flex;
+		align-items: center;
+		gap: 10px;
+		font-size: 19px;
+		font-weight: 600;
+		letter-spacing: -0.04em;
+	}
+
+	.brand-mark {
+		display: grid;
+		place-items: center;
+		width: 26px;
+		height: 26px;
+		background: var(--ink);
+		color: var(--paper);
+		font-family: var(--mono);
+		font-size: 12px;
+		font-weight: 500;
+	}
+
+	nav {
+		display: flex;
+		gap: 34px;
+		font-family: var(--mono);
+		font-size: 11px;
+		text-transform: uppercase;
+		letter-spacing: 0.06em;
+	}
+
+	nav a:hover,
+	.header-cta:hover {
+		color: var(--blue);
+	}
+
+	.header-cta {
+		font-family: var(--mono);
+		font-size: 11px;
+		text-transform: uppercase;
+	}
+
+	.header-cta span {
+		margin-left: 12px;
+	}
+
+	.hero {
+		min-height: 760px;
+		padding-top: 92px;
+		padding-bottom: 72px;
+		display: grid;
+		grid-template-columns: 53% 47%;
+		align-items: center;
+		gap: 2vw;
+	}
+
+	.eyebrow,
+	.section-label {
+		font-family: var(--mono);
+		font-size: 10px;
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+		color: var(--muted);
+	}
+
+	.eyebrow {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+	}
+
+	.eyebrow span {
+		width: 7px;
+		height: 7px;
+		background: var(--blue);
+	}
+
+	h1 {
+		margin: 38px 0 30px;
+		font-size: clamp(58px, 6.7vw, 96px);
+		line-height: 0.97;
+		font-weight: 500;
+		letter-spacing: -0.068em;
+	}
+
+	h1 em,
+	.closing h2 em {
+		font-family: Georgia, serif;
+		font-weight: 400;
+	}
+
+	.hero-lead {
+		max-width: 530px;
+		margin-bottom: 39px;
+		font-size: 17px;
+		line-height: 1.7;
+		color: var(--muted);
+	}
+
+	code {
+		font-family: var(--mono);
+	}
+
+	.hero-lead code {
+		padding: 2px 5px;
+		background: #e7e5de;
+		color: var(--ink);
+		font-size: 13px;
+	}
+
+	.hero-actions {
+		display: flex;
+		align-items: center;
+		gap: 12px;
+	}
+
+	.button {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		min-height: 48px;
+		padding: 0 22px;
+		font-family: var(--mono);
+		font-size: 11px;
+		text-transform: uppercase;
+		letter-spacing: 0.04em;
+		transition: transform 0.2s ease, background 0.2s ease;
+	}
+
+	.primary {
+		background: var(--ink);
+		color: var(--paper);
+	}
+
+	.primary:hover {
+		background: var(--blue);
+		transform: translateY(-2px);
+	}
+
+	.secondary {
+		border: 1px solid var(--line);
+	}
+
+	.secondary:hover {
+		border-color: var(--ink);
+	}
+
+	.lake {
+		position: relative;
+		height: 540px;
+		overflow: hidden;
+	}
+
+	.lake-grid {
+		position: absolute;
+		inset: 48px 0 15px;
+		background-image:
+			linear-gradient(rgba(21, 22, 19, 0.09) 1px, transparent 1px),
+			linear-gradient(90deg, rgba(21, 22, 19, 0.09) 1px, transparent 1px);
+		background-size: 32px 32px;
+		mask-image: linear-gradient(to bottom, transparent, black 20%, black 78%, transparent);
+		transform: perspective(600px) rotateX(56deg) scale(1.1);
+	}
+
+	.lake-label {
+		position: absolute;
+		z-index: 4;
+		font-family: var(--mono);
+		font-size: 8px;
+		letter-spacing: 0.08em;
+		color: var(--muted);
+	}
+
+	.label-source { left: 9%; top: 11%; }
+	.label-scale { right: 4%; bottom: 9%; }
+
+	.document {
+		position: absolute;
+		z-index: 2;
+		width: 126px;
+		height: 158px;
+		padding: 18px;
+		border: 1px solid var(--ink);
+		background: var(--paper);
+		box-shadow: 12px 12px 0 rgba(21, 22, 19, 0.09);
+		transform: rotate(-7deg);
+	}
+
+	.document span {
+		display: block;
+		margin-bottom: 22px;
+		font-family: var(--mono);
+		font-size: 14px;
+	}
+
+	.document i,
+	.document-focus i {
+		display: block;
+		height: 4px;
+		margin: 8px 0;
+		background: var(--line);
+	}
+
+	.document i:nth-of-type(2) { width: 72%; }
+	.document i:nth-of-type(3) { width: 88%; }
+
+	.document-a { left: 2%; top: 27%; }
+	.document-b { left: 23%; top: 10%; transform: rotate(5deg); }
+	.document-c { right: 1%; top: 17%; transform: rotate(8deg); }
+	.document-d { right: 6%; bottom: 8%; transform: rotate(-3deg); }
+
+	.document-focus {
+		position: absolute;
+		z-index: 5;
+		left: 32%;
+		top: 30%;
+		width: 228px;
+		height: 258px;
+		padding: 23px;
+		border: 1px solid var(--ink);
+		background: var(--acid);
+		box-shadow: 16px 16px 0 var(--ink);
+		transform: rotate(-1deg);
+	}
+
+	.doc-meta {
+		margin-bottom: 48px;
+		font-family: var(--mono);
+		font-size: 7px;
+		letter-spacing: 0.08em;
+	}
+
+	.document-focus strong {
+		display: block;
+		margin-bottom: 25px;
+		font-size: 16px;
+		line-height: 1.35;
+	}
+
+	.document-focus i {
+		height: 3px;
+		background: rgba(21, 22, 19, 0.28);
+	}
+
+	.document-focus i:nth-of-type(2) { width: 75%; }
+	.document-focus i:nth-of-type(4) { width: 58%; }
+
+	.document-focus small {
+		position: absolute;
+		left: 23px;
+		bottom: 20px;
+		font-family: var(--mono);
+		font-size: 8px;
+	}
+
+	.query-line {
+		position: absolute;
+		z-index: 6;
+		left: 22%;
+		right: 12%;
+		top: 56%;
+		height: 1px;
+		background: var(--blue);
+		transform: rotate(-12deg);
+		box-shadow: 0 0 14px rgba(83, 103, 255, 0.6);
+	}
+
+	.query-node {
+		position: absolute;
+		z-index: 7;
+		right: 8%;
+		top: 40%;
+		width: 44px;
+		height: 44px;
+		display: grid;
+		place-items: center;
+		background: var(--blue);
+		color: white;
+		font-family: var(--mono);
+		font-size: 16px;
+		box-shadow: 8px 8px 0 var(--ink);
+	}
+
+	.statement {
+		padding-top: 34px;
+		padding-bottom: 34px;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		border-top: 1px solid var(--line);
+		border-bottom: 1px solid var(--line);
+		font-family: var(--mono);
+		font-size: 11px;
+		text-transform: uppercase;
+		letter-spacing: 0.06em;
+	}
+
+	.statement p {
+		margin: 0;
+	}
+
+	.statement span {
+		color: var(--blue);
+	}
+
+	.language {
+		padding-top: 150px;
+		padding-bottom: 150px;
+		display: grid;
+		grid-template-columns: 34% 66%;
+		gap: 5vw;
+		align-items: start;
+	}
+
+	.section-intro h2,
+	.principles h2,
+	.architecture h2,
+	.closing h2 {
+		margin: 22px 0 26px;
+		font-size: clamp(40px, 4.8vw, 67px);
+		line-height: 1.04;
+		font-weight: 500;
+		letter-spacing: -0.055em;
+	}
+
+	.section-intro > p:last-child,
+	.architecture-copy > p:last-child {
+		font-size: 15px;
+		line-height: 1.7;
+		color: var(--muted);
+	}
+
+	.query-window {
+		border: 1px solid #30322e;
+		background: var(--dark);
+		color: #e8e9e4;
+		box-shadow: 18px 18px 0 #dcdad2;
+	}
+
+	.query-bar {
+		height: 46px;
+		padding: 0 16px;
+		display: grid;
+		grid-template-columns: 1fr auto 1fr;
+		align-items: center;
+		border-bottom: 1px solid #353733;
+		font-family: var(--mono);
+		font-size: 9px;
+		color: #858980;
+	}
+
+	.window-dots {
+		display: flex;
+		gap: 6px;
+	}
+
+	.window-dots i {
+		width: 7px;
+		height: 7px;
+		border-radius: 50%;
+		background: #454842;
+	}
+
+	.query-bar kbd {
+		justify-self: end;
+		padding: 4px 7px;
+		border: 1px solid #454842;
+		font-family: var(--mono);
+		font-size: 8px;
+	}
+
+	.query-window pre {
+		margin: 0;
+		padding: 28px 28px 30px;
+		overflow-x: auto;
+	}
+
+	.query-window code {
+		font-size: 12px;
+		line-height: 1.9;
+	}
+
+	.keyword { color: #d7ff64; }
+	.string { color: #a8b3ff; }
+	.operator { color: #f0ad79; }
+	.muted { color: #6f746c; }
+
+	.result {
+		border-top: 1px solid #353733;
+		font-family: var(--mono);
+		font-size: 9px;
+	}
+
+	.result-head,
+	.result-row {
+		display: grid;
+		grid-template-columns: 1.3fr 1.5fr 0.4fr;
+	}
+
+	.result-head {
+		color: #6f746c;
+	}
+
+	.result-head span,
+	.result-row span {
+		padding: 10px 14px;
+		border-right: 1px solid #353733;
+		border-bottom: 1px solid #353733;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+
+	.query-status {
+		padding: 11px 14px;
+		display: flex;
+		justify-content: space-between;
+		font-family: var(--mono);
+		font-size: 8px;
+		color: #7c8078;
+	}
+
+	.query-status span:first-child {
+		display: flex;
+		align-items: center;
+		gap: 7px;
+		color: var(--acid);
+	}
+
+	.query-status i {
+		width: 6px;
+		height: 6px;
+		border-radius: 50%;
+		background: var(--acid);
+	}
+
+	.scale-strip {
+		display: grid;
+		grid-template-columns: repeat(3, 1fr);
+		padding-top: 0;
+		padding-bottom: 0;
+		border: 1px solid var(--ink);
+	}
+
+	.scale-strip div {
+		min-height: 180px;
+		padding: 28px;
+		display: flex;
+		flex-direction: column;
+		justify-content: space-between;
+		border-right: 1px solid var(--ink);
+	}
+
+	.scale-strip div:last-child { border-right: 0; }
+
+	.scale-strip strong {
+		font-size: 58px;
+		font-weight: 500;
+		letter-spacing: -0.07em;
+	}
+
+	.scale-strip span {
+		font-family: var(--mono);
+		font-size: 9px;
+		text-transform: uppercase;
+		letter-spacing: 0.06em;
+	}
+
+	.principles {
+		padding-top: 150px;
+		padding-bottom: 150px;
+		display: grid;
+		grid-template-columns: 40% 60%;
+		gap: 5vw;
+	}
+
+	.capability-list {
+		border-top: 1px solid var(--ink);
+	}
+
+	.capability-list article {
+		padding: 30px 0;
+		display: grid;
+		grid-template-columns: 45px 1fr 1.5fr;
+		align-items: start;
+		gap: 18px;
+		border-bottom: 1px solid var(--line);
+	}
+
+	.capability-list article > span {
+		font-family: var(--mono);
+		font-size: 9px;
+		color: var(--blue);
+	}
+
+	.capability-list h3 {
+		margin: 0;
+		font-size: 17px;
+		font-weight: 600;
+	}
+
+	.capability-list p {
+		margin: 0;
+		font-size: 13px;
+		line-height: 1.7;
+		color: var(--muted);
+	}
+
+	.architecture {
+		padding-top: 120px;
+		padding-bottom: 120px;
+		display: grid;
+		grid-template-columns: 42% 58%;
+		align-items: center;
+		gap: 7vw;
+		background: var(--ink);
+		color: var(--paper);
+		max-width: 1280px;
+	}
+
+	.architecture .section-label,
+	.architecture-copy > p:last-child {
+		color: #9c9e96;
+	}
+
+	.stack {
+		position: relative;
+		min-height: 370px;
+	}
+
+	.stack-layer {
+		position: absolute;
+		left: 8%;
+		right: 0;
+		height: 118px;
+		padding: 18px 22px;
+		display: grid;
+		grid-template-columns: 1fr auto;
+		grid-template-rows: 1fr auto;
+		border: 1px solid var(--paper);
+		transform: skewY(-6deg);
+	}
+
+	.stack-layer span,
+	.stack-layer small {
+		font-family: var(--mono);
+		font-size: 8px;
+	}
+
+	.stack-layer strong {
+		align-self: end;
+		font-size: 16px;
+	}
+
+	.stack-layer small {
+		align-self: end;
+	}
+
+	.stack-query { top: 0; background: var(--paper); color: var(--ink); }
+	.stack-engine { top: 105px; left: 4%; background: var(--acid); color: var(--ink); }
+	.stack-data { top: 210px; left: 0; background: var(--blue); color: white; }
+
+	.closing {
+		padding-top: 150px;
+		padding-bottom: 160px;
+		text-align: center;
+	}
+
+	.closing .eyebrow {
+		justify-content: center;
+	}
+
+	.closing h2 {
+		margin-left: auto;
+		margin-right: auto;
+	}
+
+	.closing h2 em {
+		color: var(--blue);
+	}
+
+	.closing-button {
+		gap: 50px;
+		background: var(--blue);
+		color: white;
+	}
+
+	.closing-button:hover {
+		transform: translateY(-2px);
+	}
+
+	footer {
+		min-height: 180px;
+		padding-top: 42px;
+		padding-bottom: 34px;
+		display: grid;
+		grid-template-columns: 1fr 1fr 1fr;
+		align-items: start;
+		border-top: 1px solid var(--line);
+	}
+
+	footer > p {
+		font-size: 12px;
+		line-height: 1.6;
+		color: var(--muted);
+	}
+
+	footer > div {
+		display: flex;
+		justify-content: flex-end;
+		gap: 30px;
+		font-family: var(--mono);
+		font-size: 9px;
+		color: var(--muted);
+	}
+
+	footer a:hover {
+		color: var(--blue);
+	}
+
+	@media (max-width: 900px) {
+		nav { display: none; }
+
+		.hero {
+			grid-template-columns: 1fr;
+			padding-top: 70px;
+		}
+
+		.lake { margin-top: 60px; }
+
+		.language,
+		.principles,
+		.architecture {
+			grid-template-columns: 1fr;
+		}
+
+		.language,
+		.principles {
+			padding-top: 100px;
+			padding-bottom: 100px;
+		}
+
+		.section-intro,
+		.principles-heading,
+		.architecture-copy {
+			max-width: 560px;
+		}
+
+		.query-window { margin-top: 20px; }
+		.stack { margin-top: 25px; }
+	}
+
+	@media (max-width: 600px) {
+		header,
+		main > section,
+		footer {
+			padding-left: 20px;
+			padding-right: 20px;
+		}
+
+		header { height: 74px; }
+		.header-cta span { display: none; }
+
+		h1 { font-size: 15vw; }
+
+		.hero-actions {
+			align-items: flex-start;
+			flex-direction: column;
+		}
+
+		.lake {
+			height: 440px;
+			width: calc(100% + 40px);
+			margin-left: -20px;
+		}
+
+		.document { transform: scale(0.78) rotate(-7deg); }
+		.document-b { transform: scale(0.78) rotate(5deg); }
+		.document-c { transform: scale(0.78) rotate(8deg); }
+		.document-d { transform: scale(0.78) rotate(-3deg); }
+		.document-focus {
+			left: 25%;
+			top: 25%;
+			transform: scale(0.84);
+		}
+
+		.statement { font-size: 8px; }
+
+		.scale-strip { grid-template-columns: 1fr; }
+		.scale-strip div {
+			min-height: 130px;
+			border-right: 0;
+			border-bottom: 1px solid var(--ink);
+		}
+		.scale-strip div:last-child { border-bottom: 0; }
+
+		.query-window {
+			width: calc(100vw - 40px);
+			box-shadow: 8px 8px 0 #dcdad2;
+		}
+
+		.query-window pre { padding: 20px 16px; }
+		.query-window code { font-size: 10px; }
+		.result-head span,
+		.result-row span { padding: 8px; }
+
+		.capability-list article {
+			grid-template-columns: 32px 1fr;
+		}
+
+		.capability-list p {
+			grid-column: 2;
+		}
+
+		.architecture { padding-top: 90px; padding-bottom: 90px; }
+		.stack { min-height: 330px; }
+		.stack-layer { height: 105px; }
+		.stack-engine { top: 92px; }
+		.stack-data { top: 184px; }
+
+		.closing { padding-top: 100px; padding-bottom: 110px; }
+
+		footer {
+			grid-template-columns: 1fr;
+			gap: 28px;
+		}
+
+		footer > div { justify-content: flex-start; }
+	}
+
+	@media (prefers-reduced-motion: reduce) {
+		html { scroll-behavior: auto; }
+		*, *::before, *::after {
+			transition-duration: 0.01ms !important;
+		}
+	}
+</style>
