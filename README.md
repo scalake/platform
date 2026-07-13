@@ -1,6 +1,6 @@
 # Scalake
 
-Marketing site for Scalake — the AI database for large Markdown lakes.
+Marketing site for Scalake — the AI Knowledge Database.
 
 ## Setup
 

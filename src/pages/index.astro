@@ -24,7 +24,7 @@ const resultRows = [
 ];
 
 const featuredDocs = [
-	{ id: '0042', title: '# The AI database', status: 'published' },
+	{ id: '0042', title: '# The AI Knowledge Database', status: 'published' },
 	{ id: '0187', title: '# Query the folder as SQL', status: 'indexed' },
 	{ id: '0901', title: '# Keep the files plain', status: 'synced' },
 	{ id: '0314', title: '# Scale the question', status: 'scanned' },
@@ -38,11 +38,11 @@ const featuredDocs = [
 		<meta name="viewport" content="width=device-width" />
 		<meta
 			name="description"
-			content="Scalake is the AI database — one language for large Markdown lakes."
+			content="Scalake is the AI Knowledge Database for Markdown lakes."
 		/>
 		<meta name="theme-color" content="#f5f4ef" />
 		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-		<title>Scalake — The AI database</title>
+		<title>Scalake — The AI Knowledge Database</title>
 	</head>
 	<body>
 		<header>
@@ -60,10 +60,10 @@ const featuredDocs = [
 		<main>
 			<section class="hero">
 				<div class="hero-copy">
-					<p class="eyebrow"><span></span> The AI database</p>
-					<h1>One language for<br />large <em>Markdown lakes.</em></h1>
+					<p class="eyebrow"><span></span> Query engine for Markdown</p>
+					<h1>the AI Knowledge<br /><em>Database.</em></h1>
 					<p class="hero-lead">
-						Turn millions of <code>.md</code> files into one queryable surface.
+						Turn millions of text files into one queryable surface.
 						Ask in SQL. Keep everything open.
 					</p>
 					<div class="hero-actions">
@@ -107,19 +107,67 @@ const featuredDocs = [
 			</section>
 
 			<section class="statement" aria-label="Product statement" data-statement>
-				<div class="statement-steps">
-					<p data-step style="--i: 0">Markdown in.</p>
-					<span class="statement-link" aria-hidden="true" data-arrow style="--i: 1">
-						<i></i>
+				<ol class="statement-steps">
+					<li class="statement-step" data-step style="--i: 0">
+						<span class="step-index">01</span>
+						<span class="step-label">
+							Markdown in.
+							<svg class="step-draw" viewBox="0 0 120 12" preserveAspectRatio="none" aria-hidden="true">
+								<path d="M1 7
+									C 6 3, 9 10, 14 6
+									C 18 3, 19 9, 24 8
+									C 31 6, 33 2, 39 5
+									C 44 8, 48 11, 54 7
+									C 59 3, 63 9, 70 6
+									C 76 3, 78 10, 85 8
+									C 91 5, 95 2, 101 6
+									C 106 9, 111 4, 118 7" pathLength="1"></path>
+							</svg>
+						</span>
+					</li>
+					<li class="statement-sep" aria-hidden="true" data-sep style="--i: 1">
+						<span></span>
 						<em>→</em>
-					</span>
-					<p data-step style="--i: 2">SQL through.</p>
-					<span class="statement-link" aria-hidden="true" data-arrow style="--i: 3">
-						<i></i>
+					</li>
+					<li class="statement-step" data-step style="--i: 2">
+						<span class="step-index">02</span>
+						<span class="step-label">
+							SQL through.
+							<svg class="step-draw" viewBox="0 0 120 12" preserveAspectRatio="none" aria-hidden="true">
+								<path d="M2 6
+									C 5 10, 11 2, 17 7
+									C 21 11, 25 4, 29 5
+									C 35 7, 38 11, 44 6
+									C 49 2, 52 9, 58 8
+									C 65 6, 67 1, 73 5
+									C 78 9, 84 11, 90 6
+									C 95 2, 98 8, 105 7
+									C 110 5, 114 10, 119 6" pathLength="1"></path>
+							</svg>
+						</span>
+					</li>
+					<li class="statement-sep" aria-hidden="true" data-sep style="--i: 3">
+						<span></span>
 						<em>→</em>
-					</span>
-					<p data-step style="--i: 4">Answers out.</p>
-				</div>
+					</li>
+					<li class="statement-step" data-step style="--i: 4">
+						<span class="step-index">03</span>
+						<span class="step-label">
+							Answers out.
+							<svg class="step-draw" viewBox="0 0 120 12" preserveAspectRatio="none" aria-hidden="true">
+								<path d="M1 8
+									C 7 4, 10 11, 16 5
+									C 20 1, 23 9, 28 7
+									C 34 4, 40 11, 46 6
+									C 50 3, 53 10, 59 9
+									C 66 7, 69 2, 75 6
+									C 81 11, 86 3, 92 5
+									C 97 8, 102 11, 108 6
+									C 112 3, 116 9, 119 7" pathLength="1"></path>
+							</svg>
+						</span>
+					</li>
+				</ol>
 			</section>
 
 			<section class="language" id="language">
@@ -192,25 +240,59 @@ const featuredDocs = [
 				</div>
 			</section>
 
-			<section class="architecture">
-				<div class="architecture-copy">
-					<p class="section-label">THE STACK / 03</p>
-					<h2>Plain files.<br />Serious engine.</h2>
-					<p>
-						Scalake sits directly above your object store. DuckDB executes the
-						query. Iceberg keeps large collections organized. Markdown remains
-						the interface humans can read.
-					</p>
-				</div>
-				<div class="stack" aria-label="Scalake architecture">
-					<div class="stack-layer stack-query">
-						<span>01</span><strong>QUERY</strong><small>SQL</small>
-					</div>
-					<div class="stack-layer stack-engine">
-						<span>02</span><strong>SCALAKE</strong><small>DUCKDB + ICEBERG</small>
-					</div>
-					<div class="stack-layer stack-data">
-						<span>03</span><strong>MARKDOWN LAKE</strong><small>S3 + COMPATIBLE</small>
+			<section class="architecture" data-architecture>
+				<div class="architecture-pin" data-architecture-pin>
+					<div class="architecture-frame">
+						<div class="architecture-copy">
+							<p class="section-label">THE STACK / 03</p>
+							<h2>Plain files.<br />Serious engine.</h2>
+							<p>
+								Scalake sits directly above your object store. DuckDB executes the
+								query. Iceberg keeps large collections organized. Markdown remains
+								the interface humans can read.
+							</p>
+						</div>
+						<div class="stack" aria-label="Scalake architecture" data-stack>
+							<article class="stack-layer stack-query is-visible" data-card="0" data-depth="0.25">
+								<div class="tile-shine" aria-hidden="true"></div>
+								<div class="tile-grain" aria-hidden="true"></div>
+								<header class="tile-meta">
+									<span>01</span>
+									<em>LIVE</em>
+								</header>
+								<div class="tile-body">
+									<strong>QUERY</strong>
+									<small>SQL</small>
+								</div>
+								<div class="tile-lines" aria-hidden="true"><i></i><i></i><i></i></div>
+							</article>
+							<article class="stack-layer stack-engine" data-card="1" data-depth="0.55">
+								<div class="tile-shine" aria-hidden="true"></div>
+								<div class="tile-grain" aria-hidden="true"></div>
+								<header class="tile-meta">
+									<span>02</span>
+									<em>CORE</em>
+								</header>
+								<div class="tile-body">
+									<strong>SCALAKE</strong>
+									<small>DUCKDB + ICEBERG</small>
+								</div>
+								<div class="tile-lines" aria-hidden="true"><i></i><i></i><i></i></div>
+							</article>
+							<article class="stack-layer stack-data" data-card="2" data-depth="0.9">
+								<div class="tile-shine" aria-hidden="true"></div>
+								<div class="tile-grain" aria-hidden="true"></div>
+								<header class="tile-meta">
+									<span>03</span>
+									<em>STORE</em>
+								</header>
+								<div class="tile-body">
+									<strong>MARKDOWN LAKE</strong>
+									<small>S3 + COMPATIBLE</small>
+								</div>
+								<div class="tile-lines" aria-hidden="true"><i></i><i></i><i></i></div>
+							</article>
+						</div>
 					</div>
 				</div>
 			</section>
@@ -229,7 +311,7 @@ const featuredDocs = [
 				<span class="brand-mark">S</span>
 				<span>scalake</span>
 			</a>
-			<p>The AI database for large Markdown lakes.</p>
+			<p>The AI Knowledge Database.</p>
 			<div>
 				<a href="mailto:hello@scalake.com">hello@scalake.com</a>
 				<span>© 2026</span>
@@ -467,10 +549,22 @@ const featuredDocs = [
 		font-size: 8px;
 		letter-spacing: 0.08em;
 		color: var(--muted);
+		opacity: 0;
+		transform: translateY(6px);
+		animation: label-in 0.7s ease forwards;
 	}
 
-	.label-source { left: 9%; top: 11%; }
-	.label-scale { right: 4%; bottom: 9%; }
+	.label-source {
+		left: 9%;
+		top: 11%;
+		animation-delay: 0.35s;
+	}
+
+	.label-scale {
+		right: 4%;
+		bottom: 9%;
+		animation-delay: 0.55s;
+	}
 
 	.document {
 		position: absolute;
@@ -667,149 +761,177 @@ const featuredDocs = [
 
 	.statement {
 		position: relative;
-		padding-top: 42px;
-		padding-bottom: 42px;
+		padding-top: 56px;
+		padding-bottom: 60px;
 		border-top: 1px solid var(--line);
 		border-bottom: 1px solid var(--line);
-		font-family: var(--mono);
-		font-size: 12px;
-		text-transform: uppercase;
-		letter-spacing: 0.07em;
-		overflow: hidden;
-	}
-
-	.statement-track {
-		position: absolute;
-		left: 5vw;
-		right: 5vw;
-		top: 50%;
-		height: 2px;
-		transform: translateY(-50%);
-		pointer-events: none;
-	}
-
-	.statement-rail {
-		position: absolute;
-		inset: 0;
-		background: var(--line);
-	}
-
-	.statement-beam {
-		position: absolute;
-		top: 50%;
-		left: 0;
-		width: 28%;
-		height: 3px;
-		border-radius: 99px;
-		background: linear-gradient(90deg, transparent, var(--blue) 35%, var(--blue));
-		box-shadow: 0 0 16px rgba(83, 103, 255, 0.55);
-		transform: translate(-100%, -50%);
-		opacity: 0;
 	}
 
 	.statement-steps {
-		position: relative;
-		z-index: 1;
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 12px;
+		margin: 0;
+		padding: 0;
+		list-style: none;
+		display: grid;
+		grid-template-columns: minmax(140px, 1fr) auto minmax(140px, 1fr) auto minmax(140px, 1fr);
+		align-items: end;
+		gap: 18px;
 	}
 
-	.statement p {
-		margin: 0;
-		padding: 8px 12px;
-		color: var(--muted);
+	.statement-step {
+		position: relative;
+		display: grid;
+		gap: 10px;
+		color: var(--ink);
 		opacity: 0;
 		transform: translateY(12px);
-		background: var(--paper);
 		transition:
-			opacity 0.45s ease,
+			opacity 0.5s ease,
 			transform 0.55s cubic-bezier(0.22, 1, 0.36, 1),
-			color 0.25s ease,
-			box-shadow 0.25s ease;
+			color 0.3s ease;
 	}
 
-	.statement [data-arrow] {
-		display: grid;
-		place-items: center;
-		min-width: 34px;
-		height: 34px;
+	.step-index {
+		font-family: var(--mono);
+		font-size: 10px;
+		letter-spacing: 0.08em;
 		color: var(--blue);
-		background: var(--paper);
-		opacity: 0;
-		transform: scale(0.7);
-		font-size: 16px;
-		transition:
-			opacity 0.35s ease,
-			transform 0.45s cubic-bezier(0.22, 1, 0.36, 1),
-			background 0.25s ease,
-			color 0.25s ease,
-			box-shadow 0.25s ease;
 	}
 
-	.statement.is-inview p,
-	.statement.is-inview [data-arrow] {
+	.step-label {
+		position: relative;
+		display: inline-block;
+		width: fit-content;
+		padding-bottom: 10px;
+		font-family: var(--mono);
+		font-size: clamp(15px, 1.5vw, 18px);
+		font-weight: 500;
+		text-transform: uppercase;
+		letter-spacing: 0.06em;
+		line-height: 1.2;
+	}
+
+	.step-draw {
+		position: absolute;
+		left: 0;
+		right: 0;
+		bottom: 0;
+		width: 100%;
+		height: 10px;
+		overflow: visible;
+		pointer-events: none;
+		color: var(--blue);
+	}
+
+	.step-draw path {
+		fill: none;
+		stroke: currentColor;
+		stroke-width: 1.8;
+		stroke-linecap: round;
+		stroke-linejoin: round;
+		vector-effect: non-scaling-stroke;
+		stroke-dasharray: 1;
+		stroke-dashoffset: 1;
+		transition: stroke-dashoffset 0.9s cubic-bezier(0.4, 0, 0.2, 1);
+	}
+
+	.statement-sep {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		min-width: 72px;
+		padding-bottom: 10px;
+		opacity: 0;
+		transition: opacity 0.45s ease;
+	}
+
+	.statement-sep span {
+		flex: 1;
+		height: 1px;
+		background: var(--line);
+		transform: scaleX(0);
+		transform-origin: left center;
+		transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1), background 0.3s ease;
+	}
+
+	.statement-sep em {
+		font-family: var(--mono);
+		font-style: normal;
+		font-size: 18px;
+		color: var(--blue);
+		transform: translateX(-6px);
+		opacity: 0;
+		transition:
+			transform 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+			opacity 0.35s ease;
+	}
+
+	.statement.is-inview .statement-step,
+	.statement.is-inview .statement-sep {
 		opacity: 1;
 		transform: none;
+		transition-delay: calc(var(--i) * 100ms);
 	}
 
-	.statement.is-inview p:nth-child(1) { transition-delay: 0.05s; }
-	.statement.is-inview [data-arrow]:nth-child(2) { transition-delay: 0.18s; }
-	.statement.is-inview p:nth-child(3) { transition-delay: 0.32s; }
-	.statement.is-inview [data-arrow]:nth-child(4) { transition-delay: 0.46s; }
-	.statement.is-inview p:nth-child(5) { transition-delay: 0.6s; }
+	.statement.is-inview .statement-sep span {
+		transform: scaleX(1);
+		transition-delay: calc(var(--i) * 100ms);
+	}
 
-	.statement.is-flowing .statement-beam {
+	.statement.is-inview .statement-sep em {
 		opacity: 1;
-		animation: statement-beam 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+		transform: none;
+		transition-delay: calc(var(--i) * 100ms + 90ms);
 	}
 
-	.statement.is-flowing p {
-		opacity: 0.45;
-		color: var(--muted);
+	.statement.is-flowing .statement-step {
+		color: #9a9c94;
 	}
 
-	.statement.is-flowing p.is-lit {
-		opacity: 1;
-		color: var(--ink);
-		box-shadow: inset 0 -2px 0 var(--blue);
+	.statement.is-flowing .statement-step .step-index {
+		color: #b0b3aa;
 	}
 
-	.statement.is-flowing p.is-done {
-		opacity: 1;
+	.statement.is-flowing .statement-step.is-done,
+	.statement.is-flowing .statement-step.is-lit {
 		color: var(--ink);
 	}
 
-	.statement.is-flowing [data-arrow] {
-		opacity: 0.35;
-		color: #9aa3ff;
-	}
-
-	.statement.is-flowing [data-arrow].is-lit {
-		opacity: 1;
-		color: white;
-		background: var(--blue);
-		box-shadow: 6px 6px 0 var(--ink);
-		transform: translateX(2px) scale(1.08);
-	}
-
-	.statement.is-flowing [data-arrow].is-done {
-		opacity: 1;
+	.statement.is-flowing .statement-step.is-done .step-index,
+	.statement.is-flowing .statement-step.is-lit .step-index {
 		color: var(--blue);
 	}
 
-	@keyframes statement-beam {
-		0% {
-			transform: translate(-30%, -50%);
-			opacity: 0;
-		}
-		12% { opacity: 1; }
-		88% { opacity: 1; }
-		100% {
-			transform: translate(360%, -50%);
-			opacity: 0;
-		}
+	.statement.is-flowing .statement-step.is-lit .step-label {
+		color: var(--ink);
+	}
+
+	.statement.is-flowing .statement-step.is-lit .step-draw,
+	.statement.is-flowing .statement-step.is-done .step-draw {
+		color: var(--blue);
+	}
+
+	.statement.is-flowing .statement-step.is-done .step-draw {
+		color: var(--ink);
+	}
+
+	.statement.is-flowing .statement-step.is-lit .step-draw path,
+	.statement.is-flowing .statement-step.is-done .step-draw path {
+		stroke-dashoffset: 0;
+	}
+
+	.statement.is-flowing .statement-sep.is-lit span,
+	.statement.is-flowing .statement-sep.is-done span {
+		background: var(--ink);
+	}
+
+	.statement.is-flowing .statement-sep.is-lit em {
+		animation: arrow-nudge 0.65s ease;
+	}
+
+	@keyframes arrow-nudge {
+		0% { transform: translateX(-3px); }
+		55% { transform: translateX(4px); }
+		100% { transform: translateX(0); }
 	}
 
 	.language {
@@ -1016,15 +1138,30 @@ const featuredDocs = [
 	}
 
 	.architecture {
-		padding-top: 120px;
-		padding-bottom: 120px;
+		max-width: none;
+		width: 100%;
+		padding: 0;
+		background: var(--ink);
+		color: var(--paper);
+	}
+
+	.architecture-pin {
+		position: relative;
+		/* 100vh sticky + ~30vh scroll per card advance (x2) + hold */
+		height: 190vh;
+	}
+
+	.architecture-frame {
+		position: sticky;
+		top: 0;
+		min-height: 100vh;
+		max-width: 1280px;
+		margin: 0 auto;
+		padding: 0 5vw;
 		display: grid;
 		grid-template-columns: 42% 58%;
 		align-items: center;
 		gap: 7vw;
-		background: var(--ink);
-		color: var(--paper);
-		max-width: 1280px;
 	}
 
 	.architecture .section-label,
@@ -1032,42 +1169,165 @@ const featuredDocs = [
 		color: #9c9e96;
 	}
 
+	.architecture-copy {
+		will-change: transform;
+	}
+
 	.stack {
 		position: relative;
-		min-height: 370px;
+		min-height: 680px;
+		isolation: isolate;
 	}
 
 	.stack-layer {
 		position: absolute;
-		left: 8%;
+		left: var(--base-x, 8%);
+		top: var(--base-y, 0);
 		right: 0;
-		height: 118px;
-		padding: 18px 22px;
+		height: 240px;
+		padding: 24px 26px;
 		display: grid;
-		grid-template-columns: 1fr auto;
-		grid-template-rows: 1fr auto;
-		border: 1px solid var(--paper);
-		transform: skewY(-6deg);
+		grid-template-rows: auto 1fr auto;
+		border: 1px solid rgba(245, 244, 239, 0.55);
+		overflow: hidden;
+		transform: skewY(-6deg) translate3d(var(--px, 0px), calc(36px + var(--py, 0px)), 0);
+		opacity: 0;
+		pointer-events: none;
+		will-change: transform, opacity;
+		box-shadow:
+			0 18px 40px rgba(0, 0, 0, 0.28),
+			8px 12px 0 rgba(0, 0, 0, 0.18);
+		transition: opacity 0.45s ease;
 	}
 
-	.stack-layer span,
-	.stack-layer small {
+	.stack-layer.is-visible {
+		opacity: 1;
+		transform: skewY(-6deg) translate3d(var(--px, 0px), var(--py, 0px), 0);
+		pointer-events: auto;
+	}
+
+	.tile-shine,
+	.tile-grain {
+		position: absolute;
+		inset: 0;
+		pointer-events: none;
+	}
+
+	.tile-shine {
+		background:
+			linear-gradient(125deg, rgba(255, 255, 255, 0.34), transparent 42%),
+			linear-gradient(0deg, rgba(0, 0, 0, 0.08), transparent 45%);
+		mix-blend-mode: soft-light;
+	}
+
+	.tile-grain {
+		opacity: 0.18;
+		background-image:
+			linear-gradient(rgba(21, 22, 19, 0.08) 1px, transparent 1px),
+			linear-gradient(90deg, rgba(21, 22, 19, 0.08) 1px, transparent 1px);
+		background-size: 18px 18px;
+		mask-image: linear-gradient(to bottom, black, transparent 85%);
+	}
+
+	.tile-meta {
+		position: relative;
+		z-index: 1;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
 		font-family: var(--mono);
-		font-size: 8px;
+		font-size: 9px;
+		letter-spacing: 0.08em;
 	}
 
-	.stack-layer strong {
-		align-self: end;
-		font-size: 16px;
+	.tile-meta em {
+		font-style: normal;
+		padding: 3px 7px;
+		border: 1px solid currentColor;
+		opacity: 0.72;
 	}
 
-	.stack-layer small {
-		align-self: end;
+	.tile-body {
+		position: relative;
+		z-index: 1;
+		display: flex;
+		align-items: end;
+		justify-content: space-between;
+		gap: 12px;
 	}
 
-	.stack-query { top: 0; background: var(--paper); color: var(--ink); }
-	.stack-engine { top: 105px; left: 4%; background: var(--acid); color: var(--ink); }
-	.stack-data { top: 210px; left: 0; background: var(--blue); color: white; }
+	.tile-body strong {
+		font-size: clamp(20px, 2.2vw, 28px);
+		letter-spacing: -0.03em;
+		line-height: 1;
+	}
+
+	.tile-body small {
+		font-family: var(--mono);
+		font-size: 9px;
+		letter-spacing: 0.06em;
+		opacity: 0.72;
+		text-align: right;
+	}
+
+	.tile-lines {
+		position: relative;
+		z-index: 1;
+		display: grid;
+		gap: 5px;
+		margin-top: 10px;
+	}
+
+	.tile-lines i {
+		display: block;
+		height: 2px;
+		background: currentColor;
+		opacity: 0.18;
+	}
+
+	.tile-lines i:nth-child(1) { width: 72%; }
+	.tile-lines i:nth-child(2) { width: 54%; }
+	.tile-lines i:nth-child(3) { width: 63%; }
+
+	.stack-query {
+		--base-x: 10%;
+		--base-y: 0px;
+		z-index: 1;
+		background:
+			linear-gradient(160deg, #fbfaf6 0%, var(--paper) 55%, #e8e6de 100%);
+		color: var(--ink);
+	}
+
+	.stack-engine {
+		--base-x: 4%;
+		--base-y: 200px;
+		z-index: 2;
+		background:
+			linear-gradient(160deg, #eaff8f 0%, var(--acid) 50%, #c8ef4a 100%);
+		color: var(--ink);
+		border-color: rgba(21, 22, 19, 0.35);
+	}
+
+	.stack-data {
+		--base-x: 0%;
+		--base-y: 400px;
+		z-index: 3;
+		background:
+			linear-gradient(160deg, #7f8fff 0%, var(--blue) 48%, #3d52ef 100%);
+		color: white;
+		border-color: rgba(255, 255, 255, 0.35);
+	}
+
+	.stack-data .tile-grain {
+		background-image:
+			linear-gradient(rgba(255, 255, 255, 0.12) 1px, transparent 1px),
+			linear-gradient(90deg, rgba(255, 255, 255, 0.12) 1px, transparent 1px);
+	}
+
+	.stack-data .tile-shine {
+		mix-blend-mode: screen;
+		opacity: 0.55;
+	}
 
 	.closing {
 		padding-top: 150px;
@@ -1143,7 +1403,7 @@ const featuredDocs = [
 
 		.language,
 		.principles,
-		.architecture {
+		.architecture-frame {
 			grid-template-columns: 1fr;
 		}
 
@@ -1160,7 +1420,9 @@ const featuredDocs = [
 		}
 
 		.query-window { margin-top: 20px; }
-		.stack { margin-top: 25px; }
+		.architecture-pin { height: 190vh; }
+		.architecture-frame { padding-top: 72px; padding-bottom: 72px; }
+		.stack { margin-top: 25px; min-height: 580px; }
 	}
 
 	@media (max-width: 600px) {
@@ -1224,21 +1486,23 @@ const featuredDocs = [
 			50% { transform: scale(0.78) rotate(-5deg) translateY(-11px); }
 		}
 
-		.statement { font-size: 9px; }
-
-		.statement-track {
-			left: 20px;
-			right: 20px;
+		.statement-steps {
+			grid-template-columns: 1fr;
+			gap: 22px;
 		}
 
-		.statement [data-arrow] {
-			min-width: 26px;
-			height: 26px;
-			font-size: 13px;
+		.statement-sep {
+			min-width: 0;
+			padding-bottom: 0;
+			justify-content: flex-start;
 		}
 
-		.statement p {
-			padding: 6px 4px;
+		.statement-sep span {
+			max-width: 48px;
+		}
+
+		.step-draw {
+			height: 9px;
 		}
 
 		.scale-strip { grid-template-columns: 1fr; }
@@ -1267,11 +1531,18 @@ const featuredDocs = [
 			grid-column: 2;
 		}
 
-		.architecture { padding-top: 90px; padding-bottom: 90px; }
-		.stack { min-height: 330px; }
-		.stack-layer { height: 105px; }
-		.stack-engine { top: 92px; }
-		.stack-data { top: 184px; }
+		.architecture-pin { height: 180vh; }
+		.architecture-frame {
+			padding-left: 20px;
+			padding-right: 20px;
+			padding-top: 56px;
+			padding-bottom: 56px;
+		}
+		.stack { min-height: 520px; }
+		.stack-layer { height: 196px; }
+		.stack-engine { --base-y: 160px; }
+		.stack-data { --base-y: 320px; }
+		.tile-body strong { font-size: 18px; }
 
 		.closing { padding-top: 100px; padding-bottom: 110px; }
 
@@ -1305,18 +1576,27 @@ const featuredDocs = [
 			transform: rotate(-1deg);
 		}
 
-		.statement p,
-		.statement [data-arrow] {
+		.statement-step,
+		.statement-sep,
+		.statement-sep em {
 			opacity: 1;
 			transform: none;
 			color: inherit;
-			box-shadow: none;
-			background: transparent;
 		}
 
-		.statement [data-arrow] { color: var(--blue); }
+		.statement-sep span {
+			transform: scaleX(1);
+			background: var(--line);
+		}
 
-		.statement-beam { display: none; }
+		.step-draw path {
+			stroke-dashoffset: 0;
+		}
+
+		.stack-layer {
+			opacity: 1;
+			transform: skewY(-6deg);
+		}
 	}
 </style>
 
@@ -1354,7 +1634,7 @@ const featuredDocs = [
 
 	const statement = document.querySelector('[data-statement]');
 	if (statement instanceof HTMLElement) {
-		const steps = [...statement.querySelectorAll('[data-step], [data-arrow]')];
+		const steps = [...statement.querySelectorAll('[data-step], [data-sep]')];
 
 		const paintFlow = (activeIndex) => {
 			steps.forEach((el, i) => {
@@ -1376,19 +1656,22 @@ const featuredDocs = [
 
 				const tick = () => {
 					if (lit >= steps.length) {
-						paintFlow(-1);
-						lit = 0;
-						window.setTimeout(tick, 650);
+						paintFlow(steps.length);
+						window.setTimeout(() => {
+							paintFlow(-1);
+							lit = 0;
+							window.setTimeout(tick, 500);
+						}, 1000);
 						return;
 					}
 
 					paintFlow(lit);
 					lit += 1;
-					window.setTimeout(tick, 700);
+					window.setTimeout(tick, 820);
 				};
 
 				tick();
-			}, 700);
+			}, 480);
 		};
 
 		if (reduceMotion) {
@@ -1406,6 +1689,75 @@ const featuredDocs = [
 			observer.observe(statement);
 		} else {
 			reveal();
+		}
+	}
+
+	const architecture = document.querySelector('[data-architecture]');
+	const architecturePin = document.querySelector('[data-architecture-pin]');
+	const stack = document.querySelector('[data-stack]');
+	if (
+		architecture instanceof HTMLElement &&
+		architecturePin instanceof HTMLElement &&
+		stack instanceof HTMLElement
+	) {
+		const layers = [...stack.querySelectorAll('.stack-layer')];
+		const copy = architecture.querySelector('.architecture-copy');
+		const CARD_STEP = 0.3; // 30% of viewport scroll advances one card
+		let raf = 0;
+
+		const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+
+		const paint = () => {
+			raf = 0;
+			const rect = architecturePin.getBoundingClientRect();
+			const viewH = window.innerHeight || 1;
+			const scrollable = Math.max(1, architecturePin.offsetHeight - viewH);
+			const scrolled = clamp(-rect.top, 0, scrollable);
+			const progress = scrolled / scrollable;
+			const stepPx = viewH * CARD_STEP;
+
+			// Query → Scalake (keeps Query) → Markdown Lake
+			// One card advance per 30% of viewport scrolled while pinned
+			const visibleCount = reduceMotion
+				? layers.length
+				: Math.min(layers.length, Math.floor(scrolled / stepPx) + 1);
+
+			layers.forEach((layer, index) => {
+				if (!(layer instanceof HTMLElement)) return;
+				const visible = index < visibleCount;
+				const depth = Number(layer.dataset.depth || 0.4);
+				const shift = progress - 0.5;
+				const px = reduceMotion ? 0 : shift * depth * 36;
+				const py = reduceMotion ? 0 : shift * depth * -64;
+
+				layer.classList.toggle('is-visible', visible);
+				layer.setAttribute('aria-hidden', visible ? 'false' : 'true');
+				layer.style.setProperty('--px', `${px.toFixed(2)}px`);
+				layer.style.setProperty('--py', `${py.toFixed(2)}px`);
+			});
+
+			if (copy instanceof HTMLElement && !reduceMotion) {
+				copy.style.transform = `translate3d(0, ${(progress * -18).toFixed(2)}px, 0)`;
+			}
+		};
+
+		const requestPaint = () => {
+			if (raf) return;
+			raf = window.requestAnimationFrame(paint);
+		};
+
+		if (reduceMotion) {
+			layers.forEach((layer) => {
+				if (!(layer instanceof HTMLElement)) return;
+				layer.classList.add('is-visible');
+				layer.setAttribute('aria-hidden', 'false');
+				layer.style.setProperty('--px', '0px');
+				layer.style.setProperty('--py', '0px');
+			});
+		} else {
+			window.addEventListener('scroll', requestPaint, { passive: true });
+			window.addEventListener('resize', requestPaint);
+			requestPaint();
 		}
 	}
 </script>
