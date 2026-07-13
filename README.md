@@ -1,43 +1,32 @@
-# Astro Starter Kit: Minimal
+# Scalake
+
+Marketing site for Scalake — the AI database for large Markdown lakes.
+
+## Setup
+
+Requires [Deno](https://deno.com/).
 
 ```sh
-npm create astro@latest -- --template minimal
+deno install
 ```
 
-> 🧑‍🚀 **Seasoned astronaut?** Delete this file. Have fun!
+## Commands
 
-## 🚀 Project Structure
+| Command            | Action                                      |
+| :----------------- | :------------------------------------------ |
+| `deno task dev`    | Start local dev server at `localhost:4321`  |
+| `deno task build`  | Build production site to `./dist/`          |
+| `deno task preview`| Preview the production build locally        |
+| `deno task deploy` | Build and deploy to Cloudflare (scalake.com)|
 
-Inside of your Astro project, you'll see the following folders and files:
+## Deploy
 
-```text
-/
-├── public/
-├── src/
-│   └── pages/
-│       └── index.astro
-└── package.json
+The site is a static Astro build published to Cloudflare Workers via Wrangler, on `scalake.com` and `www.scalake.com`.
+
+```sh
+deno task deploy
 ```
 
-Astro looks for `.astro` or `.md` files in the `src/pages/` directory. Each page is exposed as a route based on its file name.
+You need a Cloudflare account with the `scalake.com` zone, and to be logged in (`deno run -A npm:wrangler login`). Wrangler needs permission to edit DNS so Custom Domains can create records; if `scalake.com` does not resolve after deploy, refresh login or add the hostname under the Worker’s **Domains & Routes** in the Cloudflare dashboard.
 
-There's nothing special about `src/components/`, but that's where we like to put any Astro/React/Vue/Svelte/Preact components.
-
-Any static assets, like images, can be placed in the `public/` directory.
-
-## 🧞 Commands
-
-All commands are run from the root of the project, from a terminal:
-
-| Command                   | Action                                           |
-| :------------------------ | :----------------------------------------------- |
-| `npm install`             | Installs dependencies                            |
-| `npm run dev`             | Starts local dev server at `localhost:4321`      |
-| `npm run build`           | Build your production site to `./dist/`          |
-| `npm run preview`         | Preview your build locally, before deploying     |
-| `npm run astro ...`       | Run CLI commands like `astro add`, `astro check` |
-| `npm run astro -- --help` | Get help using the Astro CLI                     |
-
-## 👀 Want to learn more?
-
-Feel free to check [our documentation](https://docs.astro.build) or jump into our [Discord server](https://astro.build/chat).
+Preview URL (always available): https://scalake.authdog.workers.dev

@@ -22,6 +22,13 @@ const resultRows = [
 	{ path: 'notes/duckdb.md', title: 'Local analytics at scale', score: '0.94' },
 	{ path: 'docs/storage.md', title: 'The object store is the lake', score: '0.91' },
 ];
+
+const featuredDocs = [
+	{ id: '0042', title: '# The AI database', status: 'published' },
+	{ id: '0187', title: '# Query the folder as SQL', status: 'indexed' },
+	{ id: '0901', title: '# Keep the files plain', status: 'synced' },
+	{ id: '0314', title: '# Scale the question', status: 'scanned' },
+];
 ---
 
 <!doctype html>
@@ -31,11 +38,11 @@ const resultRows = [
 		<meta name="viewport" content="width=device-width" />
 		<meta
 			name="description"
-			content="Scalake is one query language for large Markdown lakes."
+			content="Scalake is the AI database — one language for large Markdown lakes."
 		/>
 		<meta name="theme-color" content="#f5f4ef" />
 		<link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-		<title>Scalake — Query your Markdown lake</title>
+		<title>Scalake — The AI database</title>
 	</head>
 	<body>
 		<header>
@@ -53,7 +60,7 @@ const resultRows = [
 		<main>
 			<section class="hero">
 				<div class="hero-copy">
-					<p class="eyebrow"><span></span> Query engine for Markdown</p>
+					<p class="eyebrow"><span></span> The AI database</p>
 					<h1>One language for<br />large <em>Markdown lakes.</em></h1>
 					<p class="hero-lead">
 						Turn millions of <code>.md</code> files into one queryable surface.
@@ -80,24 +87,39 @@ const resultRows = [
 					<div class="document document-d">
 						<span>```</span><i></i><i></i><i></i>
 					</div>
-					<div class="document document-focus">
-						<div class="doc-meta">MARKDOWN / 0042</div>
-						<strong># The lake is the database</strong>
-						<i></i><i></i><i></i><i></i>
-						<small>status: published</small>
+					<div class="carousel" data-carousel>
+						{featuredDocs.map((doc, index) => (
+							<article
+								class:list={['document', 'document-focus', { 'is-active': index === 0 }]}
+								data-slide
+								aria-hidden={index === 0 ? 'false' : 'true'}
+							>
+								<div class="doc-meta">MARKDOWN / {doc.id}</div>
+								<strong>{doc.title}</strong>
+								<i></i><i></i><i></i><i></i>
+								<small>status: {doc.status}</small>
+							</article>
+						))}
 					</div>
-					<div class="query-line"></div>
 					<div class="query-node">?</div>
 					<div class="lake-grid"></div>
 				</div>
 			</section>
 
-			<section class="statement" aria-label="Product statement">
-				<p>Markdown in.</p>
-				<span>→</span>
-				<p>SQL through.</p>
-				<span>→</span>
-				<p>Answers out.</p>
+			<section class="statement" aria-label="Product statement" data-statement>
+				<div class="statement-steps">
+					<p data-step style="--i: 0">Markdown in.</p>
+					<span class="statement-link" aria-hidden="true" data-arrow style="--i: 1">
+						<i></i>
+						<em>→</em>
+					</span>
+					<p data-step style="--i: 2">SQL through.</p>
+					<span class="statement-link" aria-hidden="true" data-arrow style="--i: 3">
+						<i></i>
+						<em>→</em>
+					</span>
+					<p data-step style="--i: 4">Answers out.</p>
+				</div>
 			</section>
 
 			<section class="language" id="language">
@@ -207,7 +229,7 @@ const resultRows = [
 				<span class="brand-mark">S</span>
 				<span>scalake</span>
 			</a>
-			<p>One query language for large Markdown lakes.</p>
+			<p>The AI database for large Markdown lakes.</p>
 			<div>
 				<a href="mailto:hello@scalake.com">hello@scalake.com</a>
 				<span>© 2026</span>
@@ -320,9 +342,9 @@ const resultRows = [
 	}
 
 	.hero {
-		min-height: 760px;
-		padding-top: 92px;
-		padding-bottom: 72px;
+		min-height: 0;
+		padding-top: 48px;
+		padding-bottom: 40px;
 		display: grid;
 		grid-template-columns: 53% 47%;
 		align-items: center;
@@ -351,8 +373,8 @@ const resultRows = [
 	}
 
 	h1 {
-		margin: 38px 0 30px;
-		font-size: clamp(58px, 6.7vw, 96px);
+		margin: 22px 0 20px;
+		font-size: clamp(48px, 5.6vw, 80px);
 		line-height: 0.97;
 		font-weight: 500;
 		letter-spacing: -0.068em;
@@ -366,7 +388,7 @@ const resultRows = [
 
 	.hero-lead {
 		max-width: 530px;
-		margin-bottom: 39px;
+		margin-bottom: 28px;
 		font-size: 17px;
 		line-height: 1.7;
 		color: var(--muted);
@@ -422,19 +444,20 @@ const resultRows = [
 
 	.lake {
 		position: relative;
-		height: 540px;
+		height: 420px;
 		overflow: hidden;
 	}
 
 	.lake-grid {
 		position: absolute;
-		inset: 48px 0 15px;
+		inset: 36px 0 10px;
 		background-image:
 			linear-gradient(rgba(21, 22, 19, 0.09) 1px, transparent 1px),
 			linear-gradient(90deg, rgba(21, 22, 19, 0.09) 1px, transparent 1px);
 		background-size: 32px 32px;
 		mask-image: linear-gradient(to bottom, transparent, black 20%, black 78%, transparent);
 		transform: perspective(600px) rotateX(56deg) scale(1.1);
+		animation: grid-drift 18s linear infinite;
 	}
 
 	.lake-label {
@@ -458,7 +481,7 @@ const resultRows = [
 		border: 1px solid var(--ink);
 		background: var(--paper);
 		box-shadow: 12px 12px 0 rgba(21, 22, 19, 0.09);
-		transform: rotate(-7deg);
+		will-change: transform;
 	}
 
 	.document span {
@@ -479,27 +502,90 @@ const resultRows = [
 	.document i:nth-of-type(2) { width: 72%; }
 	.document i:nth-of-type(3) { width: 88%; }
 
-	.document-a { left: 2%; top: 27%; }
-	.document-b { left: 23%; top: 10%; transform: rotate(5deg); }
-	.document-c { right: 1%; top: 17%; transform: rotate(8deg); }
-	.document-d { right: 6%; bottom: 8%; transform: rotate(-3deg); }
+	.document-a {
+		left: 2%;
+		top: 24%;
+		animation: float-a 7.5s ease-in-out infinite;
+	}
+
+	.document-b {
+		left: 23%;
+		top: 8%;
+		animation: float-b 8.5s ease-in-out infinite;
+	}
+
+	.document-c {
+		right: 1%;
+		top: 14%;
+		animation: float-c 9s ease-in-out infinite;
+	}
+
+	.document-d {
+		right: 6%;
+		bottom: 6%;
+		animation: float-d 7s ease-in-out infinite;
+	}
+
+	.carousel {
+		position: absolute;
+		left: 28%;
+		top: 18%;
+		width: 250px;
+		height: 280px;
+		z-index: 5;
+		perspective: 900px;
+	}
 
 	.document-focus {
 		position: absolute;
-		z-index: 5;
-		left: 32%;
-		top: 30%;
-		width: 228px;
-		height: 258px;
+		inset: 0;
+		width: 210px;
+		height: 238px;
+		margin: auto;
 		padding: 23px;
 		border: 1px solid var(--ink);
+		background: var(--paper);
+		box-shadow: 10px 10px 0 rgba(21, 22, 19, 0.08);
+		color: var(--ink);
+		opacity: 0;
+		pointer-events: none;
+		transform: translateX(72px) rotate(8deg) scale(0.78);
+		transform-origin: center center;
+		transition:
+			transform 0.85s cubic-bezier(0.22, 1, 0.36, 1),
+			opacity 0.55s ease,
+			background 0.55s ease,
+			box-shadow 0.55s ease,
+			filter 0.55s ease;
+		filter: saturate(0.85);
+	}
+
+	.document-focus.is-prev {
+		opacity: 0.55;
+		z-index: 4;
+		pointer-events: none;
+		transform: translateX(-78px) rotate(-10deg) scale(0.8);
+		filter: saturate(0.7);
+	}
+
+	.document-focus.is-active {
+		opacity: 1;
+		z-index: 6;
+		pointer-events: auto;
 		background: var(--acid);
 		box-shadow: 16px 16px 0 var(--ink);
-		transform: rotate(-1deg);
+		transform: translateX(0) rotate(-1deg) scale(1);
+		filter: none;
+	}
+
+	.document-focus.is-next {
+		opacity: 0.7;
+		z-index: 5;
+		transform: translateX(64px) rotate(7deg) scale(0.84);
 	}
 
 	.doc-meta {
-		margin-bottom: 48px;
+		margin-bottom: 40px;
 		font-family: var(--mono);
 		font-size: 7px;
 		letter-spacing: 0.08em;
@@ -517,6 +603,10 @@ const resultRows = [
 		background: rgba(21, 22, 19, 0.28);
 	}
 
+	.document-focus:not(.is-active) i {
+		background: var(--line);
+	}
+
 	.document-focus i:nth-of-type(2) { width: 75%; }
 	.document-focus i:nth-of-type(4) { width: 58%; }
 
@@ -528,23 +618,11 @@ const resultRows = [
 		font-size: 8px;
 	}
 
-	.query-line {
-		position: absolute;
-		z-index: 6;
-		left: 22%;
-		right: 12%;
-		top: 56%;
-		height: 1px;
-		background: var(--blue);
-		transform: rotate(-12deg);
-		box-shadow: 0 0 14px rgba(83, 103, 255, 0.6);
-	}
-
 	.query-node {
 		position: absolute;
 		z-index: 7;
 		right: 8%;
-		top: 40%;
+		top: 36%;
 		width: 44px;
 		height: 44px;
 		display: grid;
@@ -554,28 +632,184 @@ const resultRows = [
 		font-family: var(--mono);
 		font-size: 16px;
 		box-shadow: 8px 8px 0 var(--ink);
+		animation: node-pulse 3.8s ease-in-out infinite;
+	}
+
+	@keyframes float-a {
+		0%, 100% { transform: rotate(-7deg) translateY(0); }
+		50% { transform: rotate(-5deg) translateY(-14px); }
+	}
+
+	@keyframes float-b {
+		0%, 100% { transform: rotate(5deg) translateY(0); }
+		50% { transform: rotate(7deg) translateY(-18px); }
+	}
+
+	@keyframes float-c {
+		0%, 100% { transform: rotate(8deg) translateY(0); }
+		50% { transform: rotate(6deg) translateY(-12px); }
+	}
+
+	@keyframes float-d {
+		0%, 100% { transform: rotate(-3deg) translateY(0); }
+		50% { transform: rotate(-5deg) translateY(-16px); }
+	}
+
+	@keyframes node-pulse {
+		0%, 100% { transform: translateY(0) scale(1); }
+		50% { transform: translateY(-6px) scale(1.06); }
+	}
+
+	@keyframes grid-drift {
+		0% { background-position: 0 0, 0 0; }
+		100% { background-position: 0 64px, 32px 0; }
 	}
 
 	.statement {
-		padding-top: 34px;
-		padding-bottom: 34px;
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
+		position: relative;
+		padding-top: 42px;
+		padding-bottom: 42px;
 		border-top: 1px solid var(--line);
 		border-bottom: 1px solid var(--line);
 		font-family: var(--mono);
-		font-size: 11px;
+		font-size: 12px;
 		text-transform: uppercase;
-		letter-spacing: 0.06em;
+		letter-spacing: 0.07em;
+		overflow: hidden;
+	}
+
+	.statement-track {
+		position: absolute;
+		left: 5vw;
+		right: 5vw;
+		top: 50%;
+		height: 2px;
+		transform: translateY(-50%);
+		pointer-events: none;
+	}
+
+	.statement-rail {
+		position: absolute;
+		inset: 0;
+		background: var(--line);
+	}
+
+	.statement-beam {
+		position: absolute;
+		top: 50%;
+		left: 0;
+		width: 28%;
+		height: 3px;
+		border-radius: 99px;
+		background: linear-gradient(90deg, transparent, var(--blue) 35%, var(--blue));
+		box-shadow: 0 0 16px rgba(83, 103, 255, 0.55);
+		transform: translate(-100%, -50%);
+		opacity: 0;
+	}
+
+	.statement-steps {
+		position: relative;
+		z-index: 1;
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: 12px;
 	}
 
 	.statement p {
 		margin: 0;
+		padding: 8px 12px;
+		color: var(--muted);
+		opacity: 0;
+		transform: translateY(12px);
+		background: var(--paper);
+		transition:
+			opacity 0.45s ease,
+			transform 0.55s cubic-bezier(0.22, 1, 0.36, 1),
+			color 0.25s ease,
+			box-shadow 0.25s ease;
 	}
 
-	.statement span {
+	.statement [data-arrow] {
+		display: grid;
+		place-items: center;
+		min-width: 34px;
+		height: 34px;
 		color: var(--blue);
+		background: var(--paper);
+		opacity: 0;
+		transform: scale(0.7);
+		font-size: 16px;
+		transition:
+			opacity 0.35s ease,
+			transform 0.45s cubic-bezier(0.22, 1, 0.36, 1),
+			background 0.25s ease,
+			color 0.25s ease,
+			box-shadow 0.25s ease;
+	}
+
+	.statement.is-inview p,
+	.statement.is-inview [data-arrow] {
+		opacity: 1;
+		transform: none;
+	}
+
+	.statement.is-inview p:nth-child(1) { transition-delay: 0.05s; }
+	.statement.is-inview [data-arrow]:nth-child(2) { transition-delay: 0.18s; }
+	.statement.is-inview p:nth-child(3) { transition-delay: 0.32s; }
+	.statement.is-inview [data-arrow]:nth-child(4) { transition-delay: 0.46s; }
+	.statement.is-inview p:nth-child(5) { transition-delay: 0.6s; }
+
+	.statement.is-flowing .statement-beam {
+		opacity: 1;
+		animation: statement-beam 2.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+	}
+
+	.statement.is-flowing p {
+		opacity: 0.45;
+		color: var(--muted);
+	}
+
+	.statement.is-flowing p.is-lit {
+		opacity: 1;
+		color: var(--ink);
+		box-shadow: inset 0 -2px 0 var(--blue);
+	}
+
+	.statement.is-flowing p.is-done {
+		opacity: 1;
+		color: var(--ink);
+	}
+
+	.statement.is-flowing [data-arrow] {
+		opacity: 0.35;
+		color: #9aa3ff;
+	}
+
+	.statement.is-flowing [data-arrow].is-lit {
+		opacity: 1;
+		color: white;
+		background: var(--blue);
+		box-shadow: 6px 6px 0 var(--ink);
+		transform: translateX(2px) scale(1.08);
+	}
+
+	.statement.is-flowing [data-arrow].is-done {
+		opacity: 1;
+		color: var(--blue);
+	}
+
+	@keyframes statement-beam {
+		0% {
+			transform: translate(-30%, -50%);
+			opacity: 0;
+		}
+		12% { opacity: 1; }
+		88% { opacity: 1; }
+		100% {
+			transform: translate(360%, -50%);
+			opacity: 0;
+		}
 	}
 
 	.language {
@@ -898,10 +1132,14 @@ const resultRows = [
 
 		.hero {
 			grid-template-columns: 1fr;
-			padding-top: 70px;
+			padding-top: 40px;
+			padding-bottom: 28px;
 		}
 
-		.lake { margin-top: 60px; }
+		.lake {
+			height: 380px;
+			margin-top: 28px;
+		}
 
 		.language,
 		.principles,
@@ -944,22 +1182,64 @@ const resultRows = [
 		}
 
 		.lake {
-			height: 440px;
+			height: 360px;
 			width: calc(100% + 40px);
 			margin-left: -20px;
 		}
 
-		.document { transform: scale(0.78) rotate(-7deg); }
-		.document-b { transform: scale(0.78) rotate(5deg); }
-		.document-c { transform: scale(0.78) rotate(8deg); }
-		.document-d { transform: scale(0.78) rotate(-3deg); }
-		.document-focus {
-			left: 25%;
-			top: 25%;
-			transform: scale(0.84);
+		.document-a { animation-name: float-a-sm; }
+		.document-b { animation-name: float-b-sm; }
+		.document-c { animation-name: float-c-sm; }
+		.document-d { animation-name: float-d-sm; }
+
+		.carousel {
+			left: 18%;
+			top: 16%;
+			width: 230px;
+			height: 260px;
 		}
 
-		.statement { font-size: 8px; }
+		.document-focus {
+			width: 190px;
+			height: 220px;
+		}
+
+		@keyframes float-a-sm {
+			0%, 100% { transform: scale(0.78) rotate(-7deg) translateY(0); }
+			50% { transform: scale(0.78) rotate(-5deg) translateY(-10px); }
+		}
+
+		@keyframes float-b-sm {
+			0%, 100% { transform: scale(0.78) rotate(5deg) translateY(0); }
+			50% { transform: scale(0.78) rotate(7deg) translateY(-12px); }
+		}
+
+		@keyframes float-c-sm {
+			0%, 100% { transform: scale(0.78) rotate(8deg) translateY(0); }
+			50% { transform: scale(0.78) rotate(6deg) translateY(-9px); }
+		}
+
+		@keyframes float-d-sm {
+			0%, 100% { transform: scale(0.78) rotate(-3deg) translateY(0); }
+			50% { transform: scale(0.78) rotate(-5deg) translateY(-11px); }
+		}
+
+		.statement { font-size: 9px; }
+
+		.statement-track {
+			left: 20px;
+			right: 20px;
+		}
+
+		.statement [data-arrow] {
+			min-width: 26px;
+			height: 26px;
+			font-size: 13px;
+		}
+
+		.statement p {
+			padding: 6px 4px;
+		}
 
 		.scale-strip { grid-template-columns: 1fr; }
 		.scale-strip div {
@@ -1007,6 +1287,125 @@ const resultRows = [
 		html { scroll-behavior: auto; }
 		*, *::before, *::after {
 			transition-duration: 0.01ms !important;
+			animation: none !important;
 		}
+
+		.document-a { transform: rotate(-7deg); }
+		.document-b { transform: rotate(5deg); }
+		.document-c { transform: rotate(8deg); }
+		.document-d { transform: rotate(-3deg); }
+
+		.document-focus {
+			opacity: 0;
+			transform: none;
+		}
+
+		.document-focus.is-active {
+			opacity: 1;
+			transform: rotate(-1deg);
+		}
+
+		.statement p,
+		.statement [data-arrow] {
+			opacity: 1;
+			transform: none;
+			color: inherit;
+			box-shadow: none;
+			background: transparent;
+		}
+
+		.statement [data-arrow] { color: var(--blue); }
+
+		.statement-beam { display: none; }
 	}
 </style>
+
+<script>
+	const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+	const carousel = document.querySelector('[data-carousel]');
+	if (carousel instanceof HTMLElement) {
+		const slides = [...carousel.querySelectorAll('[data-slide]')];
+		let index = 0;
+
+		const paint = () => {
+			const prev = (index - 1 + slides.length) % slides.length;
+			const next = (index + 1) % slides.length;
+
+			slides.forEach((slide, i) => {
+				slide.classList.remove('is-active', 'is-prev', 'is-next');
+				slide.setAttribute('aria-hidden', i === index ? 'false' : 'true');
+
+				if (i === index) slide.classList.add('is-active');
+				else if (i === prev) slide.classList.add('is-prev');
+				else if (i === next) slide.classList.add('is-next');
+			});
+		};
+
+		paint();
+
+		if (!reduceMotion && slides.length > 1) {
+			window.setInterval(() => {
+				index = (index + 1) % slides.length;
+				paint();
+			}, 3200);
+		}
+	}
+
+	const statement = document.querySelector('[data-statement]');
+	if (statement instanceof HTMLElement) {
+		const steps = [...statement.querySelectorAll('[data-step], [data-arrow]')];
+
+		const paintFlow = (activeIndex) => {
+			steps.forEach((el, i) => {
+				el.classList.toggle('is-lit', i === activeIndex);
+				el.classList.toggle('is-done', i < activeIndex);
+			});
+		};
+
+		const reveal = () => {
+			statement.classList.add('is-inview');
+			if (reduceMotion) {
+				steps.forEach((el) => el.classList.add('is-done'));
+				return;
+			}
+
+			window.setTimeout(() => {
+				statement.classList.add('is-flowing');
+				let lit = 0;
+
+				const tick = () => {
+					if (lit >= steps.length) {
+						paintFlow(-1);
+						lit = 0;
+						window.setTimeout(tick, 650);
+						return;
+					}
+
+					paintFlow(lit);
+					lit += 1;
+					window.setTimeout(tick, 700);
+				};
+
+				tick();
+			}, 700);
+		};
+
+		if (reduceMotion) {
+			reveal();
+		} else if ('IntersectionObserver' in window) {
+			const observer = new IntersectionObserver(
+				(entries) => {
+					if (entries.some((entry) => entry.isIntersecting)) {
+						reveal();
+						observer.disconnect();
+					}
+				},
+				{ threshold: 0.55 },
+			);
+			observer.observe(statement);
+		} else {
+			reveal();
+		}
+	}
+</script>

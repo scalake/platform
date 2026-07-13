@@ -1,12 +1,24 @@
 ## Development
 
+Use Deno as the package manager and runtime for this project.
+
+Install dependencies with `deno install`.
+
 When starting the dev server, use background mode:
 
 ```
-astro dev --background
+deno task dev -- --background
 ```
 
-Manage the background server with `astro dev stop`, `astro dev status`, and `astro dev logs`.
+Manage the background server with `astro dev stop`, `astro dev status`, and `astro dev logs` (via `deno task astro -- …`).
+
+## Deploy
+
+Build and publish the static site to Cloudflare Workers (scalake.com) with Wrangler:
+
+```
+deno task deploy
+```
 
 ## Documentation
 
