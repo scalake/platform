@@ -4,27 +4,27 @@ Marketing site for Scalake — the AI Knowledge Database.
 
 ## Setup
 
-Requires [Deno](https://deno.com/).
+Requires [Bun](https://bun.sh/).
 
 ```sh
-deno install
+bun install
 ```
 
 ## Commands
 
 | Command            | Action                                      |
 | :----------------- | :------------------------------------------ |
-| `deno task dev`    | Start local dev server at `localhost:4321`  |
-| `deno task build`  | Build production site to `./dist/`          |
-| `deno task preview`| Preview the production build locally        |
-| `deno task deploy` | Build and deploy to Cloudflare (scalake.com)|
+| `bun run dev`      | Start local dev server at `localhost:4321`  |
+| `bun run build`    | Build production site to `./dist/`          |
+| `bun run preview`  | Preview the production build locally        |
+| `bun run deploy`   | Build and deploy to Cloudflare (scalake.com)|
 
 ## Deploy
 
 The site is a static Astro build published to Cloudflare Workers via Wrangler, on `scalake.com` and `www.scalake.com`.
 
 ```sh
-deno task deploy
+bun run deploy
 ```
 
-You need a Cloudflare account with the `scalake.com` zone, and to be logged in (`deno run -A npm:wrangler login`). Wrangler needs permission to edit DNS so Custom Domains can create records; if `scalake.com` does not resolve after deploy, refresh login or add the hostname under the Worker’s **Domains & Routes** in the Cloudflare dashboard.
+You need a Cloudflare account with the `scalake.com` zone, and to be logged in (`bunx wrangler login`). Wrangler needs permission to edit DNS so Custom Domains can create records; if `scalake.com` does not resolve after deploy, refresh login or add the hostname under the Worker’s **Domains & Routes** in the Cloudflare dashboard.
