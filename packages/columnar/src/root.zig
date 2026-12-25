@@ -10,11 +10,12 @@ pub const builder = @import("builder.zig");
 pub const c_data = @import("c_data.zig");
 
 pub const Array = array.Array;
-pub const Type = array.Type;
+pub const DataType = @import("types").DataType;
 pub const View = array.View;
 pub const Batch = batch.Batch;
 pub const Field = batch.Field;
 pub const Builder = builder.Builder;
+pub const ValueBuilder = builder.ValueBuilder;
 
 test {
     _ = array;

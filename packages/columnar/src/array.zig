@@ -1,65 +1,68 @@
 const std = @import("std");
+const types = @import("types");
+const DataType = types.DataType;
+const Kind = DataType.Kind;
+const Value = types.Value;
+const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
 /// Every buffer starts on this boundary and is zero-padded to it.
 pub const alignment: std.mem.Alignment = .@"64";
 
-pub const Type = enum {
-    boolean,
-    int8,
-    int16,
-    int32,
-    int64,
-    uint8,
-    uint16,
-    uint32,
-    uint64,
-    float32,
-    float64,
-    /// UTF-8 text
-    string,
-    /// Any bytes
-    binary,
+/// What the data buffer of a column holds.
+pub const Layout = enum {
+    /// One bit per value
+    bits,
+    /// One value of `Slot(kind)` each
+    fixed,
+    /// One `View` per value
+    views,
+    /// `length + 1` positions in the child, for lists and maps
+    offsets,
+    /// Nothing: the values are in the children
+    none,
 
-    /// The Zig type of one value.
-    pub fn Value(comptime self: Type) type {
-        return switch (self) {
-            .boolean => bool,
-            .int8 => i8,
-            .int16 => i16,
-            .int32 => i32,
-            .int64 => i64,
-            .uint8 => u8,
-            .uint16 => u16,
-            .uint32 => u32,
-            .uint64 => u64,
-            .float32 => f32,
-            .float64 => f64,
-            .string, .binary => []const u8,
+    pub fn of(kind: Kind) Layout {
+        return switch (kind) {
+            .boolean => .bits,
+            .string, .binary => .views,
+            .list, .map => .offsets,
+            .@"struct" => .none,
+            else => .fixed,
         };
-    }
-
-    pub fn isView(self: Type) bool {
-        return self == .string or self == .binary;
-    }
-
-    /// Bytes per value in the data buffer. Booleans are packed as bits.
-    pub fn width(self: Type) ?usize {
-        return switch (self) {
-            .boolean => null,
-            .int8, .uint8 => 1,
-            .int16, .uint16 => 2,
-            .int32, .uint32, .float32 => 4,
-            .int64, .uint64, .float64 => 8,
-            .string, .binary => @sizeOf(View),
-        };
-    }
-
-    /// Bytes the data buffer needs for `count` values.
-    pub fn dataSize(self: Type, count: usize) usize {
-        return if (self.width()) |w| count * w else bitmapSize(count);
     }
 };
+
+/// The Zig type of one value of a scalar column.
+pub fn Scalar(comptime kind: Kind) type {
+    return switch (kind) {
+        .boolean => bool,
+        .int8 => i8,
+        .int16 => i16,
+        .int32, .date => i32,
+        .int64, .time, .timestamp, .timestamp_tz => i64,
+        .uint8 => u8,
+        .uint16 => u16,
+        .uint32 => u32,
+        .uint64 => u64,
+        .float32 => f32,
+        .float64 => f64,
+        .decimal => i128,
+        .interval => types.Interval,
+        .string, .binary => []const u8,
+        .list, .@"struct", .map => @compileError("nested columns are read through their children"),
+    };
+}
+
+/// Bytes per value in the data buffer, for every layout but bits and none.
+pub fn slotSize(kind: Kind) usize {
+    return switch (kind) {
+        .string, .binary => @sizeOf(View),
+        .list, .map => @sizeOf(i32),
+        .boolean, .@"struct" => unreachable,
+        inline else => |k| @sizeOf(Scalar(k)),
+    };
+}
 
 /// One string or binary value: up to 12 bytes inline, or a prefix and a
 /// position in one of the array's blocks.
@@ -81,6 +84,7 @@ pub const View = extern struct {
 
 comptime {
     assert(@sizeOf(View) == 16);
+    assert(@sizeOf(types.Interval) == 16);
     // The layout is little-endian, and so is every platform we build for.
     assert(@import("builtin").cpu.arch.endian() == .little);
 }
@@ -106,16 +110,19 @@ pub fn countUnset(bitmap: [*]const u8, offset: usize, length: usize) usize {
 
 /// One column. It borrows its buffers from the batch it belongs to.
 pub const Array = struct {
-    type: Type,
+    type: DataType,
     length: usize,
-    /// Position of the first value in the buffers.
+    /// Position of the first value in the buffers, and in a struct's children.
     offset: usize = 0,
     null_count: usize = 0,
     /// One bit per value, 0 for null. Absent when nothing is null.
     validity: ?[*]const u8 = null,
-    data: [*]align(8) const u8,
-    /// Where values too long to be inline live.
+    data: [*]align(16) const u8,
+    /// Where strings too long to be inline live.
     blocks: []const []const u8 = &.{},
+    /// The elements of a list; the fields of a struct; for a map one struct of
+    /// key and value.
+    children: []const Array = &.{},
 
     pub fn isNull(self: Array, row: usize) bool {
         assert(row < self.length);
@@ -123,29 +130,37 @@ pub const Array = struct {
         return !getBit(validity, self.offset + row);
     }
 
-    /// The value at `row`, which must not be null.
-    pub fn value(self: Array, comptime t: Type, row: usize) t.Value() {
-        assert(self.type == t);
+    /// The value at `row` of a scalar column, which must not be null.
+    pub fn value(self: Array, comptime kind: Kind, row: usize) Scalar(kind) {
+        assert(self.type == kind);
         assert(!self.isNull(row));
-        return switch (t) {
-            .boolean => getBit(self.data, self.offset + row),
-            .string, .binary => self.bytes(&self.views()[row]),
-            else => self.values(t)[row],
+        return switch (comptime Layout.of(kind)) {
+            .bits => getBit(self.data, self.offset + row),
+            .views => self.bytes(&self.views()[row]),
+            else => self.values(kind)[row],
         };
     }
 
     /// All values of a fixed-width column.
-    pub fn values(self: Array, comptime t: Type) []const t.Value() {
-        comptime assert(t != .boolean and !t.isView());
-        assert(self.type == t);
-        const all: [*]const t.Value() = @ptrCast(self.data);
+    pub fn values(self: Array, comptime kind: Kind) []const Scalar(kind) {
+        comptime assert(Layout.of(kind) == .fixed);
+        assert(self.type == kind);
+        const all: [*]const Scalar(kind) = @ptrCast(self.data);
         return all[self.offset..][0..self.length];
     }
 
     pub fn views(self: Array) []const View {
-        assert(self.type.isView());
+        assert(Layout.of(self.type) == .views);
         const all: [*]const View = @ptrCast(self.data);
         return all[self.offset..][0..self.length];
+    }
+
+    /// For a list or map: row `i` holds the child rows from `offsets()[i]` up to
+    /// `offsets()[i + 1]`.
+    pub fn offsets(self: Array) []const i32 {
+        assert(Layout.of(self.type) == .offsets);
+        const all: [*]const i32 = @ptrCast(self.data);
+        return all[self.offset..][0 .. self.length + 1];
     }
 
     fn bytes(self: Array, view: *const View) []const u8 {
@@ -153,6 +168,18 @@ pub const Array = struct {
         if (view.isInline()) return view.data.inlined[0..len];
         const ref = view.data.ref;
         return self.blocks[@intCast(ref.block)][@intCast(ref.offset)..][0..len];
+    }
+
+    /// The elements of row `row` of a list, or the entries of a map.
+    pub fn elements(self: Array, row: usize) Array {
+        const range = self.offsets()[row..][0..2];
+        return self.children[0].slice(@intCast(range[0]), @intCast(range[1] - range[0]));
+    }
+
+    /// Field `index` of a struct column, with one row per row of the struct.
+    pub fn field(self: Array, index: usize) Array {
+        assert(self.type == .@"struct");
+        return self.children[index].slice(self.offset, self.length);
     }
 
     /// Part of the column, without copying.
@@ -165,26 +192,64 @@ pub const Array = struct {
         return part;
     }
 
+    /// Row `row` as a single value of any type. Strings point into the column.
+    pub fn get(self: Array, arena: Allocator, row: usize) Allocator.Error!Value {
+        if (self.isNull(row)) return .null;
+        switch (self.type) {
+            .boolean => return .{ .boolean = self.value(.boolean, row) },
+            inline .float32, .float64 => |_, k| return .{ .float = self.value(k, row) },
+            inline .string, .binary => |_, k| return .{ .bytes = self.value(k, row) },
+            .date => return .{ .date = self.value(.date, row) },
+            inline .time, .timestamp, .timestamp_tz => |_, k| return .{ .micros = self.value(k, row) },
+            .interval => return .{ .interval = self.value(.interval, row) },
+            .list => {
+                const part = self.elements(row);
+                const items = try arena.alloc(Value, part.length);
+                for (items, 0..) |*item, i| item.* = try part.get(arena, i);
+                return .{ .items = items };
+            },
+            .@"struct" => {
+                const items = try arena.alloc(Value, self.children.len);
+                for (items, self.children) |*item, child| item.* = try child.get(arena, self.offset + row);
+                return .{ .items = items };
+            },
+            .map => {
+                const part = self.elements(row);
+                const entries = try arena.alloc(Value.Entry, part.length);
+                for (entries, 0..) |*entry, i| entry.* = .{
+                    .key = try part.children[0].get(arena, part.offset + i),
+                    .value = try part.children[1].get(arena, part.offset + i),
+                };
+                return .{ .entries = entries };
+            },
+            inline else => |_, k| return .{ .int = self.value(k, row) },
+        }
+    }
+
     /// Whether both columns hold the same values and nulls. Floats compare by
     /// bits, so a NaN equals itself.
     pub fn eql(a: Array, b: Array) bool {
-        if (a.type != b.type or a.length != b.length) return false;
+        if (!a.type.eql(b.type) or a.length != b.length) return false;
+        return for (0..a.length) |row| {
+            if (!a.rowEql(row, b, row)) break false;
+        } else true;
+    }
+
+    fn rowEql(a: Array, i: usize, b: Array, j: usize) bool {
+        if (a.isNull(i) or b.isNull(j)) return a.isNull(i) and b.isNull(j);
         switch (a.type) {
-            inline else => |t| for (0..a.length) |row| {
-                if (a.isNull(row) != b.isNull(row)) return false;
-                if (a.isNull(row)) continue;
-                const x = a.value(t, row);
-                const y = b.value(t, row);
-                const same = switch (t) {
-                    .string, .binary => std.mem.eql(u8, x, y),
-                    .float32 => @as(u32, @bitCast(x)) == @as(u32, @bitCast(y)),
-                    .float64 => @as(u64, @bitCast(x)) == @as(u64, @bitCast(y)),
-                    else => x == y,
-                };
-                if (!same) return false;
+            .list, .map => return a.elements(i).eql(b.elements(j)),
+            .@"struct" => return for (a.children, b.children) |x, y| {
+                if (!x.rowEql(a.offset + i, y, b.offset + j)) break false;
+            } else true,
+            inline .string, .binary => |_, k| return std.mem.eql(u8, a.value(k, i), b.value(k, j)),
+            inline .float32, .float64 => |_, k| {
+                const x = a.value(k, i);
+                const y = b.value(k, j);
+                return std.mem.eql(u8, std.mem.asBytes(&x), std.mem.asBytes(&y));
             },
+            inline else => |_, k| return std.meta.eql(a.value(k, i), b.value(k, j)),
         }
-        return true;
     }
 };
 

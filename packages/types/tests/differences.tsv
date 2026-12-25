@@ -1,0 +1,147 @@
+# Where Scalake differs from casts.tsv on purpose: from, to, input, result, reason.
+VARCHAR	INTERVAL	1	!error	the number has no unit
+VARCHAR	INTERVAL	0	!error	the number has no unit
+VARCHAR	INTERVAL	2	!error	the number has no unit
+VARCHAR	INTERVAL	-1	!error	the number has no unit
+VARCHAR	INTERVAL	 12 	!error	the number has no unit
+VARCHAR	INTERVAL	007	!error	the number has no unit
+VARCHAR	TINYINT	1.5	!error	the text is not a whole number in decimal digits
+VARCHAR	SMALLINT	1.5	!error	the text is not a whole number in decimal digits
+VARCHAR	INTEGER	1.5	!error	the text is not a whole number in decimal digits
+VARCHAR	BIGINT	1.5	!error	the text is not a whole number in decimal digits
+VARCHAR	UTINYINT	1.5	!error	the text is not a whole number in decimal digits
+VARCHAR	USMALLINT	1.5	!error	the text is not a whole number in decimal digits
+VARCHAR	UINTEGER	1.5	!error	the text is not a whole number in decimal digits
+VARCHAR	UBIGINT	1.5	!error	the text is not a whole number in decimal digits
+VARCHAR	INTERVAL	1.5	!error	the number has no unit
+VARCHAR	TINYINT	-0.05	!error	the text is not a whole number in decimal digits
+VARCHAR	SMALLINT	-0.05	!error	the text is not a whole number in decimal digits
+VARCHAR	INTEGER	-0.05	!error	the text is not a whole number in decimal digits
+VARCHAR	BIGINT	-0.05	!error	the text is not a whole number in decimal digits
+VARCHAR	INTERVAL	-0.05	!error	the number has no unit
+VARCHAR	TINYINT	1.005	!error	the text is not a whole number in decimal digits
+VARCHAR	SMALLINT	1.005	!error	the text is not a whole number in decimal digits
+VARCHAR	INTEGER	1.005	!error	the text is not a whole number in decimal digits
+VARCHAR	BIGINT	1.005	!error	the text is not a whole number in decimal digits
+VARCHAR	UTINYINT	1.005	!error	the text is not a whole number in decimal digits
+VARCHAR	USMALLINT	1.005	!error	the text is not a whole number in decimal digits
+VARCHAR	UINTEGER	1.005	!error	the text is not a whole number in decimal digits
+VARCHAR	UBIGINT	1.005	!error	the text is not a whole number in decimal digits
+VARCHAR	INTERVAL	1.005	!error	the number has no unit
+VARCHAR	TINYINT	12.345	!error	the text is not a whole number in decimal digits
+VARCHAR	SMALLINT	12.345	!error	the text is not a whole number in decimal digits
+VARCHAR	INTEGER	12.345	!error	the text is not a whole number in decimal digits
+VARCHAR	BIGINT	12.345	!error	the text is not a whole number in decimal digits
+VARCHAR	UTINYINT	12.345	!error	the text is not a whole number in decimal digits
+VARCHAR	USMALLINT	12.345	!error	the text is not a whole number in decimal digits
+VARCHAR	UINTEGER	12.345	!error	the text is not a whole number in decimal digits
+VARCHAR	UBIGINT	12.345	!error	the text is not a whole number in decimal digits
+VARCHAR	INTERVAL	12.345	!error	the number has no unit
+VARCHAR	TINYINT	.5	!error	the text is not a whole number in decimal digits
+VARCHAR	SMALLINT	.5	!error	the text is not a whole number in decimal digits
+VARCHAR	INTEGER	.5	!error	the text is not a whole number in decimal digits
+VARCHAR	BIGINT	.5	!error	the text is not a whole number in decimal digits
+VARCHAR	UTINYINT	.5	!error	the text is not a whole number in decimal digits
+VARCHAR	USMALLINT	.5	!error	the text is not a whole number in decimal digits
+VARCHAR	UINTEGER	.5	!error	the text is not a whole number in decimal digits
+VARCHAR	UBIGINT	.5	!error	the text is not a whole number in decimal digits
+VARCHAR	TINYINT	5.	!error	the text is not a whole number in decimal digits
+VARCHAR	SMALLINT	5.	!error	the text is not a whole number in decimal digits
+VARCHAR	INTEGER	5.	!error	the text is not a whole number in decimal digits
+VARCHAR	BIGINT	5.	!error	the text is not a whole number in decimal digits
+VARCHAR	UTINYINT	5.	!error	the text is not a whole number in decimal digits
+VARCHAR	USMALLINT	5.	!error	the text is not a whole number in decimal digits
+VARCHAR	UINTEGER	5.	!error	the text is not a whole number in decimal digits
+VARCHAR	UBIGINT	5.	!error	the text is not a whole number in decimal digits
+VARCHAR	INTERVAL	5.	!error	the number has no unit
+VARCHAR	SMALLINT	1e3	!error	the text is not a whole number in decimal digits
+VARCHAR	INTEGER	1e3	!error	the text is not a whole number in decimal digits
+VARCHAR	BIGINT	1e3	!error	the text is not a whole number in decimal digits
+VARCHAR	USMALLINT	1e3	!error	the text is not a whole number in decimal digits
+VARCHAR	UINTEGER	1e3	!error	the text is not a whole number in decimal digits
+VARCHAR	UBIGINT	1e3	!error	the text is not a whole number in decimal digits
+VARCHAR	TINYINT	1E-2	!error	the text is not a whole number in decimal digits
+VARCHAR	SMALLINT	1E-2	!error	the text is not a whole number in decimal digits
+VARCHAR	INTEGER	1E-2	!error	the text is not a whole number in decimal digits
+VARCHAR	BIGINT	1E-2	!error	the text is not a whole number in decimal digits
+VARCHAR	UTINYINT	1E-2	!error	the text is not a whole number in decimal digits
+VARCHAR	USMALLINT	1E-2	!error	the text is not a whole number in decimal digits
+VARCHAR	UINTEGER	1E-2	!error	the text is not a whole number in decimal digits
+VARCHAR	UBIGINT	1E-2	!error	the text is not a whole number in decimal digits
+VARCHAR	FLOAT	1e400	!error	the number is too large, and infinity is not an approximation of it
+VARCHAR	DOUBLE	1e400	!error	the number is too large, and infinity is not an approximation of it
+VARCHAR	TINYINT	1e-400	!error	the text is not a whole number in decimal digits
+VARCHAR	SMALLINT	1e-400	!error	the text is not a whole number in decimal digits
+VARCHAR	INTEGER	1e-400	!error	the text is not a whole number in decimal digits
+VARCHAR	BIGINT	1e-400	!error	the text is not a whole number in decimal digits
+VARCHAR	UTINYINT	1e-400	!error	the text is not a whole number in decimal digits
+VARCHAR	USMALLINT	1e-400	!error	the text is not a whole number in decimal digits
+VARCHAR	UINTEGER	1e-400	!error	the text is not a whole number in decimal digits
+VARCHAR	UBIGINT	1e-400	!error	the text is not a whole number in decimal digits
+VARCHAR	TINYINT	0x1F	!error	the text is not a whole number in decimal digits
+VARCHAR	SMALLINT	0x1F	!error	the text is not a whole number in decimal digits
+VARCHAR	INTEGER	0x1F	!error	the text is not a whole number in decimal digits
+VARCHAR	BIGINT	0x1F	!error	the text is not a whole number in decimal digits
+VARCHAR	UTINYINT	0x1F	!error	the text is not a whole number in decimal digits
+VARCHAR	USMALLINT	0x1F	!error	the text is not a whole number in decimal digits
+VARCHAR	UINTEGER	0x1F	!error	the text is not a whole number in decimal digits
+VARCHAR	UBIGINT	0x1F	!error	the text is not a whole number in decimal digits
+VARCHAR	SMALLINT	1_000	!error	digit separators belong to SQL source, not to data
+VARCHAR	INTEGER	1_000	!error	digit separators belong to SQL source, not to data
+VARCHAR	BIGINT	1_000	!error	digit separators belong to SQL source, not to data
+VARCHAR	USMALLINT	1_000	!error	digit separators belong to SQL source, not to data
+VARCHAR	UINTEGER	1_000	!error	digit separators belong to SQL source, not to data
+VARCHAR	UBIGINT	1_000	!error	digit separators belong to SQL source, not to data
+VARCHAR	FLOAT	1_000	!error	digit separators belong to SQL source, not to data
+VARCHAR	DOUBLE	1_000	!error	digit separators belong to SQL source, not to data
+VARCHAR	DECIMAL(10,2)	1_000	!error	digit separators belong to SQL source, not to data
+VARCHAR	DECIMAL(38,0)	1_000	!error	digit separators belong to SQL source, not to data
+VARCHAR	INTERVAL	300	!error	the number has no unit
+VARCHAR	INTERVAL	99999999999	!error	the number has no unit
+VARCHAR	DATE	inf	!error	dates and timestamps are finite
+VARCHAR	TIMESTAMP	inf	!error	dates and timestamps are finite
+VARCHAR	TIMESTAMP WITH TIME ZONE	inf	!error	dates and timestamps are finite
+VARCHAR	DATE	-Infinity	!error	dates and timestamps are finite
+VARCHAR	TIMESTAMP	-Infinity	!error	dates and timestamps are finite
+VARCHAR	TIMESTAMP WITH TIME ZONE	-Infinity	!error	dates and timestamps are finite
+VARCHAR	TIME	2024-02-29	!error	the text holds a date, which would be dropped
+VARCHAR	TIME	2024-2-9	!error	the text holds a date, which would be dropped
+VARCHAR	TIME	0001-01-01	!error	the text holds a date, which would be dropped
+VARCHAR	TIME	9999-12-31	!error	the text holds a date, which would be dropped
+VARCHAR	TIMESTAMP	 2024-01-02 	2024-01-02 00:00:00	spaces around a value are ignored for every type
+VARCHAR	TIMESTAMP WITH TIME ZONE	 2024-01-02 	2024-01-02 00:00:00-05	spaces around a value are ignored for every type
+VARCHAR	DATE	2024/01/02	!error	the date is not written YYYY-MM-DD
+VARCHAR	TIME	2024/01/02	!error	the date is not written YYYY-MM-DD
+VARCHAR	TIMESTAMP	2024/01/02	!error	the date is not written YYYY-MM-DD
+VARCHAR	TIMESTAMP WITH TIME ZONE	2024/01/02	!error	the date is not written YYYY-MM-DD
+VARCHAR	INTERVAL	20240102	!error	the number has no unit
+VARCHAR	TIME	24:00:00	!error	the last time of a day is 23:59:59.999999
+VARCHAR	DATE	2024-02-29 13:14:15	!error	the text holds a time, which would be dropped
+VARCHAR	TIME	2024-02-29 13:14:15	!error	the text holds a date, which would be dropped
+VARCHAR	DATE	2024-02-29T13:14:15.5	!error	the text holds a time, which would be dropped
+VARCHAR	TIME	2024-02-29T13:14:15.5	!error	the text holds a date, which would be dropped
+VARCHAR	DATE	2024-02-29 13:14	!error	the text holds a time, which would be dropped
+VARCHAR	TIME	2024-02-29 13:14	!error	the text holds a date, which would be dropped
+VARCHAR	DATE	2024-02-29 13:14:15Z	!error	the text holds a time, which would be dropped
+VARCHAR	TIME	2024-02-29 13:14:15Z	!error	the text holds a date, which would be dropped
+VARCHAR	TIMESTAMP	2024-02-29 13:14:15Z	!error	the text holds an offset, which would be dropped
+VARCHAR	DATE	2024-02-29 13:14:15+02	!error	the text holds a time, which would be dropped
+VARCHAR	TIME	2024-02-29 13:14:15+02	!error	the text holds a date, which would be dropped
+VARCHAR	TIMESTAMP	2024-02-29 13:14:15+02	!error	the text holds an offset, which would be dropped
+VARCHAR	DATE	2024-02-29 13:14:15-05:30	!error	the text holds a time, which would be dropped
+VARCHAR	TIME	2024-02-29 13:14:15-05:30	!error	the text holds a date, which would be dropped
+VARCHAR	TIMESTAMP	2024-02-29 13:14:15-05:30	!error	the text holds an offset, which would be dropped
+VARCHAR	DATE	2024-02-29 13:14:15 Europe/Zurich	!error	the text holds a time, which would be dropped
+VARCHAR	TIME	2024-02-29 13:14:15 Europe/Zurich	!error	the text holds a date, which would be dropped
+VARCHAR	TIMESTAMP	2024-02-29 13:14:15 Europe/Zurich	!error	the text holds an offset, which would be dropped
+VARCHAR	DATE	2024-03-10 02:30:00	!error	the text holds a time, which would be dropped
+VARCHAR	TIME	2024-03-10 02:30:00	!error	the text holds a date, which would be dropped
+VARCHAR	DATE	2024-11-03 01:30:00	!error	the text holds a time, which would be dropped
+VARCHAR	TIME	2024-11-03 01:30:00	!error	the text holds a date, which would be dropped
+VARCHAR	TIMESTAMP WITH TIME ZONE	2024-11-03 01:30:00	2024-11-03 01:30:00-04	the time happens twice; the first one is taken, as in Spark and Python
+VARCHAR	DATE	2024-02-29 24:00:00	!error	the last time of a day is 23:59:59.999999
+VARCHAR	TIME	2024-02-29 24:00:00	!error	the last time of a day is 23:59:59.999999
+VARCHAR	TIMESTAMP	2024-02-29 24:00:00	!error	the last time of a day is 23:59:59.999999
+VARCHAR	TIMESTAMP WITH TIME ZONE	2024-02-29 24:00:00	!error	the last time of a day is 23:59:59.999999
+VARCHAR	INTERVAL	1.5 days	!error	fractional days have no fixed length
+TIMESTAMP	TIMESTAMP WITH TIME ZONE	2024-11-03 01:30:00	2024-11-03 01:30:00-04	the time happens twice; the first one is taken, as in Spark and Python

@@ -1,0 +1,28 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: zig
+layer: library
+tags: [zig]
+
+project:
+  title: Scalake types
+  description: SQL types, values, casts and time zones.
+
+tasks:
+  test:
+    inputs:
+      - src/zones.bin
+      - tests/*.tsv
+
+  # DuckDB is the reference for casts, Python's zoneinfo for time zones. They are
+  # test tools and never ship.
+  interop:
+    description: Compare casts with DuckDB and time zones with zoneinfo. Needs uv
+    script: >-
+      zig build interop &&
+      uv run --no-project --with tzdata==2026.6 --with duckdb==2.0.1 --with pytz python tests/interop.py
+    toolchains: system
+    inputs:
+      - group://zig
+      - src/zones.bin
+      - /.prototools

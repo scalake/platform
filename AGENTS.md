@@ -27,6 +27,14 @@ moon run :build        # build every project
 
 Run `moon run :check :test :build` before a commit.
 
+## Reference data
+
+`packages/types/tests/casts.tsv` is recorded from DuckDB and `packages/types/src/zones.bin`
+is built from tzdata. Never edit them by hand: run `record_casts.py` or
+`make_zones.py` in `packages/types/tests` with the versions pinned in its
+`moon.yml`. A cast that differs from DuckDB on purpose needs a row with a reason
+in `differences.tsv`.
+
 ## Planning
 
 Work follows Spec Kit in numbered waves: one `specs/NNN-name/` directory per

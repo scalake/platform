@@ -3,12 +3,23 @@ $schema: 'https://moonrepo.dev/schemas/project.json'
 language: zig
 layer: library
 tags: [zig]
+dependsOn: [types]
 
 project:
   title: Scalake columnar
   description: Columns in memory, in the Arrow layout.
 
+fileGroups:
+  types:
+    - /packages/types/src/**/*
+    - /packages/types/build.zig
+    - /packages/types/build.zig.zon
+
 tasks:
+  test:
+    inputs:
+      - group://types
+
   # pyarrow is the reference. It is a test tool and never ships.
   interop:
     description: Exchange batches with pyarrow. Needs uv
@@ -16,4 +27,5 @@ tasks:
     toolchains: system
     inputs:
       - group://zig
+      - group://types
       - /.prototools

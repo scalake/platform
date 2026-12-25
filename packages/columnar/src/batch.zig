@@ -1,12 +1,12 @@
 const std = @import("std");
 const c_data = @import("c_data.zig");
 const Array = @import("array.zig").Array;
-const Type = @import("array.zig").Type;
+const DataType = @import("types").DataType;
 const Allocator = std.mem.Allocator;
 
 pub const Field = struct {
     name: []const u8,
-    type: Type,
+    type: DataType,
     nullable: bool = true,
     /// Arrow's encoded key-value metadata, carried as is.
     metadata: ?[]const u8 = null,
@@ -56,7 +56,7 @@ pub const Batch = struct {
     pub fn finish(self: *Batch, fields: []const Field, columns: []const Array, length: usize) FinishError!void {
         if (fields.len != columns.len) return error.ColumnCountMismatch;
         for (fields, columns) |field, column| {
-            if (field.type != column.type) return error.TypeMismatch;
+            if (!field.type.eql(column.type)) return error.TypeMismatch;
             if (column.length != length) return error.LengthMismatch;
             if (!field.nullable and column.null_count != 0) return error.UnexpectedNull;
         }
@@ -64,6 +64,7 @@ pub const Batch = struct {
         const own_fields = try arena.dupe(Field, fields);
         for (own_fields) |*field| {
             field.name = try arena.dupe(u8, field.name);
+            field.type = try field.type.dupe(arena);
             if (field.metadata) |m| field.metadata = try arena.dupe(u8, m);
         }
         self.columns = try arena.dupe(Array, columns);
