@@ -33,3 +33,4 @@ node_modules/
 # OS and editors
 .DS_Store
 .idea/
+__pycache__/
