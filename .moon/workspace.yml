@@ -1,0 +1,14 @@
+$schema: 'https://moonrepo.dev/schemas/workspace.json'
+
+versionConstraint: '>=2.6.0'
+
+# apps/     what we ship: the site, the Svelte console, the scalake binary
+# packages/ the Zig libraries those are built from
+projects:
+  - 'apps/*'
+  - 'packages/*'
+
+vcs:
+  client: git
+  provider: github
+  defaultBranch: main

@@ -1,34 +1,44 @@
-## Development
+## Stack
 
-Use Bun as the package manager and runtime for this project.
+- The platform (engine, server, command line) is written in Zig.
+- Every web interface, including the website, is written in Svelte 5 with SvelteKit.
+- Bun is the package manager and JavaScript runtime. moon runs every task.
+- `.prototools` pins moon, Bun and Zig.
 
-Install dependencies with `bun install`.
+## Layout
 
-When starting the dev server, use background mode:
+moon projects live in `apps/*` (what ships) and `packages/*` (Zig libraries).
+Each has a `moon.yml`. Zig projects set `toolchains.default: system`, because
+moon has no Zig toolchain.
+
+## Commands
 
 ```
-bun run dev -- --background
+bun install
+moon run site:dev      # dev server on localhost:5173; run it in the background
+moon run :check        # type-check every project
+moon run :build        # build every project
 ```
 
-Manage the background server with `astro dev stop`, `astro dev status`, and `astro dev logs` (via `bun run astro -- …`).
+Run `moon run :check :build` before a commit.
+
+## Planning
+
+Work follows Spec Kit in numbered waves: one `specs/NNN-name/` directory per
+wave, one exit test per wave. Principles are in `.specify/memory/constitution.md`.
+
+`specs/` is ignored by git, and this repository is public. Never commit it,
+force-add it, or link to it from a committed file. If it exists in your
+checkout, `specs/ROADMAP.md` holds the wave order.
 
 ## Deploy
 
-Build and publish the static site to Cloudflare Workers (scalake.com) with Wrangler:
-
-```
-bun run deploy
-```
+- GitHub Pages: a push to `main` publishes `apps/site` under `/platform`. Build
+  internal links with `resolve()` from `$app/paths` so they work there.
+- Cloudflare Workers (scalake.com): `moon run site:deploy`.
 
 ## Documentation
 
-Full documentation: https://docs.astro.build
-
-Consult these guides before working on related tasks:
-
-- [Adding pages, dynamic routes, or middleware](https://docs.astro.build/en/guides/routing/)
-- [Working with Astro components](https://docs.astro.build/en/basics/astro-components/)
-- [Using React, Vue, Svelte, or other framework components](https://docs.astro.build/en/guides/framework-components/)
-- [Adding or managing content](https://docs.astro.build/en/guides/content-collections/)
-- [Adding styles or using Tailwind](https://docs.astro.build/en/guides/styling/)
-- [Supporting multiple languages](https://docs.astro.build/en/guides/internationalization/)
+- Svelte and SvelteKit: https://svelte.dev/docs
+- moon: https://moonrepo.dev/docs
+- Zig 0.16: https://ziglang.org/documentation/0.16.0/

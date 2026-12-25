@@ -1,30 +1,39 @@
 # Scalake
 
-Marketing site for Scalake — the AI Knowledge Database.
+An open source alternative to Databricks: a lakehouse you run yourself, on open
+formats, in storage you own.
 
-## Setup
+Scalake is at the start. The engine is not written yet; this repository holds
+the workspace and the website. The platform will be written in
+[Zig](https://ziglang.org/) and its web interface in [Svelte](https://svelte.dev/).
 
-Requires [Bun](https://bun.sh/).
+## Layout
+
+| Path | What it is |
+| :-- | :-- |
+| `apps/site` | The website, a static SvelteKit build |
+| `apps/*` | What ships. The server and the console will live here |
+| `packages/*` | The Zig libraries the apps are built from |
+| `.moon` | [moon](https://moonrepo.dev/) workspace configuration |
+| `.specify` | [Spec Kit](https://github.com/github/spec-kit) templates and the project constitution |
+
+## Development
+
+You need [moon](https://moonrepo.dev/docs/install) and [Bun](https://bun.sh/).
+`.prototools` pins the versions.
 
 ```sh
 bun install
+moon run site:dev      # http://localhost:5173
+moon run :check        # type-check every project
+moon run :build        # build every project
 ```
 
-## Commands
+## Publishing the website
 
-| Command            | Action                                      |
-| :----------------- | :------------------------------------------ |
-| `bun run dev`      | Start local dev server at `localhost:4321`  |
-| `bun run build`    | Build production site to `./dist/`          |
-| `bun run preview`  | Preview the production build locally        |
-| `bun run deploy`   | Build and deploy to Cloudflare (scalake.com)|
+A push to `main` that changes the site publishes it to
+[GitHub Pages](https://scalake.github.io/platform/).
 
-## Deploy
-
-The site is a static Astro build published to Cloudflare Workers via Wrangler, on `scalake.com` and `www.scalake.com`.
-
-```sh
-bun run deploy
-```
-
-You need a Cloudflare account with the `scalake.com` zone, and to be logged in (`bunx wrangler login`). Wrangler needs permission to edit DNS so Custom Domains can create records; if `scalake.com` does not resolve after deploy, refresh login or add the hostname under the Worker’s **Domains & Routes** in the Cloudflare dashboard.
+`moon run site:deploy` publishes it to Cloudflare Workers on `scalake.com` and
+`www.scalake.com`. It needs `bunx wrangler login` with access to the
+`scalake.com` zone and permission to edit DNS.

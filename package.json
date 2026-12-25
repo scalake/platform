@@ -1,19 +1,16 @@
 {
   "name": "scalake",
+  "private": true,
   "type": "module",
-  "version": "0.0.1",
   "packageManager": "bun@1.4.4",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
-    "dev": "astro dev",
-    "build": "astro build",
-    "preview": "astro preview",
-    "astro": "astro",
-    "deploy": "bun run build && wrangler deploy"
-  },
-  "dependencies": {
-    "astro": "^7.0.7"
-  },
-  "devDependencies": {
-    "wrangler": "^4.110.0"
+    "dev": "moon run site:dev",
+    "build": "moon run :build",
+    "check": "moon run :check",
+    "deploy": "moon run site:deploy"
   }
 }
