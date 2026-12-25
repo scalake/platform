@@ -1,0 +1,30 @@
+# Started by hand: gh workflow run fuzz.yml -f seconds=3600
+name: Fuzz
+
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: How long to run
+        default: '3600'
+
+permissions:
+  contents: read
+
+jobs:
+  compress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: zig
+        run: sed -n 's/^zig = "\(.*\)"/version=\1/p' .prototools >> "$GITHUB_OUTPUT"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ steps.zig.outputs.version }}
+      - run: zig build fuzz -- "$SECONDS_TO_RUN"
+        working-directory: packages/compress
+        env:
+          SECONDS_TO_RUN: ${{ inputs.seconds }}

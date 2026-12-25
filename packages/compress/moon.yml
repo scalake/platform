@@ -1,0 +1,21 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: zig
+layer: library
+tags: [zig]
+
+project:
+  title: Scalake compression
+  description: Snappy, LZ4, gzip and Zstandard.
+
+tasks:
+  # The reference libraries are test tools and never ship.
+  interop:
+    description: Compare every codec with the reference libraries. Needs uv
+    script: >-
+      zig build interop &&
+      uv run --no-project --with pyarrow==27.0.0 python tests/interop.py
+    toolchains: system
+    inputs:
+      - group://zig
+      - /.prototools
