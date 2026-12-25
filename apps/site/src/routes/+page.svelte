@@ -1,316 +1,250 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
-	import { startMotion } from '#lib/motion';
+	import DepthChart from '#lib/DepthChart.svelte';
 
-	const capabilities = [
+	const repo = 'https://github.com/scalake/platform';
+	const waitlist = 'https://id.scalake.com/signup';
+	const title = 'Scalake, the open source alternative to Databricks';
+	const description =
+		'A lakehouse you run yourself: SQL, catalog, pipelines and dashboards over open tables in storage you own. In development, Apache 2.0.';
+
+	const jobs = [
 		{
-			index: '01',
-			title: 'Query the words',
-			copy: 'Filter by frontmatter, headings, links, code blocks, or full text. Markdown becomes structured without losing what makes it simple.',
+			job: 'Query with SQL',
+			databricks: 'Databricks SQL, Photon',
+			scalake: 'A vectorized engine written in Zig'
 		},
 		{
-			index: '02',
-			title: 'Keep the files',
-			copy: 'Your lake stays plain Markdown in S3-compatible storage. No proprietary index, no migration, and no second source of truth.',
+			job: 'Store tables',
+			databricks: 'Delta Lake',
+			scalake: 'Apache Iceberg, with Delta Lake read and write'
 		},
 		{
-			index: '03',
-			title: 'Scale the question',
-			copy: 'Run the same query over one folder or millions of documents. Scalake handles the scan, pruning, and parallel execution.',
+			job: 'Control access',
+			databricks: 'Unity Catalog',
+			scalake: 'A built-in catalog that other engines reach over Iceberg REST'
 		},
+		{
+			job: 'Bring data in',
+			databricks: 'Auto Loader, Lakeflow Connect',
+			scalake: 'Files, Kafka, and changes from Postgres and MySQL'
+		},
+		{
+			job: 'Run pipelines',
+			databricks: 'Lakeflow Jobs and pipelines',
+			scalake: 'Jobs and tables defined in SQL or Python'
+		},
+		{
+			job: 'Work from Python',
+			databricks: 'Notebooks, PySpark',
+			scalake: 'A Python SDK, and PySpark over Spark Connect'
+		},
+		{
+			job: 'Share dashboards',
+			databricks: 'AI/BI',
+			scalake: 'Dashboards in the console, and your BI tool over standard drivers'
+		},
+		{
+			job: 'Build with AI',
+			databricks: 'Mosaic AI, MLflow',
+			scalake: 'Vector and text search, model serving, the MLflow API'
+		}
 	];
 
-	const resultRows = [
-		{ path: 'research/iceberg.md', title: 'Open table formats', score: '0.98' },
-		{ path: 'notes/duckdb.md', title: 'Local analytics at scale', score: '0.94' },
-		{ path: 'docs/storage.md', title: 'The object store is the lake', score: '0.91' },
+	const order = [
+		{
+			name: 'SQL over files',
+			copy: 'One binary that queries Parquet, CSV, JSON and Markdown, on your laptop or in S3.'
+		},
+		{
+			name: 'Tables',
+			copy: 'Transactions, time travel and compaction on Iceberg. Delta Lake alongside it.'
+		},
+		{
+			name: 'A server',
+			copy: 'A shared catalog, permissions, and a web console for the whole team.'
+		},
+		{
+			name: 'A cluster',
+			copy: 'Queries larger than one machine, streaming, pipelines, and the Python SDK.'
+		},
+		{
+			name: 'Everything on top',
+			copy: 'Dashboards, governance, machine learning and search.'
+		}
 	];
-
-	const featuredDocs = [
-		{ id: '0042', title: '# The AI Knowledge Database', status: 'published' },
-		{ id: '0187', title: '# Query the folder as SQL', status: 'indexed' },
-		{ id: '0901', title: '# Keep the files plain', status: 'synced' },
-		{ id: '0314', title: '# Scale the question', status: 'scanned' },
-	];
-
-	onMount(startMotion);
 </script>
 
 <svelte:head>
-	<title>Scalake — The AI Knowledge Database</title>
-	<meta name="description" content="Scalake is the AI Knowledge Database for Markdown lakes." />
+	<title>{title}</title>
+	<meta name="description" content={description} />
+	<meta property="og:title" content={title} />
+	<meta property="og:description" content={description} />
+	<meta property="og:type" content="website" />
 </svelte:head>
 
-<header>
-	<a class="brand" href={resolve('/')} aria-label="Scalake home">
-		<span class="brand-mark">S</span>
-		<span>scalake</span>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="wrap">
+	<a class="brand" href={resolve('/')}>
+		<svg viewBox="0 0 32 32" aria-hidden="true">
+			<path d="M16 2c8 0 14 5 14 13S24 30 15 30 2 24 2 16 8 2 16 2Z" fill="var(--water-0)" />
+			<path d="M17 8c5 0 8 3 8 8s-4 9-9 9-8-4-8-9 4-8 9-8Z" fill="var(--water-2)" />
+			<path d="M17.5 13c3 0 4 2 4 4s-2 4-4 4-4-2-4-4 1-4 4-4Z" fill="var(--water-4)" />
+		</svg>
+		Scalake
 	</a>
-	<nav aria-label="Primary navigation">
-		<a href="#language">Language</a>
-		<a href="#principles">Principles</a>
+	<nav aria-label="Main">
+		<a href="#platform">Platform</a>
+		<a href="#python">SQL and Python</a>
+		<a href="#order">Progress</a>
 	</nav>
-	<a class="header-cta" href="https://id.scalake.com/signup">Join the beta <span>↗</span></a>
+	<a class="source" href={repo}>GitHub</a>
 </header>
 
-<main>
-	<section class="hero">
-		<div class="hero-copy">
-			<p class="eyebrow"><span></span> Query engine for Markdown</p>
-			<h1>the AI Knowledge<br /><em>Database.</em></h1>
-			<p class="hero-lead">
-				Turn millions of text files into one queryable surface.
-				Ask in SQL. Keep everything open.
+<main id="main">
+	<section class="hero wrap">
+		<div class="pitch">
+			<h1>The lakehouse you run yourself</h1>
+			<p class="lead">
+				Scalake is an open source alternative to Databricks. SQL, catalog, pipelines and dashboards
+				come in one binary, over open tables in storage you own.
 			</p>
-			<div class="hero-actions">
-				<a class="button primary" href="mailto:hello@scalake.com">Start querying</a>
-				<a class="button secondary" href="#language">See the language ↓</a>
+			<div class="actions">
+				<a class="button" href={repo}>Follow on GitHub</a>
+				<a class="button quiet" href={waitlist}>Join the waitlist</a>
 			</div>
+			<p class="status">
+				In early development. There is nothing to install yet. This page describes what we are
+				building.
+			</p>
 		</div>
-
-		<div class="lake" aria-label="Markdown documents forming a queryable lake">
-			<div class="lake-label label-source">S3 / MARKDOWN</div>
-			<div class="lake-label label-scale">1,204,882 FILES</div>
-			<div class="document document-a">
-				<span>#</span><i></i><i></i><i></i>
-			</div>
-			<div class="document document-b">
-				<span>##</span><i></i><i></i><i></i>
-			</div>
-			<div class="document document-c">
-				<span>---</span><i></i><i></i><i></i>
-			</div>
-			<div class="document document-d">
-				<span>```</span><i></i><i></i><i></i>
-			</div>
-			<div class="carousel" data-carousel>
-				{#each featuredDocs as doc, index (doc.id)}
-					<article
-						class={['document', 'document-focus', { 'is-active': index === 0 }]}
-						data-slide
-						aria-hidden={index === 0 ? 'false' : 'true'}
-					>
-						<div class="doc-meta">MARKDOWN / {doc.id}</div>
-						<strong>{doc.title}</strong>
-						<i></i><i></i><i></i><i></i>
-						<small>status: {doc.status}</small>
-					</article>
-				{/each}
-			</div>
-			<div class="query-node">?</div>
-			<div class="lake-grid"></div>
+		<div class="chart">
+			<DepthChart />
 		</div>
 	</section>
 
-	<section class="statement" aria-label="Product statement" data-statement>
-		<ol class="statement-steps">
-			<li class="statement-step" data-step style="--i: 0">
-				<span class="step-index">01</span>
-				<span class="step-label">
-					Markdown in.
-					<svg class="step-draw" viewBox="0 0 120 12" preserveAspectRatio="none" aria-hidden="true">
-						<path d="M1 7
-							C 6 3, 9 10, 14 6
-							C 18 3, 19 9, 24 8
-							C 31 6, 33 2, 39 5
-							C 44 8, 48 11, 54 7
-							C 59 3, 63 9, 70 6
-							C 76 3, 78 10, 85 8
-							C 91 5, 95 2, 101 6
-							C 106 9, 111 4, 118 7" pathLength="1"></path>
-					</svg>
-				</span>
-			</li>
-			<li class="statement-sep" aria-hidden="true" data-sep style="--i: 1">
-				<span></span>
-				<em>→</em>
-			</li>
-			<li class="statement-step" data-step style="--i: 2">
-				<span class="step-index">02</span>
-				<span class="step-label">
-					SQL through.
-					<svg class="step-draw" viewBox="0 0 120 12" preserveAspectRatio="none" aria-hidden="true">
-						<path d="M2 6
-							C 5 10, 11 2, 17 7
-							C 21 11, 25 4, 29 5
-							C 35 7, 38 11, 44 6
-							C 49 2, 52 9, 58 8
-							C 65 6, 67 1, 73 5
-							C 78 9, 84 11, 90 6
-							C 95 2, 98 8, 105 7
-							C 110 5, 114 10, 119 6" pathLength="1"></path>
-					</svg>
-				</span>
-			</li>
-			<li class="statement-sep" aria-hidden="true" data-sep style="--i: 3">
-				<span></span>
-				<em>→</em>
-			</li>
-			<li class="statement-step" data-step style="--i: 4">
-				<span class="step-index">03</span>
-				<span class="step-label">
-					Answers out.
-					<svg class="step-draw" viewBox="0 0 120 12" preserveAspectRatio="none" aria-hidden="true">
-						<path d="M1 8
-							C 7 4, 10 11, 16 5
-							C 20 1, 23 9, 28 7
-							C 34 4, 40 11, 46 6
-							C 50 3, 53 10, 59 9
-							C 66 7, 69 2, 75 6
-							C 81 11, 86 3, 92 5
-							C 97 8, 102 11, 108 6
-							C 112 3, 116 9, 119 7" pathLength="1"></path>
-					</svg>
-				</span>
-			</li>
+	<section class="wrap" id="platform">
+		<h2>What you use Databricks for, in the open</h2>
+		<table>
+			<thead>
+				<tr>
+					<th scope="col">You want to</th>
+					<th scope="col">On Databricks</th>
+					<th scope="col">On Scalake, as planned</th>
+				</tr>
+			</thead>
+			<tbody>
+				{#each jobs as row (row.job)}
+					<tr>
+						<th scope="row">{row.job}</th>
+						<td data-label="Databricks">{row.databricks}</td>
+						<td data-label="Scalake">{row.scalake}</td>
+					</tr>
+				{/each}
+			</tbody>
+		</table>
+	</section>
+
+	<section class="python" id="python">
+		<div class="wrap">
+			<h2>One table, from SQL or Python</h2>
+			<p class="intro">
+				The SDK builds a query and the engine runs it, so both give the same answer. Your own Python
+				functions stay in your own process, next to your packages.
+			</p>
+			<div class="code">
+				<figure>
+					<figcaption>SQL</figcaption>
+					<pre><code
+							>SELECT country, sum(amount) AS revenue
+FROM   sales.orders
+WHERE  ordered_at >= DATE '2026-01-01'
+GROUP  BY country
+ORDER  BY revenue DESC
+LIMIT  10;</code
+						></pre>
+				</figure>
+				<figure>
+					<figcaption>Python</figcaption>
+					<pre><code
+							>import scalake as sl
+
+lake = sl.connect("https://lake.example.com")
+orders = lake.table("sales.orders")
+
+(orders.filter(orders.ordered_at >= "2026-01-01")
+       .group_by("country")
+       .agg(revenue=orders.amount.sum())
+       .sort("revenue", descending=True)
+       .limit(10)
+       .to_pandas())</code
+						></pre>
+				</figure>
+			</div>
+			<p class="note">This is the interface we are designing. It may change before the first release.</p>
+		</div>
+	</section>
+
+	<section class="wrap own">
+		<h2>Easy to start, and easy to leave</h2>
+		<div class="reasons">
+			<div>
+				<h3>Your storage</h3>
+				<p>
+					Data stays in your bucket, in Iceberg and Parquet. Any engine that reads them can read your
+					tables, with or without Scalake running.
+				</p>
+			</div>
+			<div>
+				<h3>One binary</h3>
+				<p>
+					The laptop version and the cluster are the same program. No JVM, and no separate database to
+					look after.
+				</p>
+			</div>
+			<div>
+				<h3>Apache 2.0</h3>
+				<p>
+					Use it, change it, and sell what you build on it. The whole platform is in one public
+					repository.
+				</p>
+			</div>
+		</div>
+	</section>
+
+	<section class="wrap" id="order">
+		<h2>What comes first</h2>
+		<p class="intro">
+			Each step is useful before the next one exists. Work is on the first step now.
+		</p>
+		<ol>
+			{#each order as step (step.name)}
+				<li>
+					<h3>{step.name}</h3>
+					<p>{step.copy}</p>
+				</li>
+			{/each}
 		</ol>
 	</section>
 
-	<section class="language" id="language">
-		<div class="section-intro">
-			<p class="section-label">THE LANGUAGE / 01</p>
-			<h2>Ask the lake<br />a precise question.</h2>
-			<p>
-				Files, frontmatter, and content are exposed as familiar columns.
-				One query works locally and at lake scale.
-			</p>
+	<section class="wrap closing">
+		<h2>Build it with us</h2>
+		<p>
+			The code is public from the first commit. Read it, open an issue, or tell us what keeps you on
+			your current platform.
+		</p>
+		<div class="actions">
+			<a class="button" href={repo}>Open the repository</a>
+			<a class="button quiet" href="mailto:hello@scalake.com">hello@scalake.com</a>
 		</div>
-
-		<div class="query-window">
-			<div class="query-bar">
-				<div class="window-dots"><i></i><i></i><i></i></div>
-				<span>query.sql</span>
-				<kbd>⌘ ↵</kbd>
-			</div>
-			<pre><code><span class="muted">-- Search every Markdown file in the lake</span>
-<span class="keyword">SELECT</span> path, title, score
-<span class="keyword">FROM</span> markdown(<span class="string">'s3://knowledge/**/*.md'</span>)
-<span class="keyword">WHERE</span> content <span class="operator">MATCHES</span> <span class="string">'open analytics'</span>
-<span class="keyword">ORDER BY</span> score <span class="keyword">DESC</span>
-<span class="keyword">LIMIT</span> 3;</code></pre>
-			<div class="result">
-				<div class="result-head">
-					<span>path</span><span>title</span><span>score</span>
-				</div>
-				{#each resultRows as row (row.path)}
-					<div class="result-row">
-						<span>{row.path}</span><span>{row.title}</span><span>{row.score}</span>
-					</div>
-				{/each}
-			</div>
-			<div class="query-status">
-				<span><i></i> Query complete</span>
-				<span>1.2M files · 184ms</span>
-			</div>
-		</div>
-	</section>
-
-	<section class="scale-strip">
-		<div>
-			<strong>01</strong>
-			<span>query language</span>
-		</div>
-		<div>
-			<strong>∞</strong>
-			<span>Markdown files</span>
-		</div>
-		<div>
-			<strong>00</strong>
-			<span>format migrations</span>
-		</div>
-	</section>
-
-	<section class="principles" id="principles">
-		<div class="principles-heading">
-			<p class="section-label">PRINCIPLES / 02</p>
-			<h2>A lake should feel<br />like a folder.</h2>
-		</div>
-		<div class="capability-list">
-			{#each capabilities as capability (capability.index)}
-				<article>
-					<span>{capability.index}</span>
-					<h3>{capability.title}</h3>
-					<p>{capability.copy}</p>
-				</article>
-			{/each}
-		</div>
-	</section>
-
-	<section class="architecture" data-architecture>
-		<div class="architecture-pin" data-architecture-pin>
-			<div class="architecture-frame">
-				<div class="architecture-copy">
-					<p class="section-label">THE STACK / 03</p>
-					<h2>Plain files.<br />Serious engine.</h2>
-					<p>
-						Scalake sits directly above your object store. DuckDB executes the
-						query. Iceberg keeps large collections organized. Markdown remains
-						the interface humans can read.
-					</p>
-				</div>
-				<div class="stack" aria-label="Scalake architecture" data-stack>
-					<article class="stack-layer stack-query is-visible" data-card="0" data-depth="0.25">
-						<div class="tile-shine" aria-hidden="true"></div>
-						<div class="tile-grain" aria-hidden="true"></div>
-						<header class="tile-meta">
-							<span>01</span>
-							<em>LIVE</em>
-						</header>
-						<div class="tile-body">
-							<strong>QUERY</strong>
-							<small>SQL</small>
-						</div>
-						<div class="tile-lines" aria-hidden="true"><i></i><i></i><i></i></div>
-					</article>
-					<article class="stack-layer stack-engine" data-card="1" data-depth="0.55">
-						<div class="tile-shine" aria-hidden="true"></div>
-						<div class="tile-grain" aria-hidden="true"></div>
-						<header class="tile-meta">
-							<span>02</span>
-							<em>CORE</em>
-						</header>
-						<div class="tile-body">
-							<strong>SCALAKE</strong>
-							<small>DUCKDB + ICEBERG</small>
-						</div>
-						<div class="tile-lines" aria-hidden="true"><i></i><i></i><i></i></div>
-					</article>
-					<article class="stack-layer stack-data" data-card="2" data-depth="0.9">
-						<div class="tile-shine" aria-hidden="true"></div>
-						<div class="tile-grain" aria-hidden="true"></div>
-						<header class="tile-meta">
-							<span>03</span>
-							<em>STORE</em>
-						</header>
-						<div class="tile-body">
-							<strong>MARKDOWN LAKE</strong>
-							<small>S3 + COMPATIBLE</small>
-						</div>
-						<div class="tile-lines" aria-hidden="true"><i></i><i></i><i></i></div>
-					</article>
-				</div>
-			</div>
-		</div>
-	</section>
-
-	<section class="closing">
-		<p class="eyebrow"><span></span> Private beta</p>
-		<h2>Bring the lake.<br /><em>Ask anything.</em></h2>
-		<a class="button closing-button" href="mailto:hello@scalake.com">
-			Join the beta <span>↗</span>
-		</a>
 	</section>
 </main>
 
-<footer>
-	<a class="brand" href={resolve('/')}>
-		<span class="brand-mark">S</span>
-		<span>scalake</span>
-	</a>
-	<p>The AI Knowledge Database.</p>
-	<div>
-		<a href="mailto:hello@scalake.com">hello@scalake.com</a>
-		<span>© 2026</span>
-	</div>
+<footer class="wrap">
+	<p>© 2026 Scalake. <a href="{repo}/blob/main/LICENSE">Apache License 2.0</a>.</p>
+	<p>
+		Databricks is a trademark of Databricks, Inc. Scalake is an independent project and is not
+		affiliated with or endorsed by Databricks.
+	</p>
 </footer>
