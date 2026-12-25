@@ -1,0 +1,19 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: zig
+layer: library
+tags: [zig]
+
+project:
+  title: Scalake columnar
+  description: Columns in memory, in the Arrow layout.
+
+tasks:
+  # pyarrow is the reference. It is a test tool and never ships.
+  interop:
+    description: Exchange batches with pyarrow. Needs uv
+    script: zig build interop && uv run --no-project --with pyarrow==27.0.0 python tests/interop.py
+    toolchains: system
+    inputs:
+      - group://zig
+      - /.prototools

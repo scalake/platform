@@ -15,6 +15,7 @@ SDK.
 | `apps/site` | The website, a static SvelteKit build |
 | `apps/scalake` | The `scalake` binary |
 | `packages/core` | The Zig library the binary is built from |
+| `packages/columnar` | Columns in memory, in the [Arrow](https://arrow.apache.org/) layout |
 | `.moon` | [moon](https://moonrepo.dev/) workspace configuration |
 | `.specify` | [Spec Kit](https://github.com/github/spec-kit) templates and the project constitution |
 
@@ -27,6 +28,7 @@ You need [moon](https://moonrepo.dev/docs/install), [Bun](https://bun.sh/) and
 bun install
 moon run :check        # check formatting and types in every project
 moon run :test         # run the tests
+moon run :interop      # compare with pyarrow, needs uv
 moon run :build        # build every project
 apps/scalake/zig-out/bin/scalake version
 moon run site:dev      # the website on http://localhost:5173

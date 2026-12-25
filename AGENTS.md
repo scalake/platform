@@ -21,6 +21,7 @@ bun install
 moon run site:dev      # dev server on localhost:5173; run it in the background
 moon run :check        # formatting and types
 moon run :test         # tests
+moon run :interop      # compare with other implementations, needs uv
 moon run :build        # build every project
 ```
 
