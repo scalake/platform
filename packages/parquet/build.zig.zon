@@ -1,0 +1,13 @@
+.{
+    .name = .parquet,
+    .version = "0.0.1",
+    .fingerprint = 0xffe52780c46a1709,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .types = .{ .path = "../types" },
+        .columnar = .{ .path = "../columnar" },
+        .compress = .{ .path = "../compress" },
+        .storage = .{ .path = "../storage" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

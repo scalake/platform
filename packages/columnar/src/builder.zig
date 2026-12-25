@@ -112,14 +112,14 @@ fn pad(comptime T: type, arena: Allocator, buffer: *Buffer(T)) Allocator.Error!v
 }
 
 /// Bytes of the values that do not fit in a view.
-const Blocks = struct {
+pub const Blocks = struct {
     done: std.ArrayList([]const u8) = .empty,
     current: std.ArrayList(u8) = .empty,
 
     const first_size = 4 * 1024;
     const largest_size = 1024 * 1024;
 
-    fn store(self: *Blocks, arena: Allocator, value: []const u8) (Allocator.Error || error{ValueTooLong})!View {
+    pub fn store(self: *Blocks, arena: Allocator, value: []const u8) (Allocator.Error || error{ValueTooLong})!View {
         const len = std.math.cast(i32, value.len) orelse return error.ValueTooLong;
         if (value.len <= View.inline_max) {
             var view: View = .empty;
@@ -144,7 +144,7 @@ const Blocks = struct {
         } } };
     }
 
-    fn finish(self: *Blocks, arena: Allocator) Allocator.Error![]const []const u8 {
+    pub fn finish(self: *Blocks, arena: Allocator) Allocator.Error![]const []const u8 {
         if (self.current.items.len > 0) try self.done.append(arena, self.current.items);
         self.current = .empty;
         return self.done.items;

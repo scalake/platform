@@ -14,6 +14,7 @@ pub const DataType = @import("types").DataType;
 pub const View = array.View;
 pub const Batch = batch.Batch;
 pub const Field = batch.Field;
+pub const Blocks = builder.Blocks;
 pub const Builder = builder.Builder;
 pub const ValueBuilder = builder.ValueBuilder;
 

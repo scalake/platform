@@ -2,6 +2,7 @@
 
 pub const storage = @import("storage.zig");
 pub const conformance = @import("conformance.zig");
+pub const memory = @import("memory.zig");
 
 pub const Storage = storage.Storage;
 pub const Object = storage.Object;

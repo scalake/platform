@@ -1,0 +1,33 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: zig
+layer: library
+tags: [zig]
+dependsOn: [types, columnar, compress, storage]
+
+project:
+  title: Scalake Parquet
+  description: Reads Parquet files into columnar batches.
+
+fileGroups:
+  dependencies:
+    - /packages/{types,columnar,compress,storage}/src/**/*
+    - /packages/{types,columnar,compress,storage}/build.zig
+    - /packages/{types,columnar,compress,storage}/build.zig.zon
+
+tasks:
+  test:
+    inputs:
+      - group://dependencies
+
+  # pyarrow and the files of apache/parquet-testing are test tools and never ship.
+  interop:
+    description: Compare with pyarrow on the apache/parquet-testing files. Needs uv
+    script: >-
+      zig build interop fuzz-install &&
+      uv run --no-project --with pyarrow==27.0.0 python tests/interop.py
+    toolchains: system
+    inputs:
+      - group://zig
+      - group://dependencies
+      - /.prototools
