@@ -1,0 +1,9 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: zig
+layer: library
+tags: [zig]
+
+project:
+  title: Scalake storage
+  description: One interface over the places objects are stored.

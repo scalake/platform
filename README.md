@@ -15,6 +15,7 @@ SDK.
 | `apps/site` | The website, a static SvelteKit build |
 | `apps/scalake` | The `scalake` binary |
 | `packages/core` | The Zig library the binary is built from |
+| `packages/storage` | One interface over object storage, with local files behind it |
 | `packages/types` | SQL types, casts, and a time zone database that is part of the binary |
 | `packages/columnar` | Columns in memory, in the [Arrow](https://arrow.apache.org/) layout |
 | `.moon` | [moon](https://moonrepo.dev/) workspace configuration |

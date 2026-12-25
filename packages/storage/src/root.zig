@@ -1,0 +1,18 @@
+//! One interface over the places objects are stored.
+
+pub const storage = @import("storage.zig");
+pub const conformance = @import("conformance.zig");
+
+pub const Storage = storage.Storage;
+pub const Object = storage.Object;
+pub const Range = storage.Range;
+pub const ETag = storage.ETag;
+pub const Error = storage.Error;
+pub const Local = @import("local.zig").Local;
+
+test {
+    _ = storage;
+    _ = conformance;
+    _ = @import("local.zig");
+    _ = @import("reads.zig");
+}
