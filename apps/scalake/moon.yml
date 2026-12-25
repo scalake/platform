@@ -1,0 +1,31 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: zig
+layer: application
+stack: backend
+tags: [zig]
+dependsOn: [core]
+
+project:
+  title: scalake
+  description: The Scalake binary.
+
+tasks:
+  build:
+    description: Build the binary into apps/scalake/zig-out/bin
+    # The commit is a label. It is left out of the cache key on purpose, so a
+    # commit that does not touch the sources does not rebuild the binary.
+    script: zig build -Dcommit="$(git describe --always --dirty --exclude '*' 2>/dev/null)"
+    inputs:
+      - group://zig
+      - /packages/core/src/**/*
+      - /packages/core/build.zig
+      - /packages/core/build.zig.zon
+      - /.prototools
+    outputs:
+      - zig-out
+  test:
+    inputs:
+      - /packages/core/src/**/*
+      - /packages/core/build.zig
+      - /packages/core/build.zig.zon

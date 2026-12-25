@@ -10,19 +10,21 @@
 ## Layout
 
 moon projects live in `apps/*` (what ships) and `packages/*` (Zig libraries).
-Each has a `moon.yml`. Zig projects set `toolchains.default: system`, because
-moon has no Zig toolchain.
+Each has a `moon.yml`. A Zig project is tagged `zig` and inherits `check` and
+`test` from `.moon/tasks/zig.yml`; they run the `zig` on `PATH`, because moon has
+no Zig toolchain. `packages/core/build.zig` refuses any version but the pinned one.
 
 ## Commands
 
 ```
 bun install
 moon run site:dev      # dev server on localhost:5173; run it in the background
-moon run :check        # type-check every project
+moon run :check        # formatting and types
+moon run :test         # tests
 moon run :build        # build every project
 ```
 
-Run `moon run :check :build` before a commit.
+Run `moon run :check :test :build` before a commit.
 
 ## Planning
 

@@ -1,0 +1,8 @@
+.{
+    .name = .scalake,
+    .version = "0.0.1",
+    .fingerprint = 0xe9eaf8d6b72cb4d4,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{ .core = .{ .path = "../../packages/core" } },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

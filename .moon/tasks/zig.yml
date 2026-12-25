@@ -1,0 +1,32 @@
+$schema: 'https://moonrepo.dev/schemas/tasks.json'
+
+# Tasks shared by every project tagged `zig`.
+inheritedBy:
+  tags: [zig]
+
+fileGroups:
+  zig:
+    - src/**/*
+    - tests/**/*
+    - build.zig
+    - build.zig.zon
+
+taskOptions:
+  mergeInputs: append
+
+tasks:
+  check:
+    description: Check the formatting
+    command: zig fmt --check .
+    toolchains: system
+    inputs:
+      - group://zig
+      - /.prototools
+
+  test:
+    description: Run the tests
+    command: zig build test --summary all
+    toolchains: system
+    inputs:
+      - group://zig
+      - /.prototools

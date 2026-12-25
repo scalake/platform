@@ -14,7 +14,11 @@ concurrency:
 
 jobs:
   moon:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,4 +26,10 @@ jobs:
           persist-credentials: false
       # Installs the moon version pinned in .prototools; moon installs bun.
       - uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
-      - run: moon run :check :build
+      # moon has no Zig toolchain. The version is read from .prototools.
+      - id: zig
+        run: sed -n 's/^zig = "\(.*\)"/version=\1/p' .prototools >> "$GITHUB_OUTPUT"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ steps.zig.outputs.version }}
+      - run: moon run :check :test :build

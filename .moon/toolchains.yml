@@ -1,7 +1,7 @@
 $schema: 'https://moonrepo.dev/schemas/toolchains.json'
 
-# Versions come from .prototools. moon has no Zig toolchain, so Zig projects set
-# `toolchains.default: system` and run the pinned `zig`.
+# Versions come from .prototools. moon has no Zig toolchain, so Zig tasks run
+# the `zig` on PATH; see tasks/zig.yml.
 javascript:
   packageManager: bun
   # bun has no dedupe command

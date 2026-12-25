@@ -4,7 +4,7 @@ An open source alternative to Databricks: a lakehouse you run yourself, on open
 formats, in storage you own.
 
 Scalake is at the start. The engine is not written yet; this repository holds
-the workspace and the website. The platform will be written in
+the workspace, a `scalake` binary that reports its version, and the website. The platform will be written in
 [Zig](https://ziglang.org/) and its web interface in [Svelte](https://svelte.dev/). Python support will come as an
 SDK.
 
@@ -13,21 +13,23 @@ SDK.
 | Path | What it is |
 | :-- | :-- |
 | `apps/site` | The website, a static SvelteKit build |
-| `apps/*` | What ships. The server and the console will live here |
-| `packages/*` | The Zig libraries the apps are built from |
+| `apps/scalake` | The `scalake` binary |
+| `packages/core` | The Zig library the binary is built from |
 | `.moon` | [moon](https://moonrepo.dev/) workspace configuration |
 | `.specify` | [Spec Kit](https://github.com/github/spec-kit) templates and the project constitution |
 
 ## Development
 
-You need [moon](https://moonrepo.dev/docs/install) and [Bun](https://bun.sh/).
-`.prototools` pins the versions.
+You need [moon](https://moonrepo.dev/docs/install), [Bun](https://bun.sh/) and
+[Zig](https://ziglang.org/download/) 0.16.0. `.prototools` pins the versions.
 
 ```sh
 bun install
-moon run site:dev      # http://localhost:5173
-moon run :check        # type-check every project
+moon run :check        # check formatting and types in every project
+moon run :test         # run the tests
 moon run :build        # build every project
+apps/scalake/zig-out/bin/scalake version
+moon run site:dev      # the website on http://localhost:5173
 ```
 
 ## Publishing the website
