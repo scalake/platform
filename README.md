@@ -5,7 +5,8 @@ formats, in storage you own.
 
 Scalake is at the start. The engine is not written yet; this repository holds
 the workspace and the website. The platform will be written in
-[Zig](https://ziglang.org/) and its web interface in [Svelte](https://svelte.dev/).
+[Zig](https://ziglang.org/) and its web interface in [Svelte](https://svelte.dev/). Python support will come as an
+SDK.
 
 ## Layout
 
@@ -37,3 +38,7 @@ A push to `main` that changes the site publishes it to
 `moon run site:deploy` publishes it to Cloudflare Workers on `scalake.com` and
 `www.scalake.com`. It needs `bunx wrangler login` with access to the
 `scalake.com` zone and permission to edit DNS.
+
+## License
+
+[Apache License 2.0](LICENSE)

@@ -2,6 +2,8 @@
 
 - The platform (engine, server, command line) is written in Zig.
 - Every web interface, including the website, is written in Svelte 5 with SvelteKit.
+- Python is offered only through an SDK that runs in the user's process. The
+  platform never embeds or runs Python.
 - Bun is the package manager and JavaScript runtime. moon runs every task.
 - `.prototools` pins moon, Bun and Zig.
 

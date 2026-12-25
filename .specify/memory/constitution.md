@@ -8,9 +8,10 @@ list is checked against this page.
 ### I. Zig and Svelte
 
 The platform is written in Zig: engine, storage, catalog, server, cluster and
-command line. Everything shown in a browser is written in Svelte. Another
-language enters only where a user brings it (Python in a notebook) or where a
-client library has to be native to its users. Each case is named in a plan.
+command line. Everything shown in a browser is written in Svelte. Python
+is offered through the SDK: a client library that runs in the user's own
+process. The platform never embeds or runs Python. Another client library needs
+a named case in a plan.
 
 ### II. Correct Before Fast (NON-NEGOTIABLE)
 
@@ -52,6 +53,7 @@ before work starts.
 - **Layout.** `apps/` holds what ships, `packages/` holds the libraries it is
   built from. Each is a moon project, and moon tasks are the only entry point CI
   uses.
+- **License.** Apache-2.0. A dependency must have a compatible license.
 - **Versions.** `.prototools` pins moon, Bun and Zig.
 - **Public repository.** `specs/` stays local and is never committed. Committed
   files do not link to it.
@@ -73,4 +75,4 @@ This constitution takes precedence over habit. An amendment is a commit that
 edits this file, raises the version, and updates the specs it affects.
 Principle II cannot be waived for a single wave.
 
-**Version**: 1.0.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-25
+**Version**: 1.1.0 | **Ratified**: 2026-12-25 | **Last Amended**: 2026-12-25
