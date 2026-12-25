@@ -135,13 +135,14 @@ pub const Local = struct {
             .existed;
         self.root.rename(temporary, self.root, key, io) catch |err| return named(err);
         if (self.options.sync) {
-            try self.syncDir(parent);
+            // The new version can be seen from here on
+            self.syncDir(parent) catch return error.OutcomeUnknown;
             // New folders are entries in their own parents
             if (created != .existed) {
                 var path = parent;
                 while (path) |p| {
                     path = std.fs.path.dirnamePosix(p);
-                    try self.syncDir(path);
+                    self.syncDir(path) catch return error.OutcomeUnknown;
                 }
             }
         }
@@ -165,7 +166,7 @@ pub const Local = struct {
         while (parent) |path| : (parent = std.fs.path.dirnamePosix(path)) {
             self.root.deleteDir(io, path) catch break;
         }
-        if (self.options.sync) try self.syncDir(parent);
+        if (self.options.sync) self.syncDir(parent) catch return error.OutcomeUnknown;
     }
 
     fn lockChanges(self: *Local) Error!File {

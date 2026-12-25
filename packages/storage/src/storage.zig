@@ -18,6 +18,9 @@ pub const Error = error{
     NoSpace,
     /// The device or the service failed.
     IoFailed,
+    /// The change may have happened or not: the answer was lost. Read the object
+    /// before trying again.
+    OutcomeUnknown,
     SystemResources,
 } || Allocator.Error || std.Io.Cancelable;
 
@@ -126,6 +129,7 @@ pub const Storage = struct {
 
     /// The page lives in `arena`.
     pub fn list(self: Storage, arena: Allocator, options: ListOptions) Error!Page {
+        std.debug.assert(options.limit > 0);
         return self.vtable.list(self.context, arena, options);
     }
 

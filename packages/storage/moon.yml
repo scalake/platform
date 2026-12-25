@@ -3,7 +3,31 @@ $schema: 'https://moonrepo.dev/schemas/project.json'
 language: zig
 layer: library
 tags: [zig]
+dependsOn: [types]
 
 project:
   title: Scalake storage
   description: One interface over the places objects are stored.
+
+fileGroups:
+  types:
+    - /packages/types/src/**/*
+    - /packages/types/build.zig
+    - /packages/types/build.zig.zon
+
+tasks:
+  test:
+    inputs:
+      - group://types
+      - src/sigv4_cases.json
+
+  # Needs uv and Go
+  interop:
+    description: Compare signatures with botocore and run the storage suite against MinIO. Needs uv and Go
+    script: uv run --no-project --with botocore==1.45.8 python tests/interop.py
+    toolchains: system
+    inputs:
+      - group://zig
+      - group://types
+      - src/sigv4_cases.json
+      - /.prototools
