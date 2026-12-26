@@ -25,6 +25,9 @@ node_modules/
 # logs
 *.log
 
+# benchmark results of this machine
+packages/bench/results/
+
 # environment variables
 .env
 .env.*

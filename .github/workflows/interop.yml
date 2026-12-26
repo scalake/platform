@@ -24,6 +24,8 @@ jobs:
       matrix:
         # Suites that take longest are spread over several machines
         include:
+          - { package: bench, parts: same }
+          - { package: bench, parts: planted }
           - { package: columnar }
           - { package: compress }
           - { package: exec, parts: values random aggregates joins regex }
@@ -74,3 +76,9 @@ jobs:
         env:
           PACKAGE: ${{ matrix.package }}
           INTEROP_PARTS: ${{ matrix.parts }}
+      # Every time that was measured, with machine and commit
+      - if: matrix.package == 'bench'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ matrix.parts }}
+          path: packages/bench/results/*.json

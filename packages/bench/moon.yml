@@ -1,0 +1,24 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: python
+layer: tool
+
+project:
+  title: Scalake benchmarks
+  description: Compares the speed of two builds.
+
+# DuckDB makes the TPC-H tables. It is a test tool and never ships.
+tasks:
+  compare:
+    description: Compare two commits, or `work` for the files as they are, for example `moon run bench:compare -- main work`. Needs uv
+    command: uv run --no-project --with duckdb==2.0.1 python bench.py compare
+    toolchains: system
+    options:
+      cache: false
+      runInCI: false
+  interop:
+    description: Check the harness itself. The same commit twice shows no difference, and one made 5% slower is caught. Needs uv
+    script: uv run --no-project --with duckdb==2.0.1 python bench.py check $INTEROP_PARTS
+    toolchains: system
+    options:
+      cache: false

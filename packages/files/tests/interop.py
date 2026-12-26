@@ -24,6 +24,7 @@ import pyarrow.compute  # noqa: F401
 PACKAGE = Path(__file__).parent.parent
 sys.path.insert(0, str(PACKAGE.parent / "storage/tests"))
 import clickbench  # noqa: E402
+from tpch_files import TABLES, on_files  # noqa: E402
 from s3_server import NAME, s3 as s3_server  # noqa: E402
 
 lib = ctypes.CDLL(str(PACKAGE / "zig-out/lib/libinterop.so"))
@@ -304,16 +305,7 @@ def s3(folder):
         print(f"patterns and mistakes on {NAME} are as they should be", flush=True)
 
 
-# Those that need no subquery
 QUERIES = range(1, 23)
-TABLES = "customer lineitem nation orders part partsupp region supplier".split()
-
-
-def on_files(text, folder):
-    """Reads the tables from files."""
-    name = re.compile(rf"(?<!as )\b({'|'.join(TABLES)})\b(\s+(?:as\s+)?(?:n[12]|l[123])\b)?", re.I)
-    file = lambda m: f"'{folder}/{m[1]}.parquet' {m[2] or 'as ' + m[1]}"
-    return re.sub(r"\bFROM\b.*?(?=\bWHERE\b|\bGROUP BY\b|\bORDER BY\b|$)", lambda m: name.sub(file, m[0]), text, flags=re.S | re.I)
 
 
 def queries(folder):
