@@ -20,9 +20,9 @@ tasks:
     inputs:
       - group://dependencies
 
-  # DuckDB, pyarrow, botocore and MinIO are test tools and never ship.
+  # DuckDB, pyarrow and botocore are test tools and never ship.
   interop:
-    description: Compare queries on files with DuckDB, and run TPC-H Q6 on local files and MinIO. Needs uv and Go
+    description: Compare queries on files with DuckDB, and run TPC-H Q6 on local files and on S3 in memory, or MinIO with SCALAKE_S3=minio. Needs uv
     script: >-
       zig build interop &&
       uv run --no-project --with duckdb==2.0.1 --with pyarrow==27.0.0 --with botocore==1.45.8 python tests/interop.py
@@ -30,5 +30,5 @@ tasks:
     inputs:
       - group://zig
       - group://dependencies
-      - /packages/storage/tests/minio.py
+      - /packages/storage/tests/s3_server.py
       - /.prototools

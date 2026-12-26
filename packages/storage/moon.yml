@@ -21,9 +21,9 @@ tasks:
       - group://types
       - src/sigv4_cases.json
 
-  # Needs uv and Go
+  # Needs uv
   interop:
-    description: Compare signatures with botocore and run the storage suite against MinIO. Needs uv and Go
+    description: Compare signatures with botocore and run the storage suite against an S3 server in memory, or MinIO with SCALAKE_S3=minio, which needs Go. Needs uv
     script: uv run --no-project --with botocore==1.45.8 python tests/interop.py
     toolchains: system
     inputs:

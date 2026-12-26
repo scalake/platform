@@ -34,7 +34,7 @@ jobs:
           version: ${{ steps.zig.outputs.version }}
       - run: moon run :check :test :build
 
-  # Against DuckDB, pyarrow, zoneinfo, botocore, MinIO and others. Each package
+  # Against DuckDB, pyarrow, zoneinfo, botocore and others. Each package
   # has a machine of its own, as together they take many times as long.
   interop:
     name: interop (${{ matrix.package }})
@@ -70,12 +70,12 @@ jobs:
         with:
           cache-suffix: ${{ matrix.package }}
           cache-dependency-glob: packages/${{ matrix.package }}/moon.yml
-      # MinIO, built from source, and test files. Their folders are named after their
-      # versions, so what an older cache has is right or not looked at.
+      # Test files. Their folders are named after their versions, so what an older
+      # cache has is right or not looked at.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/scalake
-          key: tools-${{ matrix.package }}-${{ hashFiles(format('packages/{0}/tests/*.py', matrix.package), 'packages/storage/tests/minio.py') }}
+          key: tools-${{ matrix.package }}-${{ hashFiles(format('packages/{0}/tests/*.py', matrix.package)) }}
           restore-keys: tools-${{ matrix.package }}-
       - run: moon run "$PACKAGE:interop"
         env:

@@ -20,7 +20,7 @@ import pyarrow as pa
 
 PACKAGE = Path(__file__).parent.parent
 sys.path.insert(0, str(PACKAGE.parent / "storage/tests"))
-from minio import minio  # noqa: E402
+from s3_server import NAME, s3 as s3_server  # noqa: E402
 
 lib = ctypes.CDLL(str(PACKAGE / "zig-out/lib/libinterop.so"))
 lib.open.restype = ctypes.c_void_p
@@ -241,13 +241,13 @@ def tpch(folder):
 
 
 def s3(folder):
-    with minio() as (client, environ):
+    with s3_server() as (client, environ):
         with open(f"{folder}/lineitem.parquet", "rb") as f:
             client.put_object(Bucket="scalake", Key="tpch/lineitem.parquet", Body=f)
         client.put_object(Bucket="scalake", Key="small/1.csv", Body=b"x\n1\n")
         client.put_object(Bucket="scalake", Key="small/2.csv", Body=b"x\n2\n")
         session = Session({k: v for k, v in environ.items() if k.startswith("AWS_")})
-        q6(session, "s3://scalake/tpch/lineitem.parquet", "Parquet on MinIO")
+        q6(session, "s3://scalake/tpch/lineitem.parquet", f"Parquet on {NAME}")
         assert session.rows("select x from 's3://scalake/small/*.csv'") == [(1,), (2,)]
         for text, message in {
             "select * from 's3://scalake/none.csv'": "s3://scalake/none.csv: there is no such file",
@@ -257,7 +257,7 @@ def s3(folder):
                 raise AssertionError(session.rows(text))
             except Failed as e:
                 assert str(e) == message, e
-        print("patterns and mistakes on MinIO are as they should be", flush=True)
+        print(f"patterns and mistakes on {NAME} are as they should be", flush=True)
 
 
 def cancel(folder):
