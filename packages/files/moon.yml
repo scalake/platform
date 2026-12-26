@@ -1,0 +1,34 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: zig
+layer: library
+tags: [zig]
+dependsOn: [types, columnar, compress, storage, parquet, textfile, markdown, sql, plan, exec]
+
+project:
+  title: Scalake files
+  description: Queries files in folders and in S3.
+
+fileGroups:
+  dependencies:
+    - /packages/{types,columnar,compress,storage,parquet,textfile,markdown,sql,plan,exec}/src/**/*
+    - /packages/{types,columnar,compress,storage,parquet,textfile,markdown,sql,plan,exec}/build.zig
+    - /packages/{types,columnar,compress,storage,parquet,textfile,markdown,sql,plan,exec}/build.zig.zon
+
+tasks:
+  test:
+    inputs:
+      - group://dependencies
+
+  # DuckDB, pyarrow, botocore and MinIO are test tools and never ship.
+  interop:
+    description: Compare queries on files with DuckDB, and run TPC-H Q6 on local files and MinIO. Needs uv and Go
+    script: >-
+      zig build interop &&
+      uv run --no-project --with duckdb==2.0.1 --with pyarrow==27.0.0 --with botocore==1.45.8 python tests/interop.py
+    toolchains: system
+    inputs:
+      - group://zig
+      - group://dependencies
+      - /packages/storage/tests/minio.py
+      - /.prototools

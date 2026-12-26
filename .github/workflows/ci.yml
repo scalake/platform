@@ -36,6 +36,6 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/scalake
-          key: test-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/storage/tests/interop.py', 'packages/parquet/tests/interop.py', 'packages/textfile/tests/interop.py', 'packages/markdown/tests/interop.py', 'packages/exec/tests/interop.py') }}
+          key: test-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/storage/tests/minio.py', 'packages/parquet/tests/interop.py', 'packages/textfile/tests/interop.py', 'packages/markdown/tests/interop.py', 'packages/exec/tests/interop.py') }}
       # Against DuckDB, pyarrow, zoneinfo, botocore, MinIO and others
       - run: moon run :interop

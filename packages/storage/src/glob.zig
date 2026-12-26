@@ -3,6 +3,8 @@
 //! character as it is.
 
 const std = @import("std");
+const interface = @import("storage.zig");
+const Allocator = std.mem.Allocator;
 
 /// How all matching keys begin.
 pub fn prefix(pattern: []const u8) []const u8 {
@@ -102,6 +104,48 @@ fn matchOne(pattern: []const u8, c: []const u8) ?usize {
         },
     }
 }
+
+/// The files that a pattern names, a page of the listing at a time.
+pub const Files = struct {
+    store: interface.Storage,
+    pattern: []const u8,
+    page: std.heap.ArenaAllocator,
+    entries: []const interface.Entry = &.{},
+    index: usize = 0,
+    more: bool = true,
+
+    pub fn init(gpa: Allocator, store: interface.Storage, pattern: []const u8) Files {
+        return .{ .store = store, .pattern = pattern, .page = .init(gpa) };
+    }
+
+    pub fn deinit(self: *Files) void {
+        self.page.deinit();
+    }
+
+    /// The entry is valid until the next call.
+    pub fn next(self: *Files) interface.Error!?interface.Entry {
+        while (true) {
+            if (self.index < self.entries.len) {
+                defer self.index += 1;
+                const entry = self.entries[self.index];
+                if (matches(self.pattern, entry.key)) return entry;
+                continue;
+            }
+            if (!self.more) return null;
+            var buffer: [1024]u8 = undefined;
+            const last: ?[]const u8 = if (self.entries.len == 0) null else blk: {
+                const key = self.entries[self.entries.len - 1].key;
+                @memcpy(buffer[0..key.len], key); // keys are not longer
+                break :blk buffer[0..key.len];
+            };
+            _ = self.page.reset(.retain_capacity);
+            const page = try self.store.list(self.page.allocator(), .{ .prefix = prefix(self.pattern), .after = last });
+            self.entries = page.entries;
+            self.index = 0;
+            self.more = page.truncated;
+        }
+    }
+};
 
 test matches {
     const yes = [_][2][]const u8{

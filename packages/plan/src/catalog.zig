@@ -10,7 +10,20 @@ pub const Table = struct {
     /// As it is shown
     name: []const u8,
     columns: []const types.DataType.Field,
+    /// For who runs the plan: where the rows come from
+    source: ?*const anyopaque = null,
 };
+
+/// `read_csv('a.csv', header = false)`
+pub const Request = struct {
+    /// Null for a file in FROM: `FROM 'a.csv'`
+    name: ?[]const u8,
+    arguments: []const Argument,
+
+    pub const Argument = struct { name: ?[]const u8 = null, value: types.Value };
+};
+
+pub const Answer = union(enum) { table: Table, refused: []const u8, unknown };
 
 pub const Error = error{CatalogFailed} || Allocator.Error;
 
@@ -23,10 +36,17 @@ pub const Catalog = struct {
         table: *const fn (context: *const anyopaque, arena: Allocator, path: []const []const u8) Error!?Table,
         /// Names to offer instead of an unknown one
         names: *const fn (context: *const anyopaque, arena: Allocator) Error![]const []const u8,
+        function: *const fn (context: *const anyopaque, arena: Allocator, request: Request) Error!Answer = noFunction,
     };
 
     pub fn table(c: Catalog, arena: Allocator, path: []const []const u8) Error!?Table {
         return c.vtable.table(c.context, arena, path);
+    }
+    pub fn function(c: Catalog, arena: Allocator, request: Request) Error!Answer {
+        return c.vtable.function(c.context, arena, request);
+    }
+    fn noFunction(_: *const anyopaque, _: Allocator, _: Request) Error!Answer {
+        return .unknown;
     }
     pub fn names(c: Catalog, arena: Allocator) Error![]const []const u8 {
         return c.vtable.names(c.context, arena);

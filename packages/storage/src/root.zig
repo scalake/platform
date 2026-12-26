@@ -2,6 +2,7 @@
 
 pub const storage = @import("storage.zig");
 pub const conformance = @import("conformance.zig");
+pub const glob = @import("glob.zig");
 pub const memory = @import("memory.zig");
 
 pub const Storage = storage.Storage;
@@ -15,6 +16,7 @@ pub const S3 = @import("s3.zig").S3;
 test {
     _ = storage;
     _ = conformance;
+    _ = glob;
     _ = @import("local.zig");
     _ = @import("reads.zig");
     _ = @import("s3.zig");

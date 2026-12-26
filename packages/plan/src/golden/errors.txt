@@ -390,7 +390,7 @@ line 1, column 15: there is no table function generate_series
 
 select * from 'a.parquet'
 ----
-line 1, column 15: reading files is not supported yet
+line 1, column 15: files cannot be read here
   select * from 'a.parquet'
                 ^^^^^^^^^^^
 

@@ -6,7 +6,6 @@ const storage = @import("storage");
 const textfile = @import("textfile");
 const types = @import("types");
 const block = @import("block.zig");
-const glob = @import("glob.zig");
 const yaml = @import("yaml.zig");
 const Batch = columnar.Batch;
 const DataType = types.DataType;
@@ -31,7 +30,13 @@ pub const Options = struct {
     max_file: usize = 16 << 20,
     max_columns: usize = 1000,
     zone: types.Zone = .utc,
+    /// Stands before every key in `path`
+    path_prefix: []const u8 = "",
+    /// What an earlier look at the same files found. Must live as long.
+    schema: ?Schema = null,
 };
+
+pub const Schema = struct { columns: []const Field, front: DataType };
 
 const heading: DataType = .{ .@"struct" = &.{
     .{ .name = "level", .type = .int32, .nullable = false },
@@ -95,7 +100,8 @@ fn isMark(line: []const u8, mark: []const u8) bool {
 pub const Source = struct {
     gpa: Allocator,
     arena: std.heap.ArenaAllocator,
-    files: Files,
+    files: storage.glob.Files,
+    prefix: []const u8,
     options: Options,
     columns: []const Field,
     /// The front matter as one struct
@@ -109,8 +115,20 @@ pub const Source = struct {
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
         const own = try arena.dupe(u8, pattern);
+        const prefix = try arena.dupe(u8, options.path_prefix);
 
-        var files: Files = .init(gpa, store, own);
+        if (options.schema) |known| return .{
+            .gpa = gpa,
+            .files = .init(gpa, store, own),
+            .prefix = prefix,
+            .arena = arena_state,
+            .options = options,
+            .columns = known.columns,
+            .front = known.front,
+            .conversion = .{ .zone = options.zone },
+        };
+
+        var files: storage.glob.Files = .init(gpa, store, own);
         defer files.deinit();
         var guess: textfile.infer.Guess = .{ .kind = .object };
         var scratch: std.heap.ArenaAllocator = .init(gpa);
@@ -119,6 +137,7 @@ pub const Source = struct {
         defer nodes.deinit(gpa);
         for (0..options.sample_files) |_| {
             const file = try files.next() orelse break;
+            if (!isWanted(own, file.key)) continue;
             _ = scratch.reset(.{ .retain_with_limit = 1 << 20 });
             const front = try head(scratch.allocator(), store, file, options.max_file) orelse continue;
             switch (try frontNodes(gpa, scratch.allocator(), &nodes, front)) {
@@ -147,6 +166,7 @@ pub const Source = struct {
             .gpa = gpa,
             .arena = arena_state,
             .files = .init(gpa, store, own),
+            .prefix = prefix,
             .options = options,
             .columns = columns,
             .front = front,
@@ -175,6 +195,7 @@ pub const Source = struct {
         var bytes: u64 = 0;
         while (rows.count < self.options.batch_files and bytes < self.options.batch_bytes) {
             const file = try self.files.next() orelse break;
+            if (!isWanted(self.files.pattern, file.key)) continue;
             bytes += file.size;
             try self.row(rows.scratch.allocator(), rows.values, file, &nodes);
             try rows.push();
@@ -184,7 +205,7 @@ pub const Source = struct {
 
     fn row(self: *Source, scratch: Allocator, values: []Value, file: storage.storage.Entry, nodes: *std.ArrayList(textfile.parse.Node)) Error!void {
         @memset(values, .null);
-        values[0] = .{ .bytes = file.key };
+        values[0] = .{ .bytes = try std.mem.concat(scratch, u8, &.{ self.prefix, file.key }) };
         const last = values[values.len - last_columns.len ..];
         const source = switch (try whole(scratch, self.files.store, file, self.options.max_file)) {
             .text => |s| s,
@@ -275,53 +296,11 @@ fn head(arena: Allocator, store: storage.Storage, file: storage.storage.Entry, m
     return null;
 }
 
-/// The files that a pattern names, a page of the listing at a time.
-const Files = struct {
-    store: storage.Storage,
-    pattern: []const u8,
-    page: std.heap.ArenaAllocator,
-    entries: []const storage.storage.Entry = &.{},
-    index: usize = 0,
-    more: bool = true,
-
-    fn init(gpa: Allocator, store: storage.Storage, pattern: []const u8) Files {
-        return .{ .store = store, .pattern = pattern, .page = .init(gpa) };
-    }
-
-    fn deinit(self: *Files) void {
-        self.page.deinit();
-    }
-
-    /// The entry is valid until the next call.
-    fn next(self: *Files) Error!?storage.storage.Entry {
-        while (true) {
-            if (self.index < self.entries.len) {
-                defer self.index += 1;
-                const entry = self.entries[self.index];
-                if (self.isWanted(entry.key)) return entry;
-                continue;
-            }
-            if (!self.more) return null;
-            var buffer: [1024]u8 = undefined;
-            const last: ?[]const u8 = if (self.entries.len == 0) null else blk: {
-                const key = self.entries[self.entries.len - 1].key;
-                @memcpy(buffer[0..key.len], key); // keys are not longer
-                break :blk buffer[0..key.len];
-            };
-            _ = self.page.reset(.retain_capacity);
-            const page = try self.store.list(self.page.allocator(), .{ .prefix = glob.prefix(self.pattern), .after = last });
-            self.entries = page.entries;
-            self.index = 0;
-            self.more = page.truncated;
-        }
-    }
-
-    fn isWanted(self: *const Files, key: []const u8) bool {
-        if (!glob.matches(self.pattern, key)) return false;
-        if (!std.mem.endsWith(u8, self.pattern, "**")) return true;
-        return std.ascii.endsWithIgnoreCase(key, ".md") or std.ascii.endsWithIgnoreCase(key, ".markdown");
-    }
-};
+/// `**` at the end means Markdown files.
+fn isWanted(pattern: []const u8, key: []const u8) bool {
+    if (!std.mem.endsWith(u8, pattern, "**")) return true;
+    return std.ascii.endsWithIgnoreCase(key, ".md") or std.ascii.endsWithIgnoreCase(key, ".markdown");
+}
 
 test split {
     try std.testing.expectEqualDeep(Parts{ .front = "a: 1\n", .body = "x", .body_line = 4 }, split("\xef\xbb\xbf---\na: 1\n--- \r\nx"));

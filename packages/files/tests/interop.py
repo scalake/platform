@@ -1,0 +1,329 @@
+"""Runs queries on files and compares the rows with DuckDB's.
+
+Parts, all by default: random, tpch, s3, cancel."""
+
+import ctypes
+import json
+import math
+import os
+import random
+import sys
+import tempfile
+import threading
+import time
+from collections import Counter
+from decimal import Decimal
+from pathlib import Path
+
+import duckdb
+import pyarrow as pa
+
+PACKAGE = Path(__file__).parent.parent
+sys.path.insert(0, str(PACKAGE.parent / "storage/tests"))
+from minio import minio  # noqa: E402
+
+lib = ctypes.CDLL(str(PACKAGE / "zig-out/lib/libinterop.so"))
+lib.open.restype = ctypes.c_void_p
+lib.start.restype = lib.next.restype = ctypes.c_char_p
+
+
+class Failed(Exception):
+    pass
+
+
+class Session:
+    def __init__(self, environ={}):
+        self.handle = ctypes.c_void_p(lib.open("\n".join(f"{k}={v}" for k, v in environ.items()).encode()))
+
+    def batches(self, text, batch_rows=8192):
+        if error := lib.start(self.handle, text.encode(), ctypes.c_size_t(batch_rows)):
+            raise Failed(error.decode())
+        try:
+            while True:
+                schema, array = ctypes.create_string_buffer(72), ctypes.create_string_buffer(80)
+                error = lib.next(self.handle, schema, array)
+                if error == b"":
+                    return
+                if error:
+                    raise Failed(error.decode())
+                yield pa.RecordBatch._import_from_c(ctypes.addressof(array), ctypes.addressof(schema))
+        finally:
+            lib.finish(self.handle)
+
+    def rows(self, text, batch_rows=8192):
+        return [tuple(row.values()) for batch in self.batches(text, batch_rows) for row in batch.to_pylist()]
+
+    def cancel(self):
+        lib.cancel(self.handle)
+
+
+def duck():
+    db = duckdb.connect()
+    db.sql("set timezone = 'UTC'; set enable_progress_bar = false; set threads = 2")
+    return db
+
+
+# Random queries
+
+TABLE = """create table t as select i::integer as i,
+    case when random() < 0.9 then (random() * 200 - 100)::bigint end as n,
+    case when random() < 0.9 then (random() * 1000)::decimal(9, 2) end as d,
+    case when random() < 0.9 then round(random() * 8 - 4, 3)::double end as f,
+    case when random() < 0.9 then ['', 'a', 'B,"c"', 'é' || chr(10) || 'x', 'a longer text ' || i][1 + (random() * 4)::int] end as s,
+    case when random() < 0.9 then date '2020-02-27' + (random() * 900)::int end as day,
+    case when random() < 0.9 then timestamp '2021-01-01' + to_microseconds((random() * 1e14)::bigint) end as ts,
+    random() < 0.5 as b
+from range({rows}) r(i)"""
+
+VALUES = ["i", "n", "d", "f", "s", "day", "ts", "b", "i + n", "n * 2 - i", "d * 3", "f * f", "length(s)", "upper(s)", "extract(year from day)",
+          "coalesce(n, i)", "case when b then n else -i end", "s || '!'", "day + 1", "n is null", "date_trunc('month', ts)", "abs(f)"]
+CONDITIONS = ["b", "not b", "n > {k}", "n between -{k} and {k}", "d < {k} * 5", "f >= 0", "s like '%a%'", "s = ''", "s is null", "n is not null",
+              "day >= date '2021-01-01'", "extract(month from ts) = 3", "i % 7 = 3", "i < {k} * 30", "n in (1, 2, 3, {k})", "n > {k} or b", "10 // n > 0"]
+TOTALS = ["count(*)", "count(n)", "count(s)", "sum(n)", "sum(i)", "sum(d)", "sum(f)", "sum(d * n)", "sum(case when b then 1 else 0 end)", "sum(n) + count(*)"]
+
+
+def random_query(rnd):
+    def condition():
+        return rnd.choice(CONDITIONS).format(k=rnd.randint(1, 99))
+
+    text = "from T"
+    if rnd.random() < 0.8:
+        text += " where " + " and ".join(condition() for _ in range(rnd.randint(1, 3)))
+    if rnd.random() < 0.3:
+        return f"select {', '.join(rnd.sample(TOTALS, rnd.randint(1, 4)))} {text}"
+    text = f"select {', '.join(rnd.sample(VALUES, rnd.randint(1, 5)))} {text}"
+    if rnd.random() < 0.2:
+        text = f"select * from ({text} limit {rnd.randint(0, 3000)}) as q"
+    if rnd.random() < 0.6:
+        text += f" limit {rnd.choice([0, 1, 5, 100, 5000])}"
+    if rnd.random() < 0.3:
+        text += f" offset {rnd.choice([0, 1, 50, 3000])}"
+    return text
+
+
+def same(a, b):
+    if isinstance(a, float) or isinstance(b, float):
+        if a is None or b is None:
+            return a is b
+        return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9)
+    return a == b
+
+
+def different_files():
+    """Parquet files that do not go together, and a damaged one."""
+    db, ours = duck(), Session()
+    with tempfile.TemporaryDirectory() as folder:
+        for name, query in {"a": "1 as x, 'a' as y", "b": "'b' as y, 2 as x", "c": "1 as x", "d": "1 as x, 2 as z", "e": "1.5 as x, 'a' as y"}.items():
+            db.sql(f"copy (select {query}) to '{folder}/{name}.parquet'")
+        data = Path(f"{folder}/a.parquet").read_bytes()
+        # The order of the columns may differ
+        assert ours.rows(f"select x, y from '{folder}/[ab].parquet'") == [(1, "a"), (2, "b")]
+        for files, message in {
+            "ac": "{}/c.parquet has 1 columns, but {}/a.parquet has 2",
+            "ad": "{}/d.parquet has no column y, but {}/a.parquet has",
+            "ae": "the column x has another type in {}/e.parquet than in {}/a.parquet",
+        }.items():
+            try:
+                raise AssertionError(ours.rows(f"select * from '{folder}/[{files}].parquet'"))
+            except Failed as e:
+                assert str(e) == message.replace("{}", folder), e
+        Path(f"{folder}/g.parquet").write_bytes(data[: len(data) // 2])
+        try:
+            raise AssertionError(ours.rows(f"select * from '{folder}/g.parquet'"))
+        except Failed as e:
+            assert "no Parquet file" in str(e), e
+    print("files that do not go together are refused by name", flush=True)
+
+
+def random_queries(seed, count=400):
+    rnd = random.Random(seed)
+    db, ours, counts = duck(), Session(), Counter()
+    db.sql(f"select setseed({rnd.random()})")
+    with tempfile.TemporaryDirectory() as folder:
+        size = rnd.randint(1, 6000)
+        db.sql(TABLE.format(rows=size))
+        cuts = sorted(rnd.choices(range(size + 1), k=2))
+        for kind, options in {
+            "parquet": f"format parquet, row_group_size {rnd.choice([2048, 4096, 100000])}, compression {rnd.choice(['snappy', 'zstd', 'uncompressed'])}",
+            "csv": "format csv, header",
+            "json": "format json",
+        }.items():
+            for part, (a, b) in enumerate(zip([0, *cuts], [*cuts, size])):
+                # Files without rows have no types in CSV and no columns in JSON
+                if a < b or kind == "parquet":
+                    db.sql(f"copy (select * from t where i >= {a} and i < {b} order by i) to '{folder}/{part}.{kind}' ({options})")
+        # The types come from the first file, which may be small. Theirs are then set to ours.
+        sources = {"parquet": f"read_parquet('{folder}/*.parquet')"}
+        for kind in ["csv", "json"]:
+            try:
+                [batch] = ours.batches(f"select * from read_{kind}('{folder}/*.{kind}') limit 1")
+                kinds = {f.name: duck_type(f.type) for f in batch.schema}
+            except Failed as e:
+                raise AssertionError(f"seed {seed}, {kind}: {e}")
+            if kinds != WANTED[kind]:
+                counts[f"{kind} with other types, as the first file is small"] += 1
+                continue
+            sources[kind] = f"read_{kind}('{folder}/*.{kind}')"
+        for _ in range(count):
+            text = random_query(rnd)
+            kind = rnd.choice(list(sources))
+            mine = text.replace("from T", f"from {sources[kind]}")
+            batch_rows = rnd.choice([1, 7, 100, 2048, 8192])
+            casts = ", ".join(f"{name}::{t} as {name}" for name, t in WANTED[kind].items())
+            theirs = text.replace("from T", f"from (select {casts} from t)")
+            try:
+                expected = db.sql(theirs).fetchall()
+            except duckdb.Error as e:
+                expected = str(e)
+            try:
+                found = ours.rows(mine, batch_rows)
+            except Failed as e:
+                found = str(e)
+            errors = [e for e in (expected, found) if isinstance(e, str)]
+            # LIMIT and the order of the conditions decide which rows are divided
+            if len(errors) == 1 and "10 // n" in text and "ivision by zero" in errors[0]:
+                counts["only one divides by a zero"] += 1
+                continue
+            if errors:
+                assert isinstance(expected, str) and isinstance(found, str), f"seed {seed}: {mine}\n{str(expected)[:300]}\n{str(found)[:300]}"
+                counts["fail in both"] += 1
+                continue
+            assert len(expected) == len(found), f"seed {seed}: {mine}\n{len(expected)} rows, not {len(found)}"
+            for a, b in zip(expected, found):
+                assert all(map(same, a, b)), f"seed {seed}, batches of {batch_rows}: {mine}\n{a}\n{b}"
+            counts[f"{kind} the same"] += 1
+    return counts
+
+
+# What the columns of a file are for us
+WANTED = {"parquet": {"i": "integer", "n": "bigint", "d": "decimal(9,2)", "f": "double", "s": "varchar", "day": "date", "ts": "timestamp", "b": "boolean"}}
+WANTED["csv"] = WANTED["parquet"] | {"i": "bigint", "d": "double"}
+WANTED["json"] = WANTED["csv"]
+
+
+def duck_type(t):
+    return {"int64": "bigint", "double": "double", "string": "varchar", "large_string": "varchar", "string_view": "varchar", "bool": "boolean",
+            "date32[day]": "date", "timestamp[us]": "timestamp"}.get(str(t), str(t))
+
+
+# TPC-H
+
+Q6 = """select sum(l_extendedprice * l_discount) as revenue from {}
+where l_shipdate >= cast('1994-01-01' as date) and l_shipdate < cast('1995-01-01' as date)
+  and l_discount between 0.05 and 0.07 and l_quantity < 24"""
+# The published answer for one gigabyte
+ANSWER = Decimal("123141078.2283")
+
+
+def lineitem(folder):
+    start, db = time.monotonic(), duck()
+    db.sql("set threads = 4; install tpch; load tpch; call dbgen(sf = 1)")
+    assert db.sql(Q6.format("lineitem")).fetchall() == [(ANSWER,)]
+    db.sql(f"copy lineitem to '{folder}/lineitem.parquet' (format parquet)")
+    # Only what the query needs, or the JSON has more than 2 GB
+    for kind in ["csv, header", "json"]:
+        db.sql(f"copy (select l_quantity, l_extendedprice, l_discount, l_shipdate from lineitem) to '{folder}/lineitem.{kind.split(',')[0]}' (format {kind})")
+    db.close()
+    print(f"made the files in {time.monotonic() - start:.0f} s", flush=True)
+
+
+def q6(session, path, name):
+    start = time.monotonic()
+    [[found]] = session.rows(Q6.format(f"'{path}'"))
+    seconds = time.monotonic() - start
+    assert found == ANSWER if isinstance(found, Decimal) else round(found, 4) == float(ANSWER), (name, found)
+    print(f"TPC-H Q6 at scale 1 is right from {name}, {seconds:.2f} s on one thread", flush=True)
+
+
+def tpch(folder):
+    threads = [threading.Thread(target=run, args=(q6, Session(), f"{folder}/lineitem.{kind}", kind)) for kind in ["parquet", "csv", "json"]]
+    join(threads)
+
+
+def s3(folder):
+    with minio() as (client, environ):
+        with open(f"{folder}/lineitem.parquet", "rb") as f:
+            client.put_object(Bucket="scalake", Key="tpch/lineitem.parquet", Body=f)
+        client.put_object(Bucket="scalake", Key="small/1.csv", Body=b"x\n1\n")
+        client.put_object(Bucket="scalake", Key="small/2.csv", Body=b"x\n2\n")
+        session = Session({k: v for k, v in environ.items() if k.startswith("AWS_")})
+        q6(session, "s3://scalake/tpch/lineitem.parquet", "Parquet on MinIO")
+        assert session.rows("select x from 's3://scalake/small/*.csv'") == [(1,), (2,)]
+        for text, message in {
+            "select * from 's3://scalake/none.csv'": "s3://scalake/none.csv: there is no such file",
+            "select * from 's3://scalake/none*.csv'": "no file is like 's3://scalake/none*.csv'",
+        }.items():
+            try:
+                raise AssertionError(session.rows(text))
+            except Failed as e:
+                assert str(e) == message, e
+        print("patterns and mistakes on MinIO are as they should be", flush=True)
+
+
+def cancel(folder):
+    session = Session()
+    stopped = []
+
+    def stop():
+        time.sleep(0.3)
+        stopped.append(time.monotonic())
+        session.cancel()
+
+    threading.Thread(target=stop).start()
+    try:
+        raise AssertionError(session.rows(f"select sum(l_quantity) from '{folder}/lineitem.csv'"))
+    except Failed as e:
+        assert str(e) == "Canceled", e
+    seconds = time.monotonic() - stopped[0]
+    assert seconds < 1, seconds
+    # And the session still works
+    assert len(session.rows(f"select l_orderkey from '{folder}/lineitem.parquet' limit 5")) == 5
+    print(f"a cancelled query ends after {seconds * 1000:.0f} ms", flush=True)
+
+
+failures = []
+
+
+def run(f, *args):
+    try:
+        f(*args)
+    except BaseException as e:
+        failures.append(e)
+        raise
+
+
+def join(threads):
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not failures, failures
+
+
+def random_part():
+    from multiprocessing import Pool
+
+    different_files()
+    first = int(os.environ.get("SEED", "0"))
+    counts = Counter()
+    with Pool(4) as pool:
+        for c in pool.imap_unordered(random_queries, range(first, first + 24)):
+            counts += c
+    print("random queries:", json.dumps(dict(counts)), flush=True)
+    assert all(counts[f"{kind} the same"] > 500 for kind in WANTED), counts
+
+
+def main():
+    parts = sys.argv[1:] or ["random", "tpch", "s3", "cancel"]
+    if "random" in parts:
+        random_part()
+    if set(parts) & {"tpch", "s3", "cancel"}:
+        with tempfile.TemporaryDirectory() as folder:
+            lineitem(folder)
+            for name in ["tpch", "s3", "cancel"]:
+                if name in parts:
+                    globals()[name](folder)
+
+
+if __name__ == "__main__":
+    main()

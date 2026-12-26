@@ -129,7 +129,14 @@ pub const Node = union(enum) {
     pub const Input = struct { node: *const Node, columns: []const Column };
     pub const JoinKind = enum { inner, left, right, full, cross, semi, anti };
     /// Only what the query uses
-    pub const Scan = struct { table: []const u8, alias: ?[]const u8, columns: []const Column };
+    pub const Scan = struct {
+        table: []const u8,
+        alias: ?[]const u8,
+        columns: []const Column,
+        /// Where each of them is in the table
+        positions: []const usize,
+        source: ?*const anyopaque,
+    };
 };
 
 pub const Plan = struct { root: *const Node, columns: []const Column };

@@ -1,0 +1,464 @@
+const std = @import("std");
+const columnar = @import("columnar");
+const exec = @import("exec");
+const markdown = @import("markdown");
+const parquet = @import("parquet");
+const plan = @import("plan");
+const storage = @import("storage");
+const textfile = @import("textfile");
+const types = @import("types");
+const places = @import("places.zig");
+const Allocator = std.mem.Allocator;
+const Array = columnar.Array;
+const DataType = types.DataType;
+const Field = DataType.Field;
+const Io = std.Io;
+const Request = plan.catalog.Request;
+const Value = types.Value;
+
+/// A catalog without tables whose functions read files. Not for several
+/// threads. The environment has the settings for S3.
+pub const Files = struct {
+    gpa: Allocator,
+    places: places.Places,
+    zone: types.Zone = .utc,
+
+    pub fn init(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map) Files {
+        return .{ .gpa = gpa, .places = .init(gpa, io, environ) };
+    }
+
+    pub fn deinit(f: *Files) void {
+        f.places.deinit();
+    }
+
+    /// The files must not move from here on.
+    pub fn catalog(f: *Files) plan.Catalog {
+        return .{ .context = f, .vtable = &.{ .table = noTable, .names = noNames, .function = function } };
+    }
+
+    fn noTable(_: *const anyopaque, _: Allocator, _: []const []const u8) plan.catalog.Error!?plan.Table {
+        return null;
+    }
+    fn noNames(_: *const anyopaque, _: Allocator) plan.catalog.Error![]const []const u8 {
+        return &.{};
+    }
+
+    fn function(context: *const anyopaque, arena: Allocator, request: Request) plan.catalog.Error!plan.catalog.Answer {
+        const f: *Files = @ptrCast(@alignCast(@constCast(context)));
+        var look: Look = .{ .files = f, .arena = arena };
+        const table = look.table(request) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Unknown => .unknown,
+            error.Refused => .{ .refused = look.message },
+        };
+        return .{ .table = table };
+    }
+};
+
+const Kind = enum { parquet, csv, json, markdown };
+
+const functions: std.StaticStringMap(Kind) = .initComptime(.{
+    .{ "read_parquet", .parquet },   .{ "parquet_scan", .parquet }, .{ "read_csv", .csv },
+    .{ "read_csv_auto", .csv },      .{ "read_json", .json },       .{ "read_json_auto", .json },
+    .{ "read_ndjson", .json },       .{ "markdown", .markdown },    .{ "read_ndjson_auto", .json },
+    .{ "read_markdown", .markdown },
+});
+
+const endings: std.StaticStringMapWithEql(Kind, std.ascii.eqlIgnoreCase) = .initComptime(.{
+    .{ ".parquet", .parquet }, .{ ".csv", .csv },     .{ ".tsv", .csv },     .{ ".json", .json },
+    .{ ".jsonl", .json },      .{ ".ndjson", .json }, .{ ".md", .markdown }, .{ ".markdown", .markdown },
+});
+
+const File = struct {
+    store: storage.Storage,
+    key: []const u8,
+    /// The path as it would be written
+    path: []const u8,
+};
+
+/// All that is known of a table before it is read. It lives in the arena of the
+/// plan.
+const Table = struct {
+    files: *Files,
+    kind: Kind,
+    list: []const File = &.{},
+    columns: []const Field = &.{},
+    csv: textfile.csv.Options = .{},
+    json: textfile.json.Options = .{},
+    /// Pattern and schema of the Markdown files
+    pages: struct { place: places.Place, schema: markdown.source.Schema } = undefined,
+    source: exec.Source = undefined,
+};
+
+/// Finds out what a table function means.
+const Look = struct {
+    files: *Files,
+    arena: Allocator,
+    message: []const u8 = "",
+
+    const Error = error{ Refused, Unknown } || Allocator.Error;
+
+    fn refuse(look: *Look, comptime format: []const u8, args: anytype) Error {
+        look.message = try std.fmt.allocPrint(look.arena, format, args);
+        return error.Refused;
+    }
+
+    fn failed(look: *Look, path: []const u8, err: anyerror) Error {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return look.refuse("{s}: {s}", .{ path, describe(err) });
+    }
+
+    fn table(look: *Look, request: Request) Error!plan.Table {
+        const arena = look.arena;
+        const t = try arena.create(Table);
+        var paths: []const Value = &.{};
+        const shown = request.name orelse "";
+        t.* = .{ .files = look.files, .kind = undefined };
+        t.csv.zone = look.files.zone;
+        t.json.zone = look.files.zone;
+        if (request.name) |name| {
+            var buffer: [32]u8 = undefined;
+            if (name.len > buffer.len) return error.Unknown;
+            t.kind = functions.get(std.ascii.lowerString(&buffer, name)) orelse return error.Unknown;
+            var count: usize = 0;
+            for (request.arguments) |a| {
+                if (a.name) |option| {
+                    try look.setOption(t, shown, option, a.value);
+                    continue;
+                }
+                count += 1;
+                paths = switch (a.value) {
+                    .bytes => try arena.dupe(Value, &.{a.value}),
+                    .items => |items| items,
+                    else => &.{},
+                };
+            }
+            if (count != 1 or paths.len == 0) return look.refuse("{s} takes a path or a list of paths, and options by name", .{shown});
+        } else {
+            paths = &.{request.arguments[0].value};
+            const path = paths[0].bytes;
+            t.kind = endings.get(std.fs.path.extension(path)) orelse
+                return look.refuse("'{s}' has no ending that says what it is. Use read_parquet, read_csv, read_json or markdown", .{path});
+            if (std.ascii.endsWithIgnoreCase(path, ".tsv")) t.csv.delimiter = '\t';
+        }
+
+        var list: std.ArrayList(File) = .empty;
+        for (paths) |value| {
+            if (value != .bytes) return look.refuse("{s} takes a path or a list of paths, and options by name", .{shown});
+            const path = value.bytes;
+            const place = look.files.places.find(path) catch |err| return switch (err) {
+                error.UnknownScheme => look.refuse("'{s}': files are read from folders and from s3://", .{path}),
+                error.InvalidPath => look.refuse("'{s}' names no file", .{path}),
+                else => look.failed(path, err),
+            };
+            if (t.kind == .markdown) {
+                if (paths.len > 1) return look.refuse("{s} takes one path, which may be a pattern", .{shown});
+                t.pages.place = place;
+            } else if (!place.isPattern()) {
+                try list.append(arena, .{ .store = place.store, .key = place.pattern, .path = path });
+            } else {
+                var found: storage.glob.Files = .init(look.files.gpa, place.store, place.pattern);
+                defer found.deinit();
+                const before = list.items.len;
+                while (found.next() catch |err| return look.failed(path, err)) |entry| {
+                    const key = try arena.dupe(u8, entry.key);
+                    try list.append(arena, .{ .store = place.store, .key = key, .path = try std.mem.concat(arena, u8, &.{ place.base, key }) });
+                }
+                if (list.items.len == before) return look.refuse("no file is like '{s}'", .{path});
+            }
+        }
+        t.list = list.items;
+        try look.findColumns(t);
+        for (t.columns, 0..) |a, i| for (t.columns[0..i]) |b| {
+            if (std.mem.eql(u8, a.name, b.name)) return look.refuse("{s}: two columns are called {s}", .{ t.list[0].path, a.name });
+        };
+        t.source = .{ .context = t, .open = open };
+        return .{ .name = if (request.name != null) shown else paths[0].bytes, .columns = t.columns, .source = &t.source };
+    }
+
+    fn setOption(look: *Look, t: *Table, shown: []const u8, name: []const u8, value: Value) Error!void {
+        const Option = enum { header, delim, sep, quote, escape, nullstr };
+        var buffer: [16]u8 = undefined;
+        const option = if (t.kind != .csv or name.len > buffer.len) null else std.meta.stringToEnum(Option, std.ascii.lowerString(&buffer, name));
+        switch (option orelse return look.refuse("{s} has no option {s}", .{ shown, name })) {
+            .header => t.csv.header = if (value == .boolean) value.boolean else return look.refuse("header is true or false", .{}),
+            .nullstr => t.csv.null_text = if (value == .bytes) value.bytes else return look.refuse("nullstr is text", .{}),
+            .delim, .sep, .quote, .escape => |o| {
+                if (value != .bytes or value.bytes.len > 1 or (value.bytes.len == 0 and o != .quote)) return look.refuse("{s} is one character", .{name});
+                switch (o) {
+                    .quote => t.csv.quote = if (value.bytes.len == 0) null else value.bytes[0],
+                    .escape => t.csv.escape = value.bytes[0],
+                    else => t.csv.delimiter = value.bytes[0],
+                }
+            },
+        }
+    }
+
+    /// From the first file. The others must have the same.
+    fn findColumns(look: *Look, t: *Table) Error!void {
+        const gpa = look.files.gpa;
+        const arena = look.arena;
+        if (t.kind == .markdown) {
+            const place = t.pages.place;
+            var source = markdown.Source.open(gpa, place.store, place.pattern, .{ .zone = look.files.zone }) catch |err| return look.failed(place.pattern, err);
+            defer source.deinit();
+            const columns = try arena.alloc(columnar.Field, source.columns.len);
+            const fields = try arena.alloc(Field, columns.len);
+            for (columns, fields, source.columns) |*c, *f, from| {
+                c.* = .{ .name = try arena.dupe(u8, from.name), .type = try from.type.dupe(arena), .nullable = from.nullable };
+                f.* = .{ .name = c.name, .type = c.type, .nullable = c.nullable };
+            }
+            t.pages.schema = .{ .columns = columns, .front = try source.front.dupe(arena) };
+            t.columns = fields;
+            return;
+        }
+        const file = t.list[0];
+        const object = file.store.open(file.key) catch |err| return look.failed(file.path, err);
+        defer object.close();
+        switch (t.kind) {
+            .parquet => {
+                var opened = parquet.File.open(gpa, object) catch |err| return look.failed(file.path, err);
+                defer opened.deinit();
+                const columns = try arena.alloc(Field, opened.columns.len);
+                for (columns, opened.columns) |*out, column| {
+                    const node = column.node catch |err| return look.refuse("{s}: the column {s}: {s}", .{ file.path, column.name, describe(err) });
+                    out.* = .{ .name = try arena.dupe(u8, column.name), .type = try node.type.dupe(arena), .nullable = node.nullable };
+                }
+                t.columns = columns;
+            },
+            inline .csv, .json => |kind| {
+                const Text = @field(textfile, @tagName(kind)).Reader;
+                var reader = Text.open(gpa, object, @field(t, @tagName(kind))) catch |err| return look.failed(file.path, err);
+                defer reader.deinit();
+                const columns = try arena.alloc(Field, reader.columns.len);
+                const given = try arena.alloc(columnar.Field, columns.len);
+                for (columns, given, reader.columns) |*out, *g, column| {
+                    out.* = .{ .name = try arena.dupe(u8, column.name), .type = try column.type.dupe(arena), .nullable = column.nullable };
+                    g.* = .{ .name = out.name, .type = out.type, .nullable = out.nullable };
+                }
+                t.columns = columns;
+                @field(t, @tagName(kind)).columns = given;
+            },
+            .markdown => unreachable,
+        }
+    }
+};
+
+fn describe(err: anyerror) []const u8 {
+    return switch (err) {
+        error.NotFound => "there is no such file",
+        error.AccessDenied => "access denied",
+        error.InvalidKey => "this is no name for a file",
+        error.KeyConflict => "a part of the path is a file and no folder",
+        error.UnsupportedFile => "it is no file but a link to a folder, a socket or a device",
+        error.ObjectChanged => "the file changed while it was read",
+        error.IoFailed => "it could not be read",
+        error.NotParquet => "this is no Parquet file, or it is cut off",
+        error.Encrypted => "the file is encrypted, which is not supported",
+        error.Corrupt => "the file is damaged",
+        error.NoColumns => "there are no columns",
+        error.InvalidHeader => "the first line has no names for the columns. header = false reads it as a row",
+        error.HeaderMismatch => "it has other columns than the first file",
+        error.DuplicateName => "two columns have the same name",
+        error.TooManyColumns => "the front matter has too many different keys",
+        error.InvalidOptions => "these options do not go together",
+        else => @errorName(err),
+    };
+}
+
+// Reading
+
+/// Reads the files of a table one after the other.
+const TableReader = struct {
+    gpa: Allocator,
+    table: *const Table,
+    positions: []const usize,
+    /// The next file
+    index: usize = 0,
+    object: ?storage.Object = null,
+    current: union(enum) {
+        none,
+        parquet: struct { file: parquet.File, columns: []usize, group: usize = 0, reader: ?parquet.RowGroup = null },
+        csv: textfile.csv.Reader,
+        json: textfile.json.Reader,
+        markdown: markdown.Source,
+    } = .none,
+    batch: ?*columnar.Batch = null,
+    columns: []Array,
+
+    fn next(self: *TableReader, ctx: *exec.Context, max_rows: usize) exec.Error!?exec.Reader.Rows {
+        self.release();
+        while (true) {
+            if (self.current == .none and !try self.openNext(ctx)) return null;
+            const found = self.read(max_rows) catch |err| return self.failed(ctx, err);
+            const batch = found orelse {
+                self.closeFile();
+                continue;
+            };
+            self.batch = batch;
+            const all = self.current != .parquet;
+            for (self.columns, self.positions, 0..) |*column, position, i| column.* = batch.columns[if (all) position else i];
+            return .{ .columns = self.columns, .length = batch.length };
+        }
+    }
+
+    fn read(self: *TableReader, max_rows: usize) !?*columnar.Batch {
+        switch (self.current) {
+            .none => unreachable,
+            .parquet => |*p| while (true) {
+                if (p.reader == null) {
+                    if (p.group == p.file.row_groups.len) return null;
+                    p.reader = try p.file.rowGroup(self.gpa, p.group, .{ .columns = p.columns });
+                    p.group += 1;
+                }
+                if (try p.reader.?.next(max_rows)) |batch| return batch;
+                p.reader.?.deinit();
+                p.reader = null;
+            },
+            .markdown => |*m| return m.next(),
+            inline .csv, .json => |*reader| return reader.next(max_rows),
+        }
+    }
+
+    /// False after the last file
+    fn openNext(self: *TableReader, ctx: *exec.Context) exec.Error!bool {
+        const t = self.table;
+        try ctx.check();
+        if (t.kind == .markdown) {
+            if (self.index > 0) return false;
+            self.index = 1;
+            const pages = t.pages;
+            const source = markdown.Source.open(self.gpa, pages.place.store, pages.place.pattern, .{
+                .zone = t.files.zone,
+                .path_prefix = pages.place.base,
+                .schema = pages.schema,
+            }) catch |err| return self.failed(ctx, err);
+            self.current = .{ .markdown = source };
+            return true;
+        }
+        if (self.index == t.list.len) return false;
+        const file = t.list[self.index];
+        self.index += 1;
+        self.object = file.store.open(file.key) catch |err| return self.failed(ctx, err);
+        const object = self.object.?;
+        switch (t.kind) {
+            .parquet => {
+                const columns = try self.gpa.alloc(usize, self.positions.len);
+                errdefer self.gpa.free(columns);
+                var opened = parquet.File.open(self.gpa, object) catch |err| return self.failed(ctx, err);
+                errdefer opened.deinit();
+                if (opened.columns.len != t.columns.len) return ctx.fail(nowhere, "{s} has {d} columns, but {s} has {d}", .{ file.path, opened.columns.len, t.list[0].path, t.columns.len });
+                for (columns, self.positions) |*c, position| {
+                    const wanted = t.columns[position];
+                    c.* = for (opened.columns, 0..) |column, i| {
+                        if (std.mem.eql(u8, column.name, wanted.name)) break i;
+                    } else return ctx.fail(nowhere, "{s} has no column {s}, but {s} has", .{ file.path, wanted.name, t.list[0].path });
+                    const node = opened.columns[c.*].node catch |err| return self.failed(ctx, err);
+                    if (!node.type.eql(wanted.type) or (node.nullable and !wanted.nullable)) return ctx.fail(nowhere, "the column {s} has another type in {s} than in {s}", .{ wanted.name, file.path, t.list[0].path });
+                }
+                self.current = .{ .parquet = .{ .file = opened, .columns = columns } };
+            },
+            .csv => {
+                // Not in one step: a failure would leave the tag without a reader
+                const reader = textfile.csv.Reader.open(self.gpa, object, t.csv) catch |err| return self.failed(ctx, err);
+                self.current = .{ .csv = reader };
+            },
+            .json => {
+                // Not in one step: a failure would leave the tag without a reader
+                const reader = textfile.json.Reader.open(self.gpa, object, t.json) catch |err| return self.failed(ctx, err);
+                self.current = .{ .json = reader };
+            },
+            .markdown => unreachable,
+        }
+        return true;
+    }
+
+    fn failed(self: *TableReader, ctx: *exec.Context, err: anyerror) exec.Error {
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => {},
+        }
+        const path = if (self.table.kind == .markdown) self.table.pages.place.pattern else self.table.list[self.index - 1].path;
+        if (err == error.TooManyRejects) switch (self.current) {
+            inline .csv, .json => |*reader| {
+                const list = reader.rejects.list.items;
+                const reject = list[list.len - 1];
+                return ctx.fail(nowhere, "{s}, line {d}{s}{s}: {s}", .{
+                    path,
+                    reject.line,
+                    if (reject.column != null) ", column " else "",
+                    if (reject.column) |c| self.table.columns[c].name else "",
+                    reasonText(reject.reason),
+                });
+            },
+            else => {},
+        };
+        if (self.current == .parquet) if (self.current.parquet.reader) |r| if (r.failed) |column| {
+            return ctx.fail(nowhere, "{s}, column {s}: {s}", .{ path, column, describe(err) });
+        };
+        return ctx.fail(nowhere, "{s}: {s}", .{ path, describe(err) });
+    }
+
+    fn release(self: *TableReader) void {
+        if (self.batch) |batch| batch.release();
+        self.batch = null;
+    }
+
+    fn closeFile(self: *TableReader) void {
+        switch (self.current) {
+            .none => {},
+            .parquet => |*p| {
+                if (p.reader) |*reader| reader.deinit();
+                self.gpa.free(p.columns);
+                p.file.deinit();
+            },
+            inline else => |*reader| reader.deinit(),
+        }
+        self.current = .none;
+        if (self.object) |object| object.close();
+        self.object = null;
+    }
+
+    fn nextRows(context: *anyopaque, ctx: *exec.Context, max_rows: usize) exec.Error!?exec.Reader.Rows {
+        const self: *TableReader = @ptrCast(@alignCast(context));
+        return self.next(ctx, max_rows);
+    }
+
+    fn close(context: *anyopaque) void {
+        const self: *TableReader = @ptrCast(@alignCast(context));
+        self.release();
+        self.closeFile();
+        self.gpa.free(self.columns);
+        self.gpa.destroy(self);
+    }
+};
+
+const nowhere = @import("sql").Span{ .start = 0, .end = 0 };
+
+fn reasonText(reason: textfile.Reason) []const u8 {
+    return switch (reason) {
+        .unterminated_quote => "a quote is never closed",
+        .text_after_quote => "there is text after a closing quote",
+        .too_few_fields => "there are too few fields",
+        .too_many_fields => "there are too many fields",
+        .too_long => "the row is too long",
+        .invalid_json => "this is no JSON",
+        .not_an_object => "this is JSON, but no object",
+        .too_deep => "the JSON has too many levels",
+        .duplicate_key => "a key is there twice",
+        .unknown_key => "a key is no column",
+        .invalid_unicode => "the text is not UTF-8",
+        .invalid_value => "the value does not fit the type of its column",
+        .out_of_range => "the value is too large for the type of its column",
+        .unexpected_null => "a value is missing",
+    };
+}
+
+fn open(context: *const anyopaque, ctx: *exec.Context, positions: []const usize) exec.Error!exec.Reader {
+    const t: *const Table = @ptrCast(@alignCast(context));
+    const self = try ctx.gpa.create(TableReader);
+    errdefer ctx.gpa.destroy(self);
+    self.* = .{ .gpa = ctx.gpa, .table = t, .positions = positions, .columns = try ctx.gpa.alloc(Array, positions.len) };
+    return .{ .context = self, .vtable = &.{ .next = TableReader.nextRows, .close = TableReader.close } };
+}

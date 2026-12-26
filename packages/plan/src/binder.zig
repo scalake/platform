@@ -35,8 +35,13 @@ pub fn bind(arena: Allocator, tables: catalog.Catalog, query: *const ast.Query, 
     for (bound.columns) |c| try b.use(c.id);
     for (b.scans.items) |node| {
         var columns: std.ArrayList(Column) = .empty;
-        for (node.scan.columns) |c| if (b.used.contains(c.id)) try columns.append(arena, c);
+        var positions: std.ArrayList(usize) = .empty;
+        for (node.scan.columns, node.scan.positions) |c, position| if (b.used.contains(c.id)) {
+            try columns.append(arena, c);
+            try positions.append(arena, position);
+        };
         node.scan.columns = columns.items;
+        node.scan.positions = positions.items;
     }
     return .{ .plan = .{ .root = bound.node, .columns = bound.columns } };
 }
@@ -1684,8 +1689,22 @@ const Binder = struct {
                 const bound_query = try b.bindQuery(q);
                 return b.aliased(bound_query.node, bound_query.columns, t, &.{});
             },
-            .file => return b.fail(t.span, "reading files is not supported yet", .{}),
-            .function => |c| return b.fail(t.span, "there is no table function {s}", .{c.name[c.name.len - 1].text}),
+            .file => |path| return b.tableFunction(t, .{ .name = null, .arguments = &.{.{ .value = .{ .bytes = path } }} }, &.{}),
+            .function => |c| {
+                if (c.distinct or c.order_by.len > 0 or c.within_group.len > 0 or c.nulls != null or c.filter != null or c.over != null) return b.fail(t.span, "a table function takes only arguments", .{});
+                const arguments = try b.arena.alloc(catalog.Request.Argument, c.arguments.len);
+                for (arguments, c.arguments) |*out, a| {
+                    var name = a.name;
+                    var value = a.value;
+                    // There are no columns here, so `header = true` is an option
+                    if (name == null and value.kind == .binary and value.kind.binary.op == .@"=" and value.kind.binary.left.kind == .column and value.kind.binary.left.kind.column.len == 1) {
+                        name = value.kind.binary.left.kind.column[0];
+                        value = value.kind.binary.right.*;
+                    }
+                    out.* = .{ .name = if (name) |n| n.text else null, .value = try b.constantValue(try b.bindExpr(value)) };
+                }
+                return b.tableFunction(t, .{ .name = c.name[c.name.len - 1].text, .arguments = arguments }, c.name);
+            },
             .name => |path| {
                 if (path.len == 1) {
                     var i = b.ctes.items.len;
@@ -1708,14 +1727,43 @@ const Binder = struct {
                     for (b.ctes.items) |c| try names.append(b.arena, c.name);
                     return b.fail(pathSpan(path), "there is no table {s}{s}", .{ try b.pathText(path), try b.hint(path[path.len - 1].text, names.items) });
                 };
-                const columns = try b.arena.alloc(Column, found.columns.len);
-                for (columns, found.columns) |*c, f| c.* = .{ .id = b.id(), .name = f.name, .type = f.type, .nullable = f.nullable };
-                const scan = try b.arena.create(Node);
-                scan.* = .{ .scan = .{ .table = found.name, .alias = if (t.alias) |a| a.text else null, .columns = columns } };
-                try b.scans.append(b.arena, scan);
-                return b.aliased(scan, columns, t, path);
+                return b.bindScan(found, t, path);
             },
         }
+    }
+
+    fn tableFunction(b: *Binder, t: ast.Table, request: catalog.Request, path: ast.Path) Error!From {
+        return switch (try b.tables.function(b.arena, request)) {
+            .table => |found| b.bindScan(found, t, path),
+            .refused => |message| b.fail(t.span, "{s}", .{message}),
+            .unknown => if (request.name) |name| b.fail(t.span, "there is no table function {s}", .{name}) else b.fail(t.span, "files cannot be read here", .{}),
+        };
+    }
+
+    /// Arguments of table functions are known before any row is.
+    fn constantValue(b: *Binder, e: Expr) Error!types.Value {
+        switch (e.kind) {
+            .constant => |v| return v,
+            .list => |items| {
+                const out = try b.arena.alloc(types.Value, items.len);
+                for (out, items) |*v, item| v.* = try b.constantValue(item);
+                return .{ .items = out };
+            },
+            else => return b.fail(e.span, "a table function takes only constants", .{}),
+        }
+    }
+
+    fn bindScan(b: *Binder, found: catalog.Table, t: ast.Table, path: ast.Path) Error!From {
+        const columns = try b.arena.alloc(Column, found.columns.len);
+        const positions = try b.arena.alloc(usize, columns.len);
+        for (columns, found.columns, positions, 0..) |*c, f, *position, i| {
+            c.* = .{ .id = b.id(), .name = f.name, .type = f.type, .nullable = f.nullable };
+            position.* = i;
+        }
+        const scan = try b.arena.create(Node);
+        scan.* = .{ .scan = .{ .table = found.name, .alias = if (t.alias) |a| a.text else null, .columns = columns, .positions = positions, .source = found.source } };
+        try b.scans.append(b.arena, scan);
+        return b.aliased(scan, columns, t, path);
     }
 
     fn aliased(b: *Binder, from: *const Node, columns: []const Column, t: ast.Table, path: ast.Path) Error!From {

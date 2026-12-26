@@ -9,7 +9,6 @@ test {
     _ = block;
     _ = yaml;
     _ = source;
-    _ = @import("glob.zig");
     _ = @import("inline.zig");
     _ = @import("text.zig");
     _ = @import("fuzz.zig");

@@ -5,6 +5,7 @@ const sql = @import("sql");
 pub const logical = @import("logical.zig");
 pub const Plan = logical.Plan;
 pub const Catalog = @import("catalog.zig").Catalog;
+pub const catalog = @import("catalog.zig");
 pub const Table = @import("catalog.zig").Table;
 pub const Memory = @import("catalog.zig").Memory;
 pub const functions = @import("functions.zig");

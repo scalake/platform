@@ -4,7 +4,7 @@
 const std = @import("std");
 const textfile = @import("textfile");
 const block = @import("block.zig");
-const glob = @import("glob.zig");
+const glob = @import("storage").glob;
 const yaml = @import("yaml.zig");
 const Allocator = std.mem.Allocator;
 

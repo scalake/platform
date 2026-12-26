@@ -26,8 +26,8 @@ zig     0.16.0
 target  x86_64-linux
 ```
 
-Scalake is an open source alternative to Databricks. It is at the start: it
-cannot run a query yet, and there is no release.
+Scalake is an open source alternative to Databricks. It is at the start: the
+program has no command that runs a query yet, and there is no release.
 
 ## Features
 
@@ -39,6 +39,7 @@ These parts work today, as Zig libraries:
 - Parse SQL, and point at the mistakes in it.
 - Plan a query: find its tables and columns, and the type of every result.
 - Calculate expressions on columns, with more than 100 SQL functions and operators.
+- Query Parquet, CSV, JSON and Markdown files with SQL, in a folder or in S3. Joins, groups and sorting are not built yet.
 - Hand data to other tools in the [Arrow](https://arrow.apache.org/) layout.
 
 ## Architecture
