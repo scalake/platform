@@ -1,0 +1,121 @@
+//! LIKE, and the case of letters.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+/// Bytes of the character at the start of `text`. Text is valid UTF-8, but
+/// nothing breaks if it is not.
+pub fn step(text: []const u8) usize {
+    return @min(text.len, std.unicode.utf8ByteSequenceLength(text[0]) catch 1);
+}
+
+pub fn countCharacters(text: []const u8) usize {
+    var n: usize = 0;
+    // Every byte but those that continue a character
+    for (text) |c| n += @intFromBool(c & 0xc0 != 0x80);
+    return n;
+}
+
+/// The position after `count` characters
+pub fn skip(text: []const u8, count: usize) usize {
+    if (count >= text.len) return text.len;
+    var i: usize = 0;
+    var left = count;
+    while (left > 0 and i < text.len) : (left -= 1) i += step(text[i..]);
+    return i;
+}
+
+/// Whether a pattern ends with its escape character, which escapes nothing.
+pub fn endsWithEscape(pattern: []const u8, escape: []const u8) bool {
+    if (escape.len == 0) return false;
+    var i: usize = 0;
+    while (i < pattern.len) {
+        if (std.mem.startsWith(u8, pattern[i..], escape)) {
+            i += escape.len;
+            if (i >= pattern.len) return true;
+        }
+        i += step(pattern[i..]);
+    }
+    return false;
+}
+
+/// `%` is any text, `_` one character. `escape` is one character or empty.
+/// Takes at most |text| * |pattern| steps.
+pub fn like(text: []const u8, pattern: []const u8, escape: []const u8) bool {
+    var t: usize = 0;
+    var p: usize = 0;
+    // Where to go on when what follows the last % does not match
+    var retry: ?struct { t: usize, p: usize } = null;
+    while (true) {
+        if (p < pattern.len) {
+            const escaped = escape.len > 0 and std.mem.startsWith(u8, pattern[p..], escape) and p + escape.len < pattern.len;
+            if (!escaped and pattern[p] == '%') {
+                p += 1;
+                if (p == pattern.len) return true;
+                retry = .{ .t = t, .p = p };
+                continue;
+            }
+            if (t < text.len) {
+                const from = if (escaped) p + escape.len else p;
+                const n = step(pattern[from..]);
+                const m = step(text[t..]);
+                if (!escaped and pattern[p] == '_' or std.mem.eql(u8, pattern[from..][0..n], text[t..][0..m])) {
+                    p = from + n;
+                    t += m;
+                    continue;
+                }
+            }
+        } else if (t == text.len) return true;
+        const r = &(retry orelse return false);
+        if (r.t >= text.len) return false;
+        r.t += step(text[r.t..]);
+        t = r.t;
+        p = r.p;
+    }
+}
+
+const table = @embedFile("case.bin");
+pub const Case = enum { lower, upper };
+
+fn readTable(at: usize) u32 {
+    return std.mem.readInt(u32, table[at * 4 ..][0..4], .little);
+}
+
+fn change(letter: u21, to: Case) u21 {
+    if (letter < 128) return if (to == .lower) std.ascii.toLower(@intCast(letter)) else std.ascii.toUpper(@intCast(letter));
+    const skipped = if (to == .lower) 0 else 1 + 2 * readTable(0);
+    var low: usize = 0;
+    var high: usize = readTable(skipped);
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        const found = readTable(skipped + 1 + 2 * middle);
+        if (found == letter) return @intCast(readTable(skipped + 2 + 2 * middle));
+        if (found < letter) low = middle + 1 else high = middle;
+    }
+    return letter;
+}
+
+pub fn changeCase(gpa: Allocator, out: *std.ArrayList(u8), text: []const u8, to: Case) Allocator.Error!void {
+    try out.ensureUnusedCapacity(gpa, text.len);
+    var i: usize = 0;
+    while (i < text.len) {
+        const n = step(text[i..]);
+        if (n == 1) {
+            try out.append(gpa, if (to == .lower) std.ascii.toLower(text[i]) else std.ascii.toUpper(text[i]));
+        } else if (std.unicode.utf8Decode(text[i..][0..n])) |letter| {
+            var buffer: [4]u8 = undefined;
+            const m = std.unicode.utf8Encode(change(letter, to), &buffer) catch unreachable;
+            try out.appendSlice(gpa, buffer[0..m]);
+        } else |_| try out.appendSlice(gpa, text[i..][0..n]);
+        i += n;
+    }
+}
+
+test like {
+    const yes = .{ .{ "", "" }, .{ "", "%" }, .{ "abc", "a%" }, .{ "abc", "%b%" }, .{ "aäb", "a_b" }, .{ "ababac", "%abac" }, .{ "a%", "a$%" }, .{ "a_b", "a$_b" }, .{ "$", "$$" }, .{ "xyz", "%%z" } };
+    const no = .{ .{ "a", "" }, .{ "", "_" }, .{ "abc", "a" }, .{ "ab", "a$%" }, .{ "ä", "__" }, .{ "axb", "a$_b" }, .{ "abab", "%abac" } };
+    inline for (yes) |c| try std.testing.expect(like(c[0], c[1], "$"));
+    inline for (no) |c| try std.testing.expect(!like(c[0], c[1], "$"));
+    // Not exponential
+    try std.testing.expect(!like("a" ** 5000, "%a" ** 200 ++ "b", ""));
+}

@@ -1,0 +1,33 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: zig
+layer: library
+tags: [zig]
+dependsOn: [types, columnar, sql, plan]
+
+project:
+  title: Scalake exec
+  description: Computes expressions on columns.
+
+fileGroups:
+  dependencies:
+    - /packages/{types,columnar,sql,plan}/src/**/*
+    - /packages/{types,columnar,sql,plan}/build.zig
+    - /packages/{types,columnar,sql,plan}/build.zig.zon
+
+tasks:
+  test:
+    inputs:
+      - group://dependencies
+
+  # DuckDB, pyarrow and sqllogictest are test tools and never ship.
+  interop:
+    description: Compare our values with DuckDB's and the answers of sqllogictest. Needs uv
+    script: >-
+      zig build interop &&
+      uv run --no-project --with duckdb==2.0.1 --with pyarrow==27.0.0 python tests/interop.py
+    toolchains: system
+    inputs:
+      - group://zig
+      - group://dependencies
+      - /.prototools

@@ -137,7 +137,9 @@ pub const all: []const Function = blk: {
         .{ .name = "date_diff", .params = &.{ .string, .timestamp_tz, .timestamp_tz }, .result = bigint },
         .{ .name = "make_date", .params = &.{ .integer, .integer, .integer }, .result = .{ .type = .date } },
         .{ .name = "last_day", .params = &.{.timestamp}, .result = .{ .type = .date } },
+        .{ .name = "last_day", .params = &.{.timestamp_tz}, .result = .{ .type = .date } },
         .{ .name = "strftime", .params = &.{ .timestamp, .string }, .result = string },
+        .{ .name = "strftime", .params = &.{ .timestamp_tz, .string }, .result = string },
         .{ .name = "strptime", .params = &.{ .string, .string }, .result = .{ .type = .timestamp } },
         .{ .name = "timezone", .params = &.{ .string, .timestamp }, .result = .{ .type = .timestamp_tz } },
         .{ .name = "timezone", .params = &.{ .string, .timestamp_tz }, .result = .{ .type = .timestamp } },
@@ -282,20 +284,13 @@ fn fit(arena: Allocator, f: *const Function, arguments: []const Expr) Allocator.
     if (arguments.len > f.params.len and !f.variadic) return null;
     const out = try arena.alloc(DataType, arguments.len);
     var total: u32 = 0;
-    var same: ?Expr = null;
+    var alike: std.ArrayList(Expr) = .empty;
     for (arguments, 0..) |a, i| {
         const p = f.params[@min(i, f.params.len - 1)];
         out[i] = switch (p) {
             .any => a.type,
             .same => {
-                if (same) |*s| {
-                    const t = try coerce.common(arena, s.*, a) orelse return null;
-                    // A literal keeps its freedom only among literals
-                    const free = s.is_literal and a.is_literal;
-                    if (s.isNull() or !free) s.* = a;
-                    s.type = t;
-                    s.is_literal = free;
-                } else same = a;
+                try alike.append(arena, a);
                 continue;
             },
             .number => if (coerce.isNumber(a.type)) a.type else if (a.is_literal and (a.isNull() or a.type == .string)) .float64 else return null,
@@ -316,6 +311,10 @@ fn fit(arena: Allocator, f: *const Function, arguments: []const Expr) Allocator.
         }
         total += if (p == .float and coerce.isNumber(a.type) and !(a.is_literal and a.isNull())) 60 else coerce.cost(a, out[i]) orelse return null;
     }
+    const same: ?Expr = if (alike.items.len == 0) null else switch (try coerce.unify(arena, alike.items)) {
+        .all => |e| e,
+        .conflict => return null,
+    };
     if (same) |s| for (arguments, 0..) |a, i| {
         if (f.params[@min(i, f.params.len - 1)] != .same) continue;
         out[i] = s.type;

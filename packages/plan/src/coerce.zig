@@ -196,6 +196,31 @@ pub fn common(arena: Allocator, a: Expr, b: Expr) Allocator.Error!?DataType {
     return commonType(arena, a.type, b.type);
 }
 
+pub const Unified = union(enum) {
+    /// Has the type of all. It is a literal if all are.
+    all: Expr,
+    conflict: [2]Expr,
+};
+
+/// The type that all of these go into. Literals come last, as each has to fit
+/// into what the others are.
+pub fn unify(arena: Allocator, items: []const Expr) Allocator.Error!Unified {
+    var all: ?Expr = null;
+    for ([_]bool{ false, true }) |is_literal| for (items) |e| {
+        if (e.is_literal != is_literal) continue;
+        const before = all orelse {
+            all = e;
+            continue;
+        };
+        const t = try common(arena, before, e) orelse return .{ .conflict = .{ before, e } };
+        const free = before.is_literal and e.is_literal;
+        if (before.isNull() or !free) all = e;
+        all.?.type = t;
+        all.?.is_literal = free;
+    };
+    return .{ .all = all.? };
+}
+
 pub fn commonType(arena: Allocator, a: DataType, b: DataType) Allocator.Error!?DataType {
     if (a.eql(b)) return a;
     if (isNumber(a) and isNumber(b)) {

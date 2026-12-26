@@ -1,0 +1,13 @@
+.{
+    .name = .exec,
+    .version = "0.0.1",
+    .fingerprint = 0xbb6f4ec59e3d4a1b,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .types = .{ .path = "../types" },
+        .columnar = .{ .path = "../columnar" },
+        .sql = .{ .path = "../sql" },
+        .plan = .{ .path = "../plan" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

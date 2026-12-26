@@ -9,6 +9,10 @@ pub const batch = @import("batch.zig");
 pub const builder = @import("builder.zig");
 pub const c_data = @import("c_data.zig");
 
+pub const gather = @import("gather.zig").gather;
+pub const Pick = @import("gather.zig").Pick;
+pub const allocBuffer = @import("gather.zig").allocBuffer;
+pub const setBit = @import("gather.zig").setBit;
 pub const Array = array.Array;
 pub const DataType = @import("types").DataType;
 pub const View = array.View;
@@ -23,4 +27,5 @@ test {
     _ = batch;
     _ = builder;
     _ = c_data;
+    _ = @import("gather.zig");
 }

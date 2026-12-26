@@ -120,15 +120,15 @@ line 1, column 18: WHEN needs a condition, but this is INTEGER
 
 select case when true then 1 else date '2024-01-01' end
 ----
-line 1, column 35: the results of CASE need one type, but INTEGER and DATE have none in common
+line 1, column 28: the results of CASE need one type, but DATE and INTEGER have none in common
   select case when true then 1 else date '2024-01-01' end
-                                    ^^^^^^^^^^^^^^^^^
+                             ^
 
 select [1, date '2024-01-01']
 ----
-line 1, column 12: the values of a list need one type, but INTEGER and DATE have none in common
+line 1, column 9: the values of a list need one type, but DATE and INTEGER have none in common
   select [1, date '2024-01-01']
-             ^^^^^^^^^^^^^^^^^
+          ^
 
 select o_orderkey in (1, true) from orders
 ----
@@ -306,9 +306,9 @@ line 1, column 1: the queries have 1 and 2 columns, but need the same number
 
 select 1 union select date '2024-01-01'
 ----
-line 1, column 1: the queries' columns 1 need one type, but INTEGER and DATE have none in common
+line 1, column 8: the queries' columns 1 need one type, but DATE and INTEGER have none in common
   select 1 union select date '2024-01-01'
-  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+         ^
 
 values (1), (1, 2)
 ----

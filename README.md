@@ -38,6 +38,7 @@ These parts work today, as Zig libraries:
 - Keep files on a local disk or in S3 storage, tested with MinIO.
 - Parse SQL, and point at the mistakes in it.
 - Plan a query: find its tables and columns, and the type of every result.
+- Calculate expressions on columns, with more than 100 SQL functions and operators.
 - Hand data to other tools in the [Arrow](https://arrow.apache.org/) layout.
 
 ## Architecture

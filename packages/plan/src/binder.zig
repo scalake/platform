@@ -351,16 +351,10 @@ const Binder = struct {
     /// The common type of all, with every one cast to it. `what` they are is
     /// for the message.
     fn unify(b: *Binder, items: []Expr, what: []const u8) Error!DataType {
-        var all = items[0];
-        for (items[1..]) |e| {
-            const t = try coerce.common(b.arena, all, e) orelse {
-                return b.fail(e.span, "{s} need one type, but {s} and {s} have none in common", .{ what, try b.describe(all), try b.describe(e) });
-            };
-            const free = all.is_literal and e.is_literal;
-            if (all.isNull() or !free) all = e;
-            all.type = t;
-            all.is_literal = free;
-        }
+        const all = switch (try coerce.unify(b.arena, items)) {
+            .all => |all| all,
+            .conflict => |c| return b.fail(c[1].span, "{s} need one type, but {s} and {s} have none in common", .{ what, try b.describe(c[0]), try b.describe(c[1]) }),
+        };
         for (items) |*e| e.* = try b.cast(e.*, all.type, false);
         return all.type;
     }
@@ -637,7 +631,7 @@ const Binder = struct {
             .@"^" => "pow",
             else => @tagName(op),
         })[0];
-        return b.bindCall(f, span, &.{ try b.cast(l, o.left, false), try b.cast(r, o.right, false) }, o.result, l.nullable or r.nullable or op == .@"/" or op == .@"//" or op == .@"%");
+        return b.bindCall(f, span, &.{ try b.cast(l, o.left, false), try b.cast(r, o.right, false) }, o.result, l.nullable or r.nullable);
     }
 
     fn concat(b: *Binder, l: Expr, r: Expr, span: Span) Error!Expr {

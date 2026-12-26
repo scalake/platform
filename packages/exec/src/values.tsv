@@ -1,0 +1,330 @@
+# An expression, its value, and why it is not the one of DuckDB if so. A value that
+# starts with ! is the message of an error. tests/interop.py asks DuckDB.
+1/0	inf
+-1/0	-inf
+0/0	nan
+7/2	3.5
+1//0	!division by zero. NULLIF(x, 0) gives NULL instead
+7%0	!division by zero. NULLIF(x, 0) gives NULL instead
+1.5//0	!division by zero. NULLIF(x, 0) gives NULL instead
+7//-2	-3
+-7//2	-3
+-7%3	-1
+7%(-3)	1
+-7.5%2	-1.5
+7.5//2	3.0	// gives whole numbers, as for integers
+1e0%0	nan
+9223372036854775807+1	!9223372036854775807 + 1 is too large for BIGINT
+9223372036854775807*2	!9223372036854775807 * 2 is too large for BIGINT
+-9223372036854775807-2	!-9223372036854775807 - 2 is too large for BIGINT
+2147483647+1	!2147483647 + 1 is too large for INTEGER
+127::TINYINT+1::TINYINT	!127 + 1 is too large for TINYINT
+200::UTINYINT+100::UTINYINT	!200 + 100 is too large for UTINYINT
+1::UTINYINT-2::UTINYINT	!1 - 2 is too large for UTINYINT
+1.1+2.25	3.35
+1.1*2.25	2.475
+1.10-2	-0.90
+1.5/2	0.75
+0.1+0.2	0.3
+0.1::DOUBLE+0.2::DOUBLE	0.30000000000000004
+99999999999999999999999999999999999999::DECIMAL(38,0)+1	!99999999999999999999999999999999999999 + 1 is too large for DECIMAL(38,0)
+2^10	1024.0
+2^0.5	1.4142135623730951
+(-8)^(1.0/3)	nan
+-(-128)::TINYINT	!the result is too large for TINYINT	DuckDB makes the type larger for constants only
+-(5)	-5
+abs(-5)	5
+abs((-128)::TINYINT)	!the result is too large for TINYINT
+abs(-2.5)	2.5
+abs('-inf'::DOUBLE)	inf
+sign(-3)	-1
+sign('nan'::DOUBLE)	0
+sign(0.5)	1
+ceil(1.2)	2
+ceil(-1.2)	-1
+floor(1.2)	1
+floor(-1.2)	-2
+trunc(-1.7)	-1
+round(2.5)	3
+round(-2.5)	-3
+round(2.5::DOUBLE)	3.0
+round(0.5::DOUBLE)	1.0
+round(1.255,2)	1.26
+round(1.255::DOUBLE,2)	1.25
+round(0.15::DOUBLE,1)	0.1
+round(-0.15::DOUBLE,1)	-0.1
+round(0.45::DOUBLE,1)	0.5
+round(2.675::DOUBLE,2)	2.67
+round(250::DOUBLE,-2)	300.0
+least(0,-1,3::USMALLINT)	-1
+1::INTEGER < 2	true
+round(1234.567,-2)	1200
+round(1234,-2)	1200
+round(1250,-2)	1300
+round(9.99,1)	10.0
+round(1.5,5)	1.5
+round(1e300,2)	1e+300
+round(1.5,-60)	0
+sqrt(16)	4.0
+sqrt(-1)	nan
+cbrt(27)	3.0	ours is exact
+cbrt(-8)	-2.0
+exp(0)	1.0
+ln(1)	0.0
+ln(0)	-inf
+ln(-1)	nan
+log10(1000)	3.0
+log2(8)	3.0
+sin(0)	0.0
+cos(0)	1.0
+atan2(1,1)	0.7853981633974483
+asin(2)	nan
+degrees(pi())	180.0
+radians(180)	3.141592653589793
+isnan('nan'::DOUBLE)	true
+isinf(1/0)	true
+greatest(1,3,2)	3
+greatest(1,NULL,2)	2
+least('b','a')	a
+greatest(NULL,NULL::INTEGER)	NULL
+greatest('nan'::DOUBLE,1/0)	nan
+least(1.5,1)	1.0
+6 & 3	2
+6 | 3	7
+xor(6,3)	5
+~5	-6
+1<<4	16
+1<<63	!the result is too large for BIGINT
+1<<64	!the result is too large for BIGINT
+0<<100	0
+-1<<2	!<< takes no negative numbers
+1<<-1	!<< takes no negative numbers
+16>>2	4
+16>>70	0
+-16>>2	-4
+-16>>70	-1	DuckDB has 0, though -16>>63 is -1
+(-16::BIGINT)>>63	-1
+16>>-1	!>> takes no negative distance	a negative distance is a mistake, as for <<
+'nan'::DOUBLE='nan'::DOUBLE	true
+'nan'::DOUBLE>1/0	true
+0.0::DOUBLE = -0.0::DOUBLE	true
+NULL=1	NULL
+1 IS DISTINCT FROM NULL	true
+NULL IS NOT DISTINCT FROM NULL	true
+1 IS DISTINCT FROM 1	false
+1 IN (2,3)	false
+1 IN (2,NULL)	NULL
+1 IN (1,NULL)	true
+1 NOT IN (2,NULL)	NULL
+NULL IN (1)	NULL
+true AND NULL	NULL
+false AND NULL	false
+true OR NULL	true
+NOT NULL::BOOLEAN	NULL
+CASE WHEN 1=2 THEN 1//0 ELSE 5 END	5
+CASE 3 WHEN 1 THEN 'a' WHEN 3 THEN 'c' END	c
+CASE WHEN NULL THEN 1 END	NULL
+coalesce(NULL,2,1//0)	2
+nullif(3,3)	NULL
+if(1>2,'x','y')	y
+false AND 1//0=1	false
+2 BETWEEN 1 AND 3	true
+'abc' LIKE 'a%'	true
+'abc' LIKE 'A%'	false
+'abc' ILIKE 'A_C'	true
+'a%c' LIKE 'a#%c' ESCAPE '#'	true
+'abc' LIKE 'a#%c' ESCAPE '#'	false
+'é' LIKE '_'	true
+'ÉA' ILIKE 'éa'	true
+'abc' NOT LIKE '%b%'	false
+'' LIKE '%'	true
+'abc' LIKE 'ab#' ESCAPE '#'	!the pattern ends with its escape character
+'abc' LIKE 'ab' ESCAPE '##'	!ESCAPE takes one character
+length('héllo')	5
+octet_length('é'::BLOB)	!this is no BLOB
+upper('straße é')	STRAẞE É
+lower('ÀB')	àb
+reverse('añb')	bña
+substring('hello',2,3)	ell
+substring('hello',0,2)	h
+substring('hello',-3)	llo
+substring('hello',-10,7)	he
+substring('hello',2,-1)	h
+substring('hello',3,-2)	he
+substring('hello',2)	ello
+substring('hello',9223372036854775807,2)		there is nothing that far
+left('hello',2)	he
+left('hello',-2)	hel
+left('hello',-9)	
+right('hello',2)	lo
+right('hello',-2)	llo
+right('hello',9)	hello
+trim('  a b  ')	a b
+trim('xxaxx','x')	a
+ltrim('  a ')	a 
+rtrim('é a éé','é')	é a 
+lpad('ab',5,'xy')	xyxab
+rpad('ab',5,'xy')	abxyx
+lpad('abc',2,'x')	ab
+rpad('a',3,'')	!there is nothing to fill up with
+repeat('ab',3)	ababab
+repeat('ab',-1)	
+replace('banana','an','x')	bxxa
+replace('abc','','x')	abc
+position('c' IN 'aéc')	3
+position('' IN 'abc')	1
+position('z' IN 'abc')	0
+starts_with('abc','ab')	true
+ends_with('abc','bc')	true
+contains('abc','bd')	false
+split_part('a,b,c',',',2)	b
+split_part('a,b,c',',',-1)	c
+split_part('a,b,c',',',0)	
+split_part('a,b,c',',',9)	
+split_part('abc','',2)	b
+split('a,b,,c',',')	[a, b, '', c]
+split('','x')	['']
+split('','')	[]
+split('a',NULL)	NULL	DuckDB gives the whole text
+split('aé','')	[a, é]
+concat('a',NULL,1,true)	a1true
+concat_ws('-','a',NULL,'b')	a-b
+concat_ws(NULL,'a')	NULL
+'a' || NULL	NULL
+'a' || 1	a1
+ascii('é')	233
+ascii('')	0
+chr(233)	é
+chr(-1)	!there is no character -1
+md5('')	d41d8cd98f00b204e9800998ecf8427e
+md5('hello')	5d41402abc4b2a76b9719d911017c592
+year(DATE '2024-02-29')	2024
+quarter(DATE '2024-05-01')	2
+month(DATE '2024-02-29')	2
+day(DATE '2024-02-29')	29
+week(DATE '2021-01-03')	53
+week(DATE '2024-12-30')	1
+dayofweek(DATE '2024-03-03')	0
+isodow(DATE '2024-03-03')	7
+dayofyear(DATE '2024-12-31')	366
+hour(TIMESTAMP '2024-01-01 13:14:15.678901')	13
+minute(TIMESTAMP '2024-01-01 13:14:15.678901')	14
+second(TIMESTAMP '2024-01-01 13:14:15.678901')	15
+millisecond(TIMESTAMP '2024-01-01 13:14:15.678901')	15678
+microsecond(TIMESTAMP '2024-01-01 13:14:15.678901')	15678901
+hour(TIME '23:59:59')	23
+hour(TIMESTAMP '1969-12-31 23:00:00')	23
+year(INTERVAL '14 months')	1
+quarter(INTERVAL '14 months')	1
+quarter(INTERVAL '-4 months')	0
+month(INTERVAL '-14 months')	-2
+hour(INTERVAL '30 hours')	30
+minute(INTERVAL '-90 minutes')	-30
+epoch(INTERVAL '14 months')	36741600.0
+epoch(INTERVAL '1 day 1.5 seconds')	86401.5
+epoch(TIMESTAMP '2024-01-01 00:00:00.5')	1704067200.5
+epoch(DATE '1970-01-02')	86400.0
+date_trunc('month',TIMESTAMP '2024-02-29 12:00:00')	2024-02-01 00:00:00
+date_trunc('week',DATE '2024-02-29')	2024-02-26 00:00:00
+date_trunc('quarter',DATE '2024-05-05')	2024-04-01 00:00:00
+date_trunc('decade',DATE '2024-05-05')	2020-01-01 00:00:00
+date_trunc('century',DATE '2024-05-05')	2000-01-01 00:00:00
+date_trunc('millennium',DATE '2024-05-05')	2000-01-01 00:00:00
+date_trunc('hour',TIMESTAMP '1969-12-31 23:45:00')	1969-12-31 23:00:00
+date_trunc('fortnight',DATE '2024-05-05')	!there is no unit fortnight of time
+date_diff('day',DATE '2024-01-01',DATE '2024-03-01')	60
+date_diff('month',DATE '2024-01-31',DATE '2024-02-01')	1
+date_diff('year',DATE '2024-12-31',DATE '2023-01-01')	-1
+date_diff('week',DATE '2024-01-07',DATE '2024-01-08')	0
+date_diff('week',DATE '2024-01-01',DATE '2024-01-15')	2
+date_diff('week',DATE '2024-01-03',DATE '2024-01-09')	0
+date_diff('week',DATE '1969-12-20',DATE '1970-01-09')	2
+date_diff('hour',TIMESTAMP '2024-01-01 00:59:00',TIMESTAMP '2024-01-01 01:01:00')	1
+date_diff('quarter',DATE '2023-12-31',DATE '2024-04-01')	2
+date_diff('century',DATE '1999-12-31',DATE '2000-01-01')	1
+date_diff('decade',DATE '1999-12-31',DATE '2010-01-01')	2
+make_date(2024,2,29)	2024-02-29
+make_date(2023,2,29)	!there is no day 2023-2-29
+last_day(DATE '2024-02-03')	2024-02-29
+strftime(TIMESTAMP '2024-02-09 15:04:05.123456','%Y-%m-%d %H:%M:%S.%f')	2024-02-09 15:04:05.123456
+strftime(TIMESTAMP '2024-02-09 15:04:05.123456','%a %A %b %B %-d %-m %y %I %p %j %g %w %u %%')	Fri Friday Feb February 9 2 24 03 PM 040 123 5 5 %
+strftime(DATE '2024-01-06','%U %W %V %G')	00 01 01 2024
+strftime(DATE '2023-01-01','%U %W %V %G')	01 00 52 2022
+strftime(DATE '2024-02-09','%Q')	!a pattern has no %Q
+strptime('2024-02-09 15:04:05','%Y-%m-%d %H:%M:%S')	2024-02-09 15:04:05
+strptime('09 Feb 24 03:04 PM','%d %b %y %I:%M %p')	2024-02-09 15:04:00
+strptime('12:00 AM 1/2/2024','%I:%M %p %d/%m/%Y')	2024-02-01 00:00:00
+strptime('1.5 2024-01-01','%S.%f %Y-%m-%d')	2024-01-01 00:00:01.5
+strptime('2024-13-01','%Y-%m-%d')	!there is no day 2024-13-1
+strptime('nope','%Y')	!'nope' does not look like '%Y'
+DATE '2024-01-31' + INTERVAL 1 MONTH	2024-02-29 00:00:00
+DATE '2024-03-31' - INTERVAL 1 MONTH	2024-02-29 00:00:00
+DATE '2024-01-31' + 1	2024-02-01
+DATE '2024-01-31' - DATE '2023-12-31'	31
+DATE '2024-01-31' + TIME '10:00:00'	2024-01-31 10:00:00
+TIMESTAMP '2024-03-01' - TIMESTAMP '2024-02-28 12:00:00'	1 day 12:00:00
+TIMESTAMP '2024-02-28' - TIMESTAMP '2024-03-01 12:00:00'	-2 days -12:00:00
+TIME '23:00:00' + INTERVAL '2 hours'	01:00:00
+TIME '01:00:00' - INTERVAL '2 hours'	23:00:00
+INTERVAL '1 month 2 days' * 2.5	2 months 20 days
+INTERVAL '1 month 3 days' * -1.5	-1 month -19 days -12:00:00
+greatest(INTERVAL '9067 days',INTERVAL '14 months')	9067 days	DuckDB compares the months first
+TIMESTAMPTZ '2024-01-31 00:00:00+00' + INTERVAL '1 month -1 day'	2024-02-28 00:00:00+00
+TIMESTAMP '2024-01-31 00:00:00' + INTERVAL '1 month -1 day'	2024-02-28 00:00:00
+INTERVAL '1 day' / 2	12:00:00
+INTERVAL '1 day' / 0	!division by zero. NULLIF(x, 0) gives NULL instead
+INTERVAL '1 month' + INTERVAL '1 day'	1 month 1 day
+-INTERVAL '1 month'	-1 month
+INTERVAL '1 month' = INTERVAL '30 days'	true
+INTERVAL '1 day' = INTERVAL '24 hours'	true
+INTERVAL '1 month' > INTERVAL '29 days'	true
+INTERVAL (2) DAY	2 days
+INTERVAL (1.5) HOUR	01:30:00	DuckDB drops the half hour
+INTERVAL (1.5) DAY	!this is no INTERVAL	DuckDB drops the half day
+timezone('Europe/Zurich',TIMESTAMP '2024-07-01 12:00:00')	2024-07-01 10:00:00+00
+timezone('Europe/Zurich',TIMESTAMPTZ '2024-07-01 12:00:00+00')	2024-07-01 14:00:00
+timezone('Mars/Base',TIMESTAMP '2024-07-01 12:00:00')	!there is no time zone Mars/Base
+[1,2,3][2]	2
+[1,2,3][-1]	3
+[1,2,3][0]	NULL
+[1,2,3][4]	NULL
+[1,2,3][2:3]	[2, 3]
+[1,2,3][:-2]	[1, 2]
+[1,2,3][-2:]	[2, 3]
+[1,2,3][3:1]	[]
+'hello'[2:3]	el
+length([1,NULL,2])	3
+list_sort([3,NULL,1,2])	[1, 2, 3, NULL]
+list_distinct([3,1,3,NULL,1])	[3, 1]	DuckDB promises no order, ours is that of the list
+contains([1,2],2)	true
+contains([1,NULL],3)	false
+contains([]::INTEGER[],NULL::INTEGER)	false
+contains([1,2],NULL::INTEGER)	NULL
+[1,2] || [3]	[1, 2, 3]
+[1,2] < [1,3]	true
+[1,NULL] > [1,3]	true
+[1] < [1,0]	true
+[NULL]::INTEGER[] = [NULL]::INTEGER[]	true
+{'a':1,'b':'x'}.b	x
+{'a':1}={'a':1}	true
+MAP {'a':1,'b':2}['b']	2
+MAP {'a':1}['z']	NULL
+map_keys(MAP {'a':1,'b':2})	[a, b]
+map_values(MAP {'a':1,'b':2})	[1, 2]
+MAP {'a':1,'a':2}	!a map has the same key twice
+typeof(1.5)	DECIMAL(2,1)
+typeof([1])	INTEGER[]
+CAST('12' AS INTEGER)	12
+CAST('x' AS INTEGER)	!this is no INTEGER
+TRY_CAST('x' AS INTEGER)	NULL
+CAST(300 AS TINYINT)	!this value is too large for TINYINT
+TRY_CAST(300 AS TINYINT)	NULL
+CAST(2.5 AS INTEGER)	3
+CAST(-2.5 AS INTEGER)	-3
+CAST(2.5::DOUBLE AS INTEGER)	2
+CAST(1.005 AS DECIMAL(9,2))	1.01
+CAST(12345.6 AS DECIMAL(5,2))	!this value is too large for DECIMAL(5,2)
+CAST(DATE '2024-01-01' AS TIMESTAMP)	2024-01-01 00:00:00
+CAST(TIMESTAMP '2024-01-01 13:00:00' AS DATE)	2024-01-01
+CAST(true AS INTEGER)	1
+CAST(1e20 AS BIGINT)	!this value is too large for BIGINT

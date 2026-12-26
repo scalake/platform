@@ -1071,7 +1071,9 @@ const Parser = struct {
             result.kind = .{ .map = .{ .key = key, .value = try p.new(try p.dataType()) } };
             try p.expectKind(.@")");
         } else {
-            if (p.peek().kind == .@"<") return p.unsupported(p.peek().span, "a type in angle brackets");
+            // x::integer < y compares
+            const nested = std.StaticStringMap(void).initComptime(.{ .{ "array", {} }, .{ "list", {} } });
+            if (p.peek().kind == .@"<" and nested.has(word)) return p.unsupported(p.peek().span, "a type in angle brackets");
             var type_name = if (t.kind == .quoted_name) try p.unquote(word) else word;
             if (std.mem.eql(u8, word, "double") and p.accept(.precision)) type_name = "double precision";
             if ((std.mem.eql(u8, word, "character") or std.mem.eql(u8, word, "char")) and p.accept(.varying)) type_name = "varchar";
