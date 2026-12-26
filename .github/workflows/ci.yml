@@ -14,14 +14,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  moon:
+  checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Every interop task is in the list below
+        run: diff <(grep -l '^  interop:' packages/*/moon.yml | cut -d/ -f2 | sort) <(sed -n 's/^          - //p' .github/workflows/ci.yml | sort)
       # Installs the moon version pinned in .prototools; moon installs bun.
       - uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
       # moon has no Zig toolchain. The version is read from .prototools.
@@ -30,12 +32,51 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ steps.zig.outputs.version }}
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: moon run :check :test :build
-      # The MinIO that storage is tested against is built from source, which takes minutes
+
+  # Against DuckDB, pyarrow, zoneinfo, botocore, MinIO and others. Each package
+  # has a machine of its own, as together they take many times as long.
+  interop:
+    name: interop (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - columnar
+          - compress
+          - exec
+          - files
+          - markdown
+          - parquet
+          - plan
+          - sql
+          - storage
+          - textfile
+          - types
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
+      - id: zig
+        run: sed -n 's/^zig = "\(.*\)"/version=\1/p' .prototools >> "$GITHUB_OUTPUT"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: ${{ steps.zig.outputs.version }}
+          cache-key: ${{ matrix.package }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          cache-suffix: ${{ matrix.package }}
+          cache-dependency-glob: packages/${{ matrix.package }}/moon.yml
+      # MinIO, built from source, and test files. Their folders are named after their
+      # versions, so what an older cache has is right or not looked at.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/scalake
-          key: test-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/storage/tests/minio.py', 'packages/parquet/tests/interop.py', 'packages/textfile/tests/interop.py', 'packages/markdown/tests/interop.py', 'packages/exec/tests/interop.py') }}
-      # Against DuckDB, pyarrow, zoneinfo, botocore, MinIO and others
-      - run: moon run :interop
+          key: tools-${{ matrix.package }}-${{ hashFiles(format('packages/{0}/tests/*.py', matrix.package), 'packages/storage/tests/minio.py') }}
+          restore-keys: tools-${{ matrix.package }}-
+      - run: moon run "$PACKAGE:interop"
+        env:
+          PACKAGE: ${{ matrix.package }}
