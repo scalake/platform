@@ -44,7 +44,8 @@ These parts work today:
 - Parse SQL, and point at the mistakes in it.
 - Plan a query: find its tables and columns, and the type of every result.
 - Calculate expressions on columns, with more than 100 SQL functions and operators, and regular expressions as in RE2.
-- Group and summarize rows with DISTINCT, FILTER, GROUPING SETS, ROLLUP and CUBE, within a memory limit.
+- Group and summarize rows with DISTINCT, FILTER, GROUPING SETS, ROLLUP and CUBE.
+- Keep to a memory limit with `--memory-limit`. Sorts, joins and most groupings that do not fit continue on disk.
 - Join tables: INNER, LEFT, RIGHT, FULL, CROSS, SEMI and ANTI.
 - Sort rows by any type, and combine queries with UNION, INTERSECT and EXCEPT.
 - Use subqueries, WITH RECURSIVE, and window functions with every kind of frame.

@@ -70,3 +70,25 @@ test "output that cannot be written is a failure" {
     try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, result.term);
     try expectStream("cannot write the output: NoSpaceLeft", result.stderr);
 }
+
+test "a query over its memory limit goes on on disk" {
+    const query = "select count(*) as n from (select distinct range from range(300000))";
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buffer: [256]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&buffer, ".zig-cache/tmp/{s}/spill", .{&tmp.sub_path});
+
+    try expectRun(&.{ "sql", "--memory-limit", "4MiB", "--spill-dir", dir, query }, .{ .code = 0, .stdout = "n\n300000\n" });
+    // Nothing stays there
+    const spill = try tmp.dir.openDir(testing.io, "spill", .{ .iterate = true });
+    defer spill.close(testing.io);
+    var entries = spill.iterate();
+    try testing.expectEqual(null, try entries.next(testing.io));
+
+    // It did write, as it may not write this little
+    try expectRun(&.{ "sql", "--memory-limit", "4MiB", "--spill-dir", dir, "--spill-quota", "1KB", query }, .{ .code = 1, .stdout = "n\n", .stderr = "more than the 1000B that it may write to .zig-cache" });
+    try expectRun(&.{ "sql", "--memory-limit", "4MiB", "--spill-dir", exe, query }, .{ .code = 1, .stdout = "n\n", .stderr = "where rows go that do not fit into memory: it is not a directory" });
+    try expectRun(&.{ "sql", "--memory-limit", "16", query }, .{ .code = 2, .stderr = "not a size such as 16GB: '16'" });
+    // Without a limit nothing is written, so any folder will do
+    try expectRun(&.{ "sql", "--spill-dir", exe, query }, .{ .code = 0, .stdout = "n\n300000\n" });
+}

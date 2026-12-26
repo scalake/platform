@@ -20,11 +20,18 @@ pub const usage =
     \\a terminal.
     \\
     \\Options:
-    \\  -o, --output FILE  Write the rows to a .parquet, .csv or .json file
-    \\  --format FORMAT    table, csv or json. In a terminal table, otherwise csv
-    \\  --rows N           Show at most N rows in a table, 0 for all. Otherwise 100
-    \\  --threads N        Use at most N threads. Otherwise SCALAKE_THREADS, or all cores
-    \\  -h, --help         Print this text
+    \\  -o, --output FILE    Write the rows to a .parquet, .csv or .json file
+    \\  --format FORMAT      table, csv or json. In a terminal table, otherwise csv
+    \\  --rows N             Show at most N rows in a table, 0 for all. Otherwise 100
+    \\  --threads N          Use at most N threads. Otherwise SCALAKE_THREADS, or all cores
+    \\  --memory-limit SIZE  Memory that a query may use, such as 16GB. Rows that do
+    \\                       not fit go to disk. Otherwise SCALAKE_MEMORY_LIMIT, or no
+    \\                       limit
+    \\  --spill-dir DIR      The folder for these rows. Otherwise SCALAKE_SPILL_DIR,
+    \\                       TMPDIR or /var/tmp
+    \\  --spill-quota SIZE   What a query may have there at a time. Otherwise
+    \\                       SCALAKE_SPILL_QUOTA, or no limit
+    \\  -h, --help           Print this text
     \\
     \\Exit codes: 0 done, 1 the query failed, 2 wrong arguments, 130 cancelled
     \\
@@ -67,11 +74,23 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
     if (init.environ_map.get("SCALAKE_THREADS")) |value| if (value.len > 0) {
         s.threads = threadsOf(value) orelse return refuse(stderr, "SCALAKE_THREADS is not a number of threads:", value);
     };
+    for ([_][]const u8{ "SCALAKE_MEMORY_LIMIT", "SCALAKE_SPILL_QUOTA" }, [_]*?u64{ &s.memory_limit, &s.spill_quota }) |name, size| {
+        const value = init.environ_map.get(name) orelse continue;
+        if (value.len == 0) continue;
+        size.* = sizeOf(value) orelse {
+            try stderr.print("scalake sql: {s} is not a size such as 16GB\n", .{name});
+            return .usage;
+        };
+    }
+    // Not /tmp, which is often in memory
+    for ([_][]const u8{ "TMPDIR", "SCALAKE_SPILL_DIR" }) |name| if (init.environ_map.get(name)) |value| if (value.len > 0) {
+        s.spill_dir = value;
+    };
     var query: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        const option = std.meta.stringToEnum(enum { @"-h", @"--help", @"-o", @"--output", @"--format", @"--rows", @"--threads" }, arg) orelse {
+        const option = std.meta.stringToEnum(enum { @"-h", @"--help", @"-o", @"--output", @"--format", @"--rows", @"--threads", @"--memory-limit", @"--spill-dir", @"--spill-quota" }, arg) orelse {
             if (arg.len > 1 and arg[0] == '-' and arg[1] != '-') return refuse(stderr, "unknown option", arg);
             if (std.mem.startsWith(u8, arg, "--") and std.mem.indexOfAny(u8, arg, " \n") == null) return refuse(stderr, "unknown option", arg);
             if (query != null) return refuse(stderr, "a second query, or one without quotes around it:", arg);
@@ -92,6 +111,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
             },
             .@"--format" => s.format = formatOf(value) orelse return refuse(stderr, "the format can be table, csv or json, not", value),
             .@"--threads" => s.threads = threadsOf(value) orelse return refuse(stderr, "not a number of threads:", value),
+            .@"--memory-limit" => s.memory_limit = sizeOf(value) orelse return refuse(stderr, no_size, value),
+            .@"--spill-quota" => s.spill_quota = sizeOf(value) orelse return refuse(stderr, no_size, value),
+            .@"--spill-dir" => s.spill_dir = if (value.len > 0) value else return refuse(stderr, "not a folder:", value),
             .@"--rows" => s.max_rows = std.fmt.parseInt(usize, value, 10) catch return refuse(stderr, "not a number:", value),
             else => unreachable,
         }
@@ -132,6 +154,32 @@ fn refuse(stderr: *Writer, problem: []const u8, word: []const u8) Writer.Error!E
 fn threadsOf(word: []const u8) ?usize {
     const n = std.fmt.parseInt(usize, word, 10) catch return null;
     return if (n >= 1 and n <= 1024) n else null;
+}
+
+const no_size = "not a size such as 16GB:";
+
+/// Bytes. A number without a unit is none, as it may be meant as anything.
+fn sizeOf(word: []const u8) ?u64 {
+    const units = [_]struct { []const u8, f64 }{
+        .{ "KiB", 1 << 10 }, .{ "MiB", 1 << 20 }, .{ "GiB", 1 << 30 }, .{ "TiB", 1 << 40 },
+        .{ "KB", 1e3 },      .{ "MB", 1e6 },      .{ "GB", 1e9 },      .{ "TB", 1e12 },
+    };
+    for (units) |unit| {
+        if (!std.ascii.endsWithIgnoreCase(word, unit[0])) continue;
+        const number = std.mem.trimEnd(u8, word[0 .. word.len - unit[0].len], " ");
+        for (number) |c| if (!std.ascii.isDigit(c) and c != '.') return null;
+        const bytes = (std.fmt.parseFloat(f64, number) catch return null) * unit[1];
+        return if (bytes >= 1 and bytes < 1 << 63) @intFromFloat(bytes) else null;
+    }
+    return null;
+}
+
+test "sizes" {
+    for ([_]struct { []const u8, ?u64 }{
+        .{ "16GB", 16_000_000_000 }, .{ "1.5 GiB", 3 << 29 },    .{ "4mib", 4 << 20 }, .{ "1KB", 1000 },
+        .{ "16", null },             .{ "GB", null },            .{ "-1GB", null },    .{ "0MB", null },
+        .{ "1e3MB", null },          .{ "99999999999TB", null }, .{ "", null },
+    }) |case| try std.testing.expectEqual(case[1], sizeOf(case[0]));
 }
 
 fn formatOf(word: []const u8) ?output.Format {

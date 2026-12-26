@@ -30,6 +30,11 @@ pub const Session = struct {
     export_to: ?[]const u8 = null,
     /// How many threads a query may use
     threads: usize = 1,
+    /// Bytes of memory that a query may use
+    memory_limit: ?u64 = null,
+    /// Where rows go that do not fit, and how many bytes at a time
+    spill_dir: []const u8 = "/var/tmp",
+    spill_quota: ?u64 = null,
 
     /// Runs all statements up to the first that fails.
     pub fn run(s: *Session, source: []const u8) Writer.Error!Outcome {
@@ -54,6 +59,12 @@ pub const Session = struct {
         defer ctx.deinit();
         ctx.cancel = &terminal.cancel;
         ctx.threads = s.threads;
+        var spill: exec.Spill = .{ .io = s.io, .path = s.spill_dir };
+        if (s.spill_quota) |bytes| spill.quota = bytes;
+        if (s.memory_limit) |bytes| {
+            ctx.memory_limit = std.math.cast(usize, bytes) orelse std.math.maxInt(usize);
+            ctx.spill = &spill;
+        }
         ctx.io = s.io;
         ctx.now = @intCast(@divFloor(Io.Timestamp.now(s.io, .real).toNanoseconds(), 1000));
         terminal.start();
