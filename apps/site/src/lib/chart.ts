@@ -3,11 +3,11 @@
 export const SIZE = 800;
 
 const LEVELS = [
-	{ label: 'Console and SDK', radius: 372 },
-	{ label: 'SQL engine', radius: 306 },
-	{ label: 'Catalog', radius: 242 },
-	{ label: 'Open tables', radius: 178 },
-	{ label: 'Your storage', radius: 114 }
+	{ label: 'Console and SDK', radius: 372, now: false },
+	{ label: 'SQL engine', radius: 306, now: true },
+	{ label: 'Catalog', radius: 242, now: false },
+	{ label: 'Open tables', radius: 178, now: false },
+	{ label: 'Your storage', radius: 114, now: true }
 ];
 
 const TAU = Math.PI * 2;
@@ -40,7 +40,7 @@ function contour(radius: number): string {
 	return `M${points.join('L')}Z`;
 }
 
-export const bands = LEVELS.map(({ label, radius }, i) => {
+export const bands = LEVELS.map(({ label, radius, now }, i) => {
 	const [edge, top] = point(radius, LABEL_ANGLE);
 	const next = LEVELS[i + 1];
 	// The deepest label has the whole bed to itself, so it sits in the middle
@@ -48,6 +48,7 @@ export const bands = LEVELS.map(({ label, radius }, i) => {
 	const bottom = next ? point(next.radius, LABEL_ANGLE)[1] : SIZE / 2 + 26;
 	return {
 		label,
+		now,
 		path: contour(radius),
 		// Two hairlines between this depth and the next, as on a printed chart
 		hairlines: next

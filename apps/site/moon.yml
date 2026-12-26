@@ -7,7 +7,7 @@ tags: [svelte]
 
 project:
   title: Scalake site
-  description: The scalake.com landing page, a static SvelteKit build.
+  description: The scalake.com landing page, what works today and the lakehouse that comes next.
 
 fileGroups:
   app:

@@ -9,7 +9,7 @@ export default defineConfig({
 	plugins: [
 		sveltekit({
 			compilerOptions: { runes: true },
-			adapter: adapter({ pages: 'dist', assets: 'dist' }),
+			adapter: adapter({ pages: 'dist', assets: 'dist', fallback: '404.html' }),
 			paths: { base }
 		})
 	]
