@@ -29,7 +29,7 @@ jobs:
           persist-credentials: false
       - name: Every interop task is in interop.yml
         run: |
-          diff <(grep -l '^  interop:' packages/*/moon.yml | cut -d/ -f2 | sort) <(sed -n 's/^ *- { package: \([a-z]*\).*/\1/p' .github/workflows/interop.yml | sort -u)
+          diff <(grep -l '^  interop:' {apps,packages}/*/moon.yml | cut -d/ -f2 | sort) <(sed -n 's/^ *- { package: \([a-z]*\).*/\1/p' .github/workflows/interop.yml | sort -u)
       # Installs the moon version pinned in .prototools; moon installs bun.
       - uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
       # moon has no Zig toolchain. The version is read from .prototools.
