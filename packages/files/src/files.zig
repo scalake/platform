@@ -64,6 +64,8 @@ const functions: std.StaticStringMap(Kind) = .initComptime(.{
     .{ "read_markdown", .markdown },
 });
 
+pub const function_names = functions.keys();
+
 const endings: std.StaticStringMapWithEql(Kind, std.ascii.eqlIgnoreCase) = .initComptime(.{
     .{ ".parquet", .parquet }, .{ ".csv", .csv },     .{ ".tsv", .csv },     .{ ".json", .json },
     .{ ".jsonl", .json },      .{ ".ndjson", .json }, .{ ".md", .markdown }, .{ ".markdown", .markdown },

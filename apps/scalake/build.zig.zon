@@ -3,6 +3,16 @@
     .version = "0.0.1",
     .fingerprint = 0xe9eaf8d6b72cb4d4,
     .minimum_zig_version = "0.16.0",
-    .dependencies = .{ .core = .{ .path = "../../packages/core" } },
+    .dependencies = .{
+        .core = .{ .path = "../../packages/core" },
+        .types = .{ .path = "../../packages/types" },
+        .columnar = .{ .path = "../../packages/columnar" },
+        .parquet = .{ .path = "../../packages/parquet" },
+        .textfile = .{ .path = "../../packages/textfile" },
+        .sql = .{ .path = "../../packages/sql" },
+        .plan = .{ .path = "../../packages/plan" },
+        .exec = .{ .path = "../../packages/exec" },
+        .files = .{ .path = "../../packages/files" },
+    },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

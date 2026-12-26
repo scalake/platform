@@ -44,6 +44,7 @@ jobs:
           - { package: parquet, parts: sizes }
           - { package: plan }
           - { package: sql }
+          - { package: scalake }
           - { package: storage }
           - { package: textfile }
           - { package: types }
@@ -61,13 +62,13 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           cache-suffix: ${{ matrix.package }}
-          cache-dependency-glob: packages/${{ matrix.package }}/moon.yml
+          cache-dependency-glob: '*/${{ matrix.package }}/moon.yml'
       # Test files. Their folders are named after their versions, so what an older
       # cache has is right or not looked at.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/scalake
-          key: tools-${{ matrix.package }}-${{ hashFiles(format('packages/{0}/tests/*.py', matrix.package)) }}
+          key: tools-${{ matrix.package }}-${{ hashFiles(format('*/{0}/tests/*.py', matrix.package)) }}
           restore-keys: tools-${{ matrix.package }}-
       - run: moon run "$PACKAGE:interop"
         env:

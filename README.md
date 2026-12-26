@@ -20,20 +20,23 @@
 </p>
 
 ```console
-$ scalake version
-scalake 0.0.1
-commit  d6f7d08
-zig     0.16.0
-target  x86_64-linux
+$ scalake sql --format table "select status, count(*) as notes from 'notes/*.md' group by status order by notes desc"
+ status │ notes
+────────┼───────
+ open   │     2
+ done   │     1
+(2 rows)
 ```
 
 Scalake is an open source alternative to Databricks. It is at the start: the
-program has no command that runs a query yet, and there is no release.
+`scalake sql` shell queries files on one machine. There is no server and no
+release yet.
 
 ## Features
 
-These parts work today, as Zig libraries:
+These parts work today:
 
+- Query files in a shell with history and completion, or in a script. It writes tables, CSV, JSON and Parquet.
 - Read and write Parquet, CSV and JSON files.
 - Read a folder of Markdown files as a table, with their front matter as columns.
 - Keep files on a local disk or in S3 storage, tested with MinIO.
@@ -122,12 +125,13 @@ flowchart TB
     clients --> server --> engine --> lake --> storage
 
     classDef planned stroke-dasharray: 5 5
-    class console,shell,sdk,bi,api,catalog,jobs,tables planned
+    class console,sdk,bi,api,catalog,jobs,tables planned
 ```
 
 The server, the engine and the tables layer are one binary, written in Zig.
 The web console is written in Svelte. Python code runs in your own process
-through the SDK, never inside the platform.
+through the SDK, never inside the platform. The shell needs no server: it runs
+the engine itself.
 
 ## Build from source
 
@@ -139,8 +143,11 @@ git clone https://github.com/scalake/platform.git
 cd platform
 bun install
 moon run scalake:build
-apps/scalake/zig-out/bin/scalake version
+apps/scalake/zig-out/bin/scalake sql
 ```
+
+This build checks a lot and is slow. For large files, run
+`zig build -Doptimize=ReleaseSafe` in `apps/scalake`, which takes some minutes.
 
 | Task | Description |
 | :-- | :-- |

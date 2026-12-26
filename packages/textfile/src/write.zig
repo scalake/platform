@@ -99,7 +99,7 @@ pub const Json = struct {
     }
 };
 
-fn writeJson(arena: Allocator, out: *Out, value: Value, t: DataType, zone: types.Zone) Error!void {
+pub fn writeJson(arena: Allocator, out: *Out, value: Value, t: DataType, zone: types.Zone) Error!void {
     if (value == .null) return out.writeAll("null");
     switch (t) {
         .list => |list| {

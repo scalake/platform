@@ -2,6 +2,7 @@
 
 pub const ast = @import("ast.zig");
 pub const print = @import("print.zig");
+pub const token = @import("token.zig");
 const parser = @import("parser.zig");
 pub const parse = parser.parse;
 pub const Result = parser.Result;

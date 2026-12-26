@@ -4,11 +4,17 @@ language: zig
 layer: application
 stack: backend
 tags: [zig]
-dependsOn: [core]
+dependsOn: [core, types, columnar, compress, storage, parquet, textfile, markdown, sql, plan, exec, files]
 
 project:
   title: scalake
   description: The Scalake binary.
+
+fileGroups:
+  dependencies:
+    - /packages/{core,types,columnar,compress,storage,parquet,textfile,markdown,sql,plan,exec,files}/src/**/*
+    - /packages/{core,types,columnar,compress,storage,parquet,textfile,markdown,sql,plan,exec,files}/build.zig
+    - /packages/{core,types,columnar,compress,storage,parquet,textfile,markdown,sql,plan,exec,files}/build.zig.zon
 
 tasks:
   build:
@@ -18,14 +24,22 @@ tasks:
     script: zig build -Dcommit="$(git describe --always --dirty --exclude '*' 2>/dev/null)"
     inputs:
       - group://zig
-      - /packages/core/src/**/*
-      - /packages/core/build.zig
-      - /packages/core/build.zig.zon
+      - group://dependencies
       - /.prototools
     outputs:
       - zig-out
   test:
     inputs:
-      - /packages/core/src/**/*
-      - /packages/core/build.zig
-      - /packages/core/build.zig.zon
+      - group://dependencies
+
+  # pyte and DuckDB are test tools and never ship.
+  interop:
+    description: Use `scalake sql` in a terminal as a person would. Needs uv
+    script: >-
+      zig build -Dcpu=${ZIG_CPU:-native} &&
+      uv run --no-project --with duckdb==2.0.1 --with pyte==0.8.2 python tests/interop.py
+    toolchains: system
+    inputs:
+      - group://zig
+      - group://dependencies
+      - /.prototools

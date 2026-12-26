@@ -1,0 +1,289 @@
+//! Runs SQL and writes what comes of it.
+
+const std = @import("std");
+const exec = @import("exec");
+const plan = @import("plan");
+const sql = @import("sql");
+const columnar = @import("columnar");
+const Files = @import("files").Files;
+const output = @import("output.zig");
+const terminal = @import("terminal.zig");
+const width = @import("width.zig");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Writer = Io.Writer;
+
+pub const Outcome = enum { done, failed, cancelled };
+
+pub const Session = struct {
+    gpa: Allocator,
+    io: Io,
+    environ: *const std.process.Environ.Map,
+    out: *Writer,
+    err: *Writer,
+    out_is_terminal: bool,
+    err_is_terminal: bool,
+    interactive: bool,
+    format: output.Format,
+    max_rows: usize = 100,
+    /// The file for the rows of the next query
+    export_to: ?[]const u8 = null,
+
+    /// Runs all statements up to the first that fails.
+    pub fn run(s: *Session, source: []const u8) Writer.Error!Outcome {
+        var arena_state: std.heap.ArenaAllocator = .init(s.gpa);
+        defer arena_state.deinit();
+        const parsed = sql.parse(arena_state.allocator(), source) catch return s.fail("out of memory", .{});
+        for (parsed.errors) |e| try s.explain(source, e);
+        if (parsed.errors.len > 0) return .failed;
+        if (s.export_to != null and !s.interactive and parsed.statements.len != 1) return s.fail("-o needs one query, and these are {d}", .{parsed.statements.len});
+        for (parsed.statements) |statement| {
+            const outcome = try s.one(arena_state.allocator(), source, statement);
+            try s.out.flush();
+            try s.err.flush();
+            if (outcome != .done) return outcome;
+        }
+        return .done;
+    }
+
+    fn one(s: *Session, arena: Allocator, source: []const u8, statement: sql.ast.Statement) Writer.Error!Outcome {
+        const started: Io.Timestamp = .now(s.io, .awake);
+        var ctx: exec.Context = .init(s.gpa);
+        defer ctx.deinit();
+        ctx.cancel = &terminal.cancel;
+        ctx.now = @intCast(@divFloor(Io.Timestamp.now(s.io, .real).toNanoseconds(), 1000));
+        terminal.start();
+        defer terminal.stop();
+        var progress: Progress = .{ .session = s, .rows = &ctx.rows_read, .started = started };
+        progress.start();
+        defer progress.stop();
+
+        s.rows(arena, statement, &ctx, &progress, started) catch |err| {
+            progress.stop();
+            switch (err) {
+                error.WriteFailed => return error.WriteFailed,
+                error.Canceled => {
+                    try s.err.print("Cancelled after {f}\n", .{Seconds.since(started, s.io)});
+                    return .cancelled;
+                },
+                error.Failed => try s.explain(source, ctx.fault.?),
+                error.Reported => {},
+                error.OutOfMemory => return s.fail("out of memory", .{}),
+                error.SameNames => return s.fail("two columns have the same name, which this format does not allow: rename one with AS", .{}),
+                error.UnsupportedType => return s.fail("Parquet has no type for a column of this query", .{}),
+                else => return s.fail("cannot write the rows: {t}", .{err}),
+            }
+            return .failed;
+        };
+        return .done;
+    }
+
+    const RunError = exec.Error || output.Error || error{Reported};
+
+    fn rows(s: *Session, arena: Allocator, statement: sql.ast.Statement, ctx: *exec.Context, progress: *Progress, started: Io.Timestamp) RunError!void {
+        const explains = statement.kind == .explain;
+        const inner = if (explains) statement.kind.explain.statement.* else statement;
+        if (inner.kind != .query or (explains and statement.kind.explain.analyze)) {
+            return ctx.fail(statement.span, "only queries and EXPLAIN can run yet", .{});
+        }
+        var files: Files = .init(s.gpa, s.io, s.environ);
+        defer files.deinit();
+        const bound = plan.bind(arena, files.catalog(), inner.kind.query, .{}) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            // Not from files, which say why
+            error.CatalogFailed => ctx.fail(statement.span, "the catalog does not answer", .{}),
+        };
+        const p = switch (bound) {
+            .plan => |p| p,
+            .fault => |fault| {
+                ctx.fault = fault;
+                return error.Failed;
+            },
+        };
+        if (explains) {
+            var text: Writer.Allocating = .init(arena);
+            plan.explain(&text.writer, p) catch return error.OutOfMemory;
+            progress.stop();
+            return width.writeSafe(s.out, text.written(), .lines);
+        }
+
+        const path = s.export_to;
+        s.export_to = null;
+        var query: exec.Query = try .open(ctx, p);
+        defer query.close();
+        if (path) |to| return s.toFile(arena, &query, p.columns, to, progress, started);
+
+        // Data must not steer the terminal. Table and JSON have no such characters.
+        var text: Writer.Allocating = .init(s.gpa);
+        defer text.deinit();
+        const is_guarded = s.out_is_terminal and s.format == .csv;
+        const to = if (is_guarded) &text.writer else s.out;
+        var sink = try s.sinkOf(arena, s.format, to, p.columns);
+        defer sink.deinit();
+        while (!sink.isFull()) {
+            const batch = try query.nextBatch(p.columns) orelse break;
+            defer batch.release();
+            if (s.out_is_terminal and sink != .table) progress.stop();
+            try sink.write(batch);
+            if (is_guarded) try guard(s.out, &text);
+        }
+        progress.stop();
+        if (is_guarded) try guard(s.out, &text);
+        const table = if (sink == .table) &sink.table else return;
+        try table.draw(s.out, if (s.out_is_terminal) terminal.size().columns else null);
+        if (table.more) try s.out.print("(first {f}", .{Rows{ .n = table.rows }}) else try s.out.print("({f}", .{Rows{ .n = table.rows }});
+        if (s.interactive) try s.out.print(", {f}", .{Seconds.since(started, s.io)});
+        try s.out.writeAll(")\n");
+        if (table.more) try s.out.print("More rows exist. {s} 0 shows all.\n", .{if (s.interactive) ".rows" else "--rows"});
+    }
+
+    fn guard(out: *Writer, text: *Writer.Allocating) Writer.Error!void {
+        try width.writeSafe(out, text.written(), .lines);
+        text.clearRetainingCapacity();
+    }
+
+    fn sinkOf(s: *Session, arena: Allocator, format: output.Format, out: *Writer, columns: []const plan.logical.Column) output.Error!output.Sink {
+        const fields = try arena.alloc(columnar.Field, columns.len);
+        for (fields, columns) |*field, column| field.* = .{ .name = column.name, .type = column.type, .nullable = column.nullable };
+        return .init(s.gpa, format, out, fields, s.max_rows);
+    }
+
+    /// The file appears when all rows are in it. Until then an older one stays.
+    fn toFile(s: *Session, arena: Allocator, query: *exec.Query, columns: []const plan.logical.Column, path: []const u8, progress: *Progress, started: Io.Timestamp) RunError!void {
+        const cwd = Io.Dir.cwd();
+        // A link stays a link
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const target = if (cwd.realPathFile(s.io, path, &buffer)) |n| buffer[0..n] else |_| path;
+        if (cwd.statFile(s.io, target, .{})) |stat| {
+            if (stat.kind != .file) return s.cannotWrite(progress, path, "it exists and is not a file");
+        } else |_| {}
+        var file = cwd.createFileAtomic(s.io, target, .{ .replace = true }) catch |err| return s.cannotWrite(progress, path, @errorName(err));
+        defer file.deinit(s.io);
+        var bytes: [64 << 10]u8 = undefined;
+        var w = file.file.writerStreaming(s.io, &bytes);
+        const count = s.fill(arena, query, columns, output.Format.ofPath(path).?, &w.interface) catch |err| {
+            if (err != error.WriteFailed) return err;
+            return s.cannotWrite(progress, path, if (w.err) |e| @errorName(e) else "the disk refused it");
+        };
+        file.replace(s.io) catch |err| return s.cannotWrite(progress, path, @errorName(err));
+        progress.stop();
+        if (!s.interactive) return;
+        try s.out.print("{f} to ", .{Rows{ .n = count }});
+        try width.writeSafe(s.out, path, .nothing);
+        try s.out.print(", {f}\n", .{Seconds.since(started, s.io)});
+    }
+
+    fn fill(s: *Session, arena: Allocator, query: *exec.Query, columns: []const plan.logical.Column, format: output.Format, out: *Writer) RunError!u64 {
+        var sink = try s.sinkOf(arena, format, out, columns);
+        defer sink.deinit();
+        var count: u64 = 0;
+        while (try query.nextBatch(columns)) |batch| {
+            defer batch.release();
+            count += batch.length;
+            try sink.write(batch);
+        }
+        if (sink == .parquet) try sink.parquet.finish();
+        try out.flush();
+        return count;
+    }
+
+    fn cannotWrite(s: *Session, progress: *Progress, path: []const u8, why: []const u8) RunError {
+        progress.stop();
+        _ = try s.fail("cannot write '{s}': {s}", .{ path, why });
+        return error.Reported;
+    }
+
+    /// Says what went wrong
+    pub fn fail(s: *Session, comptime format: []const u8, args: anytype) Writer.Error!Outcome {
+        const text = std.fmt.allocPrint(s.gpa, format, args) catch "out of memory";
+        defer if (text.ptr != "out of memory".ptr) s.gpa.free(text);
+        try s.err.writeAll("Error: ");
+        try width.writeSafe(s.err, text, .lines);
+        try s.err.writeByte('\n');
+        return .failed;
+    }
+
+    /// Messages can quote data
+    fn explain(s: *Session, source: []const u8, e: sql.Error) Writer.Error!void {
+        if (e.span.end == 0) {
+            _ = try s.fail("{s}", .{e.message});
+            return;
+        }
+        var text: Writer.Allocating = .init(s.gpa);
+        defer text.deinit();
+        e.write(source, &text.writer) catch {};
+        try s.err.writeAll("Error at ");
+        try width.writeSafe(s.err, text.written(), .lines);
+    }
+};
+
+/// Shows on stderr how far a query is, from a thread of its own.
+const Progress = struct {
+    session: *Session,
+    rows: *const std.atomic.Value(u64),
+    started: Io.Timestamp,
+    thread: ?std.Thread = null,
+    ended: Io.Event = .unset,
+
+    fn start(p: *Progress) void {
+        if (!p.session.err_is_terminal) return;
+        // Without a thread the query still runs
+        p.thread = std.Thread.spawn(.{ .stack_size = 256 << 10 }, show, .{p}) catch null;
+    }
+
+    /// Leaves an empty line behind
+    fn stop(p: *Progress) void {
+        const thread = p.thread orelse return;
+        p.ended.set(p.session.io);
+        thread.join();
+        p.thread = null;
+    }
+
+    fn show(p: *Progress) void {
+        const io = p.session.io;
+        const stderr: Io.File = .stderr();
+        var wait: i64 = 400;
+        var is_shown = false;
+        while (true) : (wait = 150) {
+            if (p.ended.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(wait), .clock = .awake } })) break else |err| if (err != error.Timeout) break;
+            var buffer: [160]u8 = undefined;
+            const text = std.fmt.bufPrint(&buffer, "\r\x1b[K{f} read, {f}. Ctrl+C cancels.", .{ Rows{ .n = p.rows.load(.monotonic) }, Seconds.since(p.started, io) }) catch continue;
+            stderr.writeStreamingAll(io, text) catch break;
+            is_shown = true;
+        }
+        if (is_shown) stderr.writeStreamingAll(io, "\r\x1b[K") catch {};
+    }
+};
+
+const Seconds = struct {
+    value: f64,
+
+    fn since(started: Io.Timestamp, io: Io) Seconds {
+        return .{ .value = @as(f64, @floatFromInt(started.untilNow(io, .awake).toNanoseconds())) / 1e9 };
+    }
+    pub fn format(s: Seconds, w: *Writer) Writer.Error!void {
+        try w.print("{d:.2} s", .{s.value});
+    }
+};
+
+/// 1,234 rows
+const Rows = struct {
+    n: u64,
+
+    pub fn format(r: Rows, w: *Writer) Writer.Error!void {
+        var buffer: [20]u8 = undefined;
+        const digits = std.fmt.bufPrint(&buffer, "{d}", .{r.n}) catch unreachable;
+        for (digits, 0..) |c, i| {
+            if (i > 0 and (digits.len - i) % 3 == 0) try w.writeByte(',');
+            try w.writeByte(c);
+        }
+        try w.writeAll(if (r.n == 1) " row" else " rows");
+    }
+};
+
+test "counts" {
+    for ([_]struct { u64, []const u8 }{ .{ 0, "0 rows" }, .{ 1, "1 row" }, .{ 999, "999 rows" }, .{ 1234567, "1,234,567 rows" } }) |case| {
+        var buffer: [40]u8 = undefined;
+        try std.testing.expectEqualStrings(case[1], try std.fmt.bufPrint(&buffer, "{f}", .{Rows{ .n = case[0] }}));
+    }
+}

@@ -33,6 +33,8 @@ pub const Context = struct {
     batch_rows: usize = 8192,
     /// Set by another thread to end the query. It is looked at before each chunk.
     cancel: ?*const std.atomic.Value(bool) = null,
+    /// Rows that came from tables so far. Another thread may look at it.
+    rows_read: std.atomic.Value(u64) = .init(0),
     fault: ?sql.Error = null,
     messages: std.heap.ArenaAllocator,
     /// Bytes that the query may hold at a time
@@ -453,6 +455,7 @@ const Scan = struct {
 
     fn next(op: *Scan) Error!?Chunk {
         const rows = try op.reader.vtable.next(op.reader.context, op.base.ctx, op.base.ctx.batch_rows) orelse return null;
+        _ = op.base.ctx.rows_read.fetchAdd(rows.length, .monotonic);
         return .{ .columns = rows.columns, .length = rows.length };
     }
     fn close(op: *Scan) void {

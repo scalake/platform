@@ -10,7 +10,7 @@ pub fn main(init: std.process.Init) !u8 {
     var stdout = std.Io.File.stdout().writerStreaming(init.io, &out_buffer);
     var stderr = std.Io.File.stderr().writerStreaming(init.io, &err_buffer);
 
-    const exit = execute(args[@min(1, args.len)..], &stdout.interface, &stderr.interface) catch {
+    const exit = execute(init, args[@min(1, args.len)..], &stdout.interface, &stderr.interface) catch {
         if (stdout.err) |err| {
             // The reader closed the pipe, as `head` does. That is its choice.
             if (err == error.BrokenPipe) return @intFromEnum(cli.Exit.ok);
@@ -22,8 +22,8 @@ pub fn main(init: std.process.Init) !u8 {
     return @intFromEnum(exit);
 }
 
-fn execute(args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) std.Io.Writer.Error!cli.Exit {
-    const exit = try cli.run(args, commit, stdout, stderr);
+fn execute(init: std.process.Init, args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Writer) std.Io.Writer.Error!cli.Exit {
+    const exit = try cli.run(init, args, commit, stdout, stderr);
     try stdout.flush();
     try stderr.flush();
     return exit;
@@ -31,4 +31,12 @@ fn execute(args: []const []const u8, stdout: *std.Io.Writer, stderr: *std.Io.Wri
 
 test {
     _ = cli;
+    _ = @import("width.zig");
+    _ = @import("keys.zig");
+    _ = @import("editor.zig");
+    _ = @import("history.zig");
+    _ = @import("complete.zig");
+    _ = @import("output.zig");
+    _ = @import("session.zig");
+    _ = @import("shell.zig");
 }
