@@ -40,7 +40,7 @@ These parts work today, as Zig libraries:
 - Plan a query: find its tables and columns, and the type of every result.
 - Calculate expressions on columns, with more than 100 SQL functions and operators.
 - Group and summarize rows with DISTINCT, FILTER, GROUPING SETS, ROLLUP and CUBE, within a memory limit.
-- Query Parquet, CSV, JSON and Markdown files with SQL, in a folder or in S3. Joins, groups and sorting are not built yet.
+- Query Parquet, CSV, JSON and Markdown files with SQL, in a folder or in S3. Joins and sorting are not built yet.
 - Hand data to other tools in the [Arrow](https://arrow.apache.org/) layout.
 
 ## Architecture
