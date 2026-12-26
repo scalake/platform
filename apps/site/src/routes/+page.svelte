@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import DepthChart from '#lib/DepthChart.svelte';
+	import Waves from '#lib/Waves.svelte';
 
 	const repo = 'https://github.com/scalake/platform';
 	const waitlist = 'https://id.scalake.com/signup';
@@ -85,68 +86,109 @@
 
 <a class="skip" href="#main">Skip to content</a>
 
-<header class="wrap">
-	<a class="brand" href={resolve('/')}>
-		<svg viewBox="0 0 32 32" aria-hidden="true">
-			<path d="M16 2c8 0 14 5 14 13S24 30 15 30 2 24 2 16 8 2 16 2Z" fill="var(--water-0)" />
-			<path d="M17 8c5 0 8 3 8 8s-4 9-9 9-8-4-8-9 4-8 9-8Z" fill="var(--water-2)" />
-			<path d="M17.5 13c3 0 4 2 4 4s-2 4-4 4-4-2-4-4 1-4 4-4Z" fill="var(--water-4)" />
-		</svg>
-		Scalake
-	</a>
-	<nav aria-label="Main">
-		<a href="#platform">Platform</a>
-		<a href="#python">SQL and Python</a>
-		<a href="#order">Progress</a>
-	</nav>
-	<a class="source" href={repo}>GitHub</a>
+<p class="banner">
+	In early development. There is nothing to install yet.
+	<a href="#order">See what comes first</a>
+</p>
+
+<header>
+	<div class="wrap">
+		<a class="brand" href={resolve('/')}>
+			<svg viewBox="0 0 32 32" aria-hidden="true">
+				<path d="M16 2c8 0 14 5 14 13S24 30 15 30 2 24 2 16 8 2 16 2Z" fill="#bfe0ee" />
+				<path d="M17 8c5 0 8 3 8 8s-4 9-9 9-8-4-8-9 4-8 9-8Z" fill="#4f9cc0" />
+				<path d="M17.5 13c3 0 4 2 4 4s-2 4-4 4-4-2-4-4 1-4 4-4Z" fill="#0c4a72" />
+			</svg>
+			Scalake
+		</a>
+		<nav aria-label="Main">
+			<a href="#platform">Platform</a>
+			<a href="#python">SQL and Python</a>
+			<a href="#order">Progress</a>
+		</nav>
+		<a class="source" href={repo}>GitHub</a>
+		<a class="button" href={waitlist}>Join the waitlist</a>
+	</div>
 </header>
 
 <main id="main">
-	<section class="hero wrap">
-		<div class="pitch">
-			<h1>The lakehouse you run yourself</h1>
-			<p class="lead">
-				Scalake is an open source alternative to Databricks. SQL, catalog, pipelines and dashboards
-				come in one binary, over open tables in storage you own.
-			</p>
-			<div class="actions">
-				<a class="button" href={repo}>Follow on GitHub</a>
-				<a class="button quiet" href={waitlist}>Join the waitlist</a>
+	<section class="hero">
+		<div class="wrap">
+			<div>
+				<h1>The lakehouse you run yourself</h1>
+				<p class="tagline">Open source <span class="tag">Apache 2.0</span></p>
+				<p class="lead">
+					Scalake is an open source alternative to Databricks. SQL, catalog, pipelines and dashboards
+					come in one binary, over open tables in storage you own.
+				</p>
+				<div class="actions">
+					<a class="button" href={repo}>Follow on GitHub <span aria-hidden="true">→</span></a>
+					<a class="button quiet" href={waitlist}>Join the waitlist</a>
+				</div>
+				<p class="status">This page describes what we are building.</p>
 			</div>
-			<p class="status">
-				In early development. There is nothing to install yet. This page describes what we are
-				building.
-			</p>
-		</div>
-		<div class="chart">
-			<DepthChart />
+			<div class="chart">
+				<DepthChart />
+			</div>
 		</div>
 	</section>
 
-	<section class="wrap" id="platform">
-		<h2>What you use Databricks for, in the open</h2>
-		<table>
-			<thead>
-				<tr>
-					<th scope="col">You want to</th>
-					<th scope="col">On Databricks</th>
-					<th scope="col">On Scalake, as planned</th>
-				</tr>
-			</thead>
-			<tbody>
-				{#each jobs as row (row.job)}
+	<section class="sky" id="platform">
+		<Waves fill="var(--sky)" />
+		<div class="wrap">
+			<h2>What you use Databricks for, in the open</h2>
+			<table>
+				<thead>
 					<tr>
-						<th scope="row">{row.job}</th>
-						<td data-label="Databricks">{row.databricks}</td>
-						<td data-label="Scalake">{row.scalake}</td>
+						<th scope="col">You want to</th>
+						<th scope="col">On Databricks</th>
+						<th scope="col">On Scalake, as planned</th>
 					</tr>
-				{/each}
-			</tbody>
-		</table>
+				</thead>
+				<tbody>
+					{#each jobs as row (row.job)}
+						<tr>
+							<th scope="row">{row.job}</th>
+							<td data-label="Databricks">{row.databricks}</td>
+							<td data-label="Scalake">{row.scalake}</td>
+						</tr>
+					{/each}
+				</tbody>
+			</table>
+		</div>
 	</section>
 
-	<section class="python" id="python">
+	<section class="grid">
+		<div class="wrap">
+			<h2>Easy to start, and easy to leave</h2>
+			<div class="reasons">
+				<div>
+					<h3>Your storage</h3>
+					<p>
+						Data stays in your bucket, in Iceberg and Parquet. Any engine that reads them can read your
+						tables, with or without Scalake running.
+					</p>
+				</div>
+				<div>
+					<h3>One binary</h3>
+					<p>
+						The laptop version and the cluster are the same program. No JVM, and no separate database to
+						look after.
+					</p>
+				</div>
+				<div>
+					<h3>Apache 2.0</h3>
+					<p>
+						Use it, change it, and sell what you build on it. The whole platform is in one public
+						repository.
+					</p>
+				</div>
+			</div>
+		</div>
+	</section>
+
+	<section class="yellow" id="python">
+		<Waves fill="var(--yellow)" />
 		<div class="wrap">
 			<h2>One table, from SQL or Python</h2>
 			<p class="intro">
@@ -186,65 +228,46 @@ orders = lake.table("sales.orders")
 		</div>
 	</section>
 
-	<section class="wrap own">
-		<h2>Easy to start, and easy to leave</h2>
-		<div class="reasons">
-			<div>
-				<h3>Your storage</h3>
-				<p>
-					Data stays in your bucket, in Iceberg and Parquet. Any engine that reads them can read your
-					tables, with or without Scalake running.
-				</p>
-			</div>
-			<div>
-				<h3>One binary</h3>
-				<p>
-					The laptop version and the cluster are the same program. No JVM, and no separate database to
-					look after.
-				</p>
-			</div>
-			<div>
-				<h3>Apache 2.0</h3>
-				<p>
-					Use it, change it, and sell what you build on it. The whole platform is in one public
-					repository.
-				</p>
-			</div>
+	<section id="order">
+		<div class="wrap">
+			<h2>What comes first</h2>
+			<p class="intro">
+				Each step is useful before the next one exists. Work is on the first step now.
+			</p>
+			<ol>
+				{#each order as step, i (step.name)}
+					<li class={{ now: i === 0 }}>
+						<span class="tag">{i === 0 ? 'Step 1, now' : `Step ${i + 1}`}</span>
+						<h3>{step.name}</h3>
+						<p>{step.copy}</p>
+					</li>
+				{/each}
+			</ol>
 		</div>
 	</section>
 
-	<section class="wrap" id="order">
-		<h2>What comes first</h2>
-		<p class="intro">
-			Each step is useful before the next one exists. Work is on the first step now.
-		</p>
-		<ol>
-			{#each order as step (step.name)}
-				<li>
-					<h3>{step.name}</h3>
-					<p>{step.copy}</p>
-				</li>
-			{/each}
-		</ol>
-	</section>
-
-	<section class="wrap closing">
-		<h2>Build it with us</h2>
-		<p>
-			The code is public from the first commit. Read it, open an issue, or tell us what keeps you on
-			your current platform.
-		</p>
-		<div class="actions">
-			<a class="button" href={repo}>Open the repository</a>
-			<a class="button quiet" href="mailto:hello@scalake.com">hello@scalake.com</a>
+	<section class="sky closing">
+		<Waves fill="var(--sky)" />
+		<div class="wrap">
+			<h2>Build it with us</h2>
+			<p>
+				The code is public from the first commit. Read it, open an issue, or tell us what keeps you on
+				your current platform.
+			</p>
+			<div class="actions">
+				<a class="button" href={repo}>Open the repository</a>
+				<a class="button quiet" href="mailto:hello@scalake.com">hello@scalake.com</a>
+			</div>
 		</div>
 	</section>
 </main>
 
-<footer class="wrap">
-	<p>© 2026 Scalake. <a href="{repo}/blob/main/LICENSE">Apache License 2.0</a>.</p>
-	<p>
-		Databricks is a trademark of Databricks, Inc. Scalake is an independent project and is not
-		affiliated with or endorsed by Databricks.
-	</p>
+<footer>
+	<div class="wrap">
+		<p>© 2026 Scalake. <a href="{repo}/blob/main/LICENSE">Apache License 2.0</a>.</p>
+		<p>
+			Databricks is a trademark of Databricks, Inc. Scalake is an independent project and is not
+			affiliated with or endorsed by Databricks.
+		</p>
+	</div>
 </footer>

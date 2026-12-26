@@ -7,7 +7,7 @@
     "#lib/*": "./src/lib/*"
   },
   "devDependencies": {
-    "@fontsource-variable/archivo": "^6.0.0",
+    "@fontsource-variable/inter": "^6.0.0",
     "@fontsource-variable/spline-sans-mono": "^6.0.0",
     "@sveltejs/adapter-static": "^4.0.2",
     "@sveltejs/kit": "^3.7.0",

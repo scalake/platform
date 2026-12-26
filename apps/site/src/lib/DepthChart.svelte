@@ -40,7 +40,7 @@
 		fill: none;
 		stroke: var(--contour);
 		stroke-width: 0.75;
-		opacity: 0.55;
+		opacity: 0.4;
 	}
 
 	text {
@@ -49,8 +49,10 @@
 		stroke-width: 7;
 		stroke-linejoin: round;
 		paint-order: stroke;
-		font-size: 25px;
-		font-weight: 600;
+		font-family: var(--mono);
+		font-size: 23px;
+		font-weight: 500;
+		text-transform: uppercase;
 		text-anchor: middle;
 	}
 
@@ -60,7 +62,7 @@
 
 	@media (max-width: 480px) {
 		text {
-			font-size: 31px;
+			font-size: 25px;
 		}
 	}
 

@@ -12,7 +12,7 @@
       "name": "@scalake/site",
       "version": "0.0.1",
       "devDependencies": {
-        "@fontsource-variable/archivo": "^6.0.0",
+        "@fontsource-variable/inter": "^6.0.0",
         "@fontsource-variable/spline-sans-mono": "^6.0.0",
         "@sveltejs/adapter-static": "^4.0.2",
         "@sveltejs/kit": "^3.7.0",
@@ -101,7 +101,7 @@
 
     "@esbuild/win32-x64": ["@esbuild/win32-x64@0.28.2", "", { "os": "win32", "cpu": "x64" }, "sha512-5ebpxr3nWMzrL/rnUI755Jkuee0bHL/Gq0WTF9lvcpv73wAp5eu8MfBUgWK9bhWvZjj7yX8etf/8tI8Ney695g=="],
 
-    "@fontsource-variable/archivo": ["@fontsource-variable/archivo@6.0.0", "", {}, "sha512-dWLt400bTsv722kvSHbtY82TljY6zreUEJijKQtJfbrR3hv9jO/xknO0wrYQegcWAe0Ymf3HGjjJ6cuAb01QyA=="],
+    "@fontsource-variable/inter": ["@fontsource-variable/inter@6.0.0", "", {}, "sha512-sMmOXLk3u91uicB3uoUosbHxmCsVDkUmoLLWerjtW84E7GM7+l7UWnL88QpLGBu+Q+LSVGRUAke1POLzaTCFng=="],
 
     "@fontsource-variable/spline-sans-mono": ["@fontsource-variable/spline-sans-mono@6.0.0", "", {}, "sha512-GQ1v6iYbDKQRM9Id0+q09VMWopFZUOI4lttgTf1CcVEcFN0iYlX5ammF1kjeEsgxZzX1iqWCvXKxIV1ocdHAnw=="],
 

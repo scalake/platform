@@ -41,8 +41,10 @@ function contour(radius: number): string {
 }
 
 export const bands = LEVELS.map(({ label, radius }, i) => {
-	const [x, top] = point(radius, LABEL_ANGLE);
+	const [edge, top] = point(radius, LABEL_ANGLE);
 	const next = LEVELS[i + 1];
+	// The deepest label has the whole bed to itself, so it sits in the middle
+	const x = next ? edge : point(0, 0)[0];
 	const bottom = next ? point(next.radius, LABEL_ANGLE)[1] : SIZE / 2 + 26;
 	return {
 		label,
