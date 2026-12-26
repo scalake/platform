@@ -1,5 +1,4 @@
-//! What tests/interop.py calls: runs queries that need no more than
-//! expressions, row by row where the engine will do better.
+//! What tests/interop.py calls: runs queries on tables in memory.
 
 const std = @import("std");
 const columnar = @import("columnar");
@@ -9,7 +8,6 @@ const sql = @import("sql");
 const types = @import("types");
 const Allocator = std.mem.Allocator;
 const Array = columnar.Array;
-const Node = plan.logical.Node;
 const c = columnar.c_data;
 const gpa = std.heap.smp_allocator;
 
@@ -37,142 +35,110 @@ export fn load(s: *Session, name: [*:0]const u8, schema: *c.ArrowSchema, array: 
 }
 
 /// Null, or why there is no result. The text lives until the next call.
-export fn run(s: *Session, source: [*:0]const u8, schema: *c.ArrowSchema, array: *c.ArrowArray) ?[*:0]const u8 {
+export fn run(s: *Session, source: [*:0]const u8, batch_rows: usize, schema: *c.ArrowSchema, array: *c.ArrowArray) ?[*:0]const u8 {
     _ = s.arena.reset(.retain_capacity);
-    var ev: exec.Evaluator = .{ .arena = s.arena.allocator(), .zone = s.zone };
-    runInner(s, &ev, std.mem.span(source), schema, array) catch |err| switch (err) {
-        error.OutOfMemory => @panic("OOM"),
-        error.Failed => return (std.fmt.allocPrintSentinel(ev.arena, "run: {s}", .{ev.fault.?.message}, 0) catch @panic("OOM")).ptr,
-        error.Refused => return (std.fmt.allocPrintSentinel(ev.arena, "refused: {s}", .{ev.fault.?.message}, 0) catch @panic("OOM")).ptr,
-        error.NotYet => return "not yet",
-        else => return @errorName(err),
+    const arena = s.arena.allocator();
+    var ctx: exec.Context = .init(gpa);
+    defer ctx.deinit();
+    ctx.zone = s.zone;
+    ctx.batch_rows = batch_rows;
+    runInner(s, arena, &ctx, std.mem.span(source), schema, array) catch |err| {
+        const why = if (err == error.Failed or err == error.Refused) ctx.fault.?.message else @errorName(err);
+        if (err == error.Failed and std.mem.endsWith(u8, why, "is not supported yet")) return "not yet";
+        return (switch (err) {
+            error.OutOfMemory => @panic("OOM"),
+            error.Failed => std.fmt.allocPrintSentinel(arena, "run: {s}", .{why}, 0),
+            error.Refused => std.fmt.allocPrintSentinel(arena, "refused: {s}", .{why}, 0),
+            else => arena.dupeZ(u8, why),
+        } catch @panic("OOM")).ptr;
     };
+    // All has been given back
+    std.debug.assert(ctx.memory_used.load(.monotonic) == 0);
     return null;
 }
 
-const Rows = struct { ids: []const plan.logical.Id, columns: []const Array, length: usize };
+const Catalog = struct {
+    session: *Session,
 
-fn runInner(s: *Session, ev: *exec.Evaluator, source: []const u8, schema: *c.ArrowSchema, array: *c.ArrowArray) !void {
-    const parsed = try sql.parse(ev.arena, source);
+    fn table(context: *const anyopaque, arena: Allocator, path: []const []const u8) plan.catalog.Error!?plan.Table {
+        const s: *Session = @ptrCast(@alignCast(@constCast(context)));
+        var found = try s.memory.catalog().table(arena, path) orelse return null;
+        const kept = try arena.create(Kept);
+        kept.* = .{ .batch = s.tables.get(found.name) orelse return null };
+        kept.source = .{ .context = kept, .open = Kept.open };
+        found.source = &kept.source;
+        return found;
+    }
+    fn names(context: *const anyopaque, arena: Allocator) plan.catalog.Error![]const []const u8 {
+        const s: *Session = @ptrCast(@alignCast(@constCast(context)));
+        return s.memory.catalog().names(arena);
+    }
+    fn function(_: *const anyopaque, arena: Allocator, request: plan.catalog.Request) plan.catalog.Error!plan.catalog.Answer {
+        return exec.range.table(arena, request);
+    }
+};
+
+const Kept = struct {
+    batch: *columnar.Batch,
+    source: exec.Source = undefined,
+
+    const Reading = struct { batch: *columnar.Batch, positions: []const usize, columns: []Array, at: usize = 0, gpa: Allocator };
+
+    fn open(context: *const anyopaque, ctx: *exec.Context, positions: []const usize) exec.Error!exec.Reader {
+        const self: *const Kept = @ptrCast(@alignCast(context));
+        const r = try gpa.create(Reading);
+        errdefer gpa.destroy(r);
+        r.* = .{ .batch = self.batch, .positions = positions, .columns = try ctx.allocator().alloc(Array, positions.len), .gpa = ctx.allocator() };
+        return .{ .context = r, .vtable = &.{ .next = next, .close = close } };
+    }
+    fn next(context: *anyopaque, _: *exec.Context, max_rows: usize) exec.Error!?exec.Reader.Rows {
+        const r: *Reading = @ptrCast(@alignCast(context));
+        const n = @min(max_rows, r.batch.length - r.at);
+        if (n == 0) return null;
+        for (r.columns, r.positions) |*column, p| column.* = r.batch.columns[p].slice(r.at, n);
+        r.at += n;
+        return .{ .columns = r.columns, .length = n };
+    }
+    fn close(context: *anyopaque) void {
+        const r: *Reading = @ptrCast(@alignCast(context));
+        r.gpa.free(r.columns);
+        gpa.destroy(r);
+    }
+};
+
+fn runInner(s: *Session, arena: Allocator, ctx: *exec.Context, source: []const u8, schema: *c.ArrowSchema, array: *c.ArrowArray) !void {
+    const parsed = try sql.parse(arena, source);
     if (parsed.errors.len > 0) {
-        ev.fault = parsed.errors[0];
+        ctx.fault = parsed.errors[0];
         return error.Refused;
     }
-    const p = switch (try plan.bind(ev.arena, s.memory.catalog(), parsed.statements[0].kind.query, .{ .zone = s.zone })) {
+    const tables: plan.Catalog = .{ .context = s, .vtable = &.{ .table = Catalog.table, .names = Catalog.names, .function = Catalog.function } };
+    const p = switch (try plan.bind(arena, tables, parsed.statements[0].kind.query, .{ .zone = s.zone })) {
         .plan => |p| p,
         .fault => |f| {
-            ev.fault = f;
+            ctx.fault = f;
             return error.Refused;
         },
     };
-    const rows = try execute(s, ev, p.root);
+    var query: exec.Query = try .open(ctx, p);
+    defer query.close();
+    var batches: std.ArrayList(*columnar.Batch) = .empty;
+    defer for (batches.items) |b| b.release();
+    while (try query.nextBatch(p.columns)) |b| try batches.append(arena, b);
+
+    // One batch of all of them
     const batch = try columnar.Batch.create(gpa);
     defer batch.release();
-    const fields = try ev.arena.alloc(columnar.Field, p.columns.len);
-    const columns = try ev.arena.alloc(Array, p.columns.len);
-    for (fields, columns, p.columns) |*field, *column, out| {
+    const fields = try arena.alloc(columnar.Field, p.columns.len);
+    const columns = try arena.alloc(Array, p.columns.len);
+    var picks: std.ArrayList(columnar.Pick) = .empty;
+    for (batches.items, 0..) |b, part| for (0..b.length) |i| try picks.append(arena, .{ .part = @intCast(part), .row = @intCast(i) });
+    for (fields, columns, p.columns, 0..) |*field, *column, out, k| {
         field.* = .{ .name = out.name, .type = out.type, .nullable = out.nullable };
-        const from = rows.columns[std.mem.indexOfScalar(plan.logical.Id, rows.ids, out.id).?];
-        // A copy, as the memory of the evaluator is used again
-        const picks = try ev.arena.alloc(columnar.Pick, from.length);
-        for (picks, 0..) |*pick, i| pick.* = .{ .row = @intCast(i) };
-        column.* = try columnar.gather(batch.allocator(), from.type, &.{from}, picks);
+        const parts = try arena.alloc(Array, batches.items.len);
+        for (parts, batches.items) |*part, b| part.* = b.columns[k];
+        column.* = try columnar.copy(batch.allocator(), out.type, parts, picks.items);
     }
-    try batch.finish(fields, columns, rows.length);
+    try batch.finish(fields, columns, picks.items.len);
     try c.exportBatch(batch, schema, array);
-}
-
-fn take(ev: *exec.Evaluator, from: Rows, picks: []const columnar.Pick) !Rows {
-    const columns = try ev.arena.alloc(Array, from.columns.len);
-    for (columns, from.columns) |*out, column| out.* = try ev.gather(column.type, &.{column}, picks);
-    return .{ .ids = from.ids, .columns = columns, .length = picks.len };
-}
-
-fn idsOf(arena: Allocator, columns: []const plan.logical.Column) ![]plan.logical.Id {
-    const ids = try arena.alloc(plan.logical.Id, columns.len);
-    for (ids, columns) |*id, column| id.* = column.id;
-    return ids;
-}
-
-fn execute(s: *Session, ev: *exec.Evaluator, node: *const Node) !Rows {
-    const arena = ev.arena;
-    switch (node.*) {
-        .one => return .{ .ids = &.{}, .columns = &.{}, .length = 1 },
-        .scan => |scan| {
-            const batch = s.tables.get(scan.table).?;
-            const columns = try arena.alloc(Array, scan.columns.len);
-            for (columns, scan.columns) |*out, column| {
-                out.* = for (batch.fields, batch.columns) |f, data| {
-                    if (std.mem.eql(u8, f.name, column.name)) break data;
-                } else unreachable;
-            }
-            return .{ .ids = try idsOf(arena, scan.columns), .columns = columns, .length = batch.length };
-        },
-        .values => |v| {
-            const columns = try arena.alloc(Array, v.columns.len);
-            for (columns, v.columns, 0..) |*out, column, k| {
-                const parts = try arena.alloc(Array, v.rows.len);
-                const picks = try arena.alloc(columnar.Pick, v.rows.len);
-                for (v.rows, parts, picks, 0..) |row, *part, *pick, i| {
-                    var input: exec.Input = .{ .ids = &.{}, .columns = &.{}, .length = 1 };
-                    part.* = try ev.evaluate(row[k], &input);
-                    pick.* = .{ .part = @intCast(i), .row = 0 };
-                }
-                out.* = try ev.gather(column.type, parts, picks);
-            }
-            return .{ .ids = try idsOf(arena, v.columns), .columns = columns, .length = v.rows.len };
-        },
-        .filter => |f| {
-            const from = try execute(s, ev, f.input);
-            var input: exec.Input = .{ .ids = from.ids, .columns = from.columns, .length = from.length };
-            const rows = try ev.select(f.predicate, &input);
-            const picks = try arena.alloc(columnar.Pick, rows.len);
-            for (picks, rows) |*pick, row| pick.* = .{ .row = row };
-            return take(ev, from, picks);
-        },
-        .project => |p| {
-            const from = try execute(s, ev, p.input);
-            var input: exec.Input = .{ .ids = from.ids, .columns = from.columns, .length = from.length };
-            const ids = try arena.alloc(plan.logical.Id, p.items.len);
-            const columns = try arena.alloc(Array, p.items.len);
-            for (ids, columns, p.items) |*id, *column, item| {
-                id.* = item.column.id;
-                column.* = try ev.evaluate(item.expr, &input);
-            }
-            return .{ .ids = ids, .columns = columns, .length = from.length };
-        },
-        .join => |j| {
-            if (j.kind != .cross) return error.NotYet;
-            const left = try execute(s, ev, j.left);
-            const right = try execute(s, ev, j.right);
-            const a = try arena.alloc(columnar.Pick, left.length * right.length);
-            const b = try arena.alloc(columnar.Pick, a.len);
-            for (a, b, 0..) |*x, *y, i| {
-                x.* = .{ .row = @intCast(i / right.length) };
-                y.* = .{ .row = @intCast(i % right.length) };
-            }
-            return .{
-                .ids = try std.mem.concat(arena, plan.logical.Id, &.{ left.ids, right.ids }),
-                .columns = try std.mem.concat(arena, Array, &.{ (try take(ev, left, a)).columns, (try take(ev, right, b)).columns }),
-                .length = a.len,
-            };
-        },
-        .distinct => |d| {
-            if (d.on.len > 0) return error.NotYet;
-            const from = try execute(s, ev, d.input);
-            var picks: std.ArrayList(columnar.Pick) = .empty;
-            for (0..from.length) |i| {
-                const seen = for (picks.items) |pick| {
-                    const same = for (d.columns) |column| {
-                        const data = from.columns[std.mem.indexOfScalar(plan.logical.Id, from.ids, column.id).?];
-                        if (exec.eval.orderNullable(data, i, data, pick.row) != .eq) break false;
-                    } else true;
-                    if (same) break true;
-                } else false;
-                if (!seen) try picks.append(arena, .{ .row = @intCast(i) });
-            }
-            return take(ev, from, picks.items);
-        },
-        else => return error.NotYet,
-    }
 }

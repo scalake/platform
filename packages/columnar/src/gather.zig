@@ -114,6 +114,26 @@ pub fn gather(arena: Allocator, t: types.DataType, parts: []const Array, picks: 
     return out;
 }
 
+/// Like `gather`, but nothing points into the parts afterwards.
+pub fn copy(arena: Allocator, t: types.DataType, parts: []const Array, picks: []const Pick) (Allocator.Error || error{ValueTooLong})!Array {
+    var out = try gather(arena, t, parts, picks);
+    try own(arena, &out);
+    return out;
+}
+
+fn own(arena: Allocator, a: *Array) (Allocator.Error || error{ValueTooLong})!void {
+    if (a.blocks.len > 0) {
+        var blocks: @import("builder.zig").Blocks = .{};
+        // Fresh from `gather`, so nobody else has them
+        for (@constCast(a.views())) |*view| if (!view.isInline()) {
+            const ref = view.data.ref;
+            view.* = try blocks.store(arena, a.blocks[@intCast(ref.block)][@intCast(ref.offset)..][0..@intCast(view.len)]);
+        };
+        a.blocks = try blocks.finish(arena);
+    }
+    for (@constCast(a.children)) |*child| try own(arena, child);
+}
+
 pub fn setBit(bitmap: [*]u8, index: usize) void {
     bitmap[index / 8] |= @as(u8, 1) << @intCast(index % 8);
 }

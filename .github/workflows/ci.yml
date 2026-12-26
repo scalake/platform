@@ -53,10 +53,12 @@ jobs:
         include:
           - { package: columnar }
           - { package: compress }
-          - { package: exec }
+          - { package: exec, parts: values random aggregates }
+          - { package: exec, parts: sqllogictest }
           - { package: files, parts: random-1 }
           - { package: files, parts: random-2 }
           - { package: files, parts: tpch s3 cancel }
+          - { package: files, parts: groups }
           - { package: markdown }
           - { package: parquet, parts: read write }
           - { package: parquet, parts: sizes }

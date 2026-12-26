@@ -13,6 +13,7 @@ pub const explain = @import("explain.zig").plan;
 pub const writeType = @import("coerce.zig").write;
 pub const Options = @import("binder.zig").Options;
 pub const Result = @import("binder.zig").Result;
+pub const sameExpr = @import("binder.zig").sameExpr;
 pub const bind = @import("binder.zig").bind;
 
 test {

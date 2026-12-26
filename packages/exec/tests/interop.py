@@ -33,15 +33,15 @@ class Session:
         self.handle = ctypes.c_void_p(lib.open(script.encode(), zone.encode()))
         assert self.handle, script
         for name, table in tables.items():
-            batch = table.combine_chunks().to_batches()[0]
+            batch = (table.combine_chunks().to_batches() or [pa.RecordBatch.from_pylist([], table.schema)])[0]
             schema, array = ctypes.create_string_buffer(72), ctypes.create_string_buffer(80)
             batch._export_to_c(ctypes.addressof(array), ctypes.addressof(schema))
             assert lib.load(self.handle, name.encode(), schema, array), name
 
-    def run(self, text):
+    def run(self, text, batch_rows=8192):
         """A batch, or the message."""
         schema, array = ctypes.create_string_buffer(72), ctypes.create_string_buffer(80)
-        if error := lib.run(self.handle, text.encode(), schema, array):
+        if error := lib.run(self.handle, text.encode(), ctypes.c_size_t(batch_rows), schema, array):
             return error.decode()
         return pa.RecordBatch._import_from_c(ctypes.addressof(array), ctypes.addressof(schema))
 
@@ -73,12 +73,33 @@ def shown(value, kind):
     return f"{value:.3f}" if kind == "R" else str(value) or "(empty)"
 
 
-# Where the answers follow other rules than ours, by the start of the query
-OTHER_RULES = {
-    "SELECT DISTINCT + 20 + CAST ( 6 AS REAL ) // - 32 AS col2": "a REAL is divided as such",
-    "SELECT - 42 // CAST ( + - 96 AS REAL ) + + - 46": "a REAL is divided as such",
-    "SELECT - 99 + - CAST ( NULL AS INTEGER ) - 38 * - 58 * + ( + - 87 ) * - 80 * - 99 // - 22 * + 80": "every integer has 64 bits",
-}
+def answer(columns, head, threshold):
+    """What the file would say about these columns."""
+    found = list(zip(*[[shown(v, k) for v in column] for k, column in zip(head[1], columns)]))
+    if "rowsort" in head:
+        found.sort()
+    values = [v for row in found for v in row]
+    if "valuesort" in head:
+        values.sort()
+    if len(values) > threshold:
+        return [f"{len(values)} values hashing to {hashlib.md5(''.join(v + chr(10) for v in values).encode()).hexdigest()}"]
+    return values
+
+
+def other_rules(text, rows, result, session, judge):
+    """The answers come from SQLite and others. Null, or why ours differs from them on purpose."""
+    if isinstance(result, str) and result.endswith("is too large for INTEGER"):
+        wide = re.sub(r"\b\d+\b", r"CAST(\g<0> AS BIGINT)", text.replace("AS INTEGER", "AS BIGINT"))
+        wide = session.run(wide)
+        if not isinstance(wide, str) and judge([c.to_pylist() for c in wide.columns]):
+            return "right once integers have 64 bits"
+    if not isinstance(result, str) and "//" in text and ("AS REAL" in text or "AVG" in text):
+        db = duckdb.connect()
+        for name, values in rows.items():
+            db.execute(f"CREATE TABLE {name} ({', '.join(f'col{i} INTEGER' for i in range(len(values[0])))})")
+            db.executemany(f"INSERT INTO {name} VALUES ({', '.join('?' * len(values[0]))})", values)
+        if judge(list(zip(*db.execute(text).fetchall()))):
+            return "right if // keeps the fraction of a REAL, as in DuckDB"
 
 
 def logic_file(path):
@@ -112,30 +133,22 @@ def logic_file(path):
             text = "\n".join(lines[1:split]).replace("/", "//")
             result = session.run(text)
             if result == "not yet":
-                counts["need aggregates or joins"] += 1
+                counts["need joins or subqueries"] += 1
                 continue
             # SQLite has NULL there
-            if text in OTHER_RULES or isinstance(result, str) and result.startswith("run: division by zero"):
-                counts["other rules"] += 1
+            if isinstance(result, str) and result.startswith("run: division by zero"):
+                counts["we refuse to divide by zero"] += 1
                 continue
-            if isinstance(result, str):
-                counts["failed"] += 1
-                failures.append((path.name, text, result))
-                continue
-            columns = [[shown(v, k) for v in column.to_pylist()] for k, column in zip(head[1], result.columns)]
-            found = list(zip(*columns))
-            if "rowsort" in head:
-                found.sort()
-            values = [v for row in found for v in row]
-            if "valuesort" in head:
-                values.sort()
-            if len(values) > threshold:
-                values = [f"{len(values)} values hashing to {hashlib.md5(''.join(v + chr(10) for v in values).encode()).hexdigest()}"]
-            if values == lines[split + 1 :]:
+            judge = lambda columns: answer(columns, head, threshold) == lines[split + 1 :]
+            if not isinstance(result, str) and judge([c.to_pylist() for c in result.columns]):
                 counts["right"] += 1
+            elif reason := other_rules(text, rows, result, session, judge):
+                counts[reason] += 1
             else:
                 counts["wrong"] += 1
-                failures.append((path.name, text, f"{values[:9]} instead of {lines[split + 1:][:9]}"))
+                if not isinstance(result, str):
+                    result = answer([c.to_pylist() for c in result.columns], head, threshold)[:9]
+                failures.append((path.name, text, f"{result} instead of {lines[split + 1:][:9]}"))
     return counts, failures
 
 
@@ -347,12 +360,13 @@ def random_run(seed):
     connection.register("rows", t.cast(pa.schema([(f.name, pa.string() if f.type == pa.string_view() else pa.list_(pa.string()) if f.name == "ls" else f.type) for f in t.schema])))
     connection.execute("INSERT INTO t SELECT * FROM rows")
     session = Session(f"CREATE TABLE t ({types});", {"t": t}, zone)
+    sizes = random.Random(seed)
     counts, failures = Counter(), []
     for _ in range(QUERIES):
         w = Writer(r)
         kind = w.pick("number", "number", "integer", "text", "text", "bool", "bool", "date", "stamp", "interval", "time", "list", "words")
         text = f"SELECT {w.expr(kind, 3)} AS x FROM t" + (f" WHERE {w.expr('bool', 2)}" if r.random() < 0.2 else "")
-        mine = session.run(text)
+        mine = session.run(text, sizes.choice([1, 7, 64, 8192]))
         try:
             theirs = connection.execute(text).to_arrow_table().column(0).to_pylist()
         except duckdb.Error as e:
@@ -389,18 +403,187 @@ def random_run(seed):
     return counts, failures
 
 
+# Random aggregates
+
+
+def aggregate(w, r, several):
+    """An aggregate, and what it is in DuckDB. `several`: there are grouping sets."""
+    e = lambda kind, depth=1: w.expr(kind, depth)
+    any_kind = lambda: r.choice(["number", "integer", "text", "bool", "date", "stamp", "interval", "time", "list", "words"])
+    number = lambda: r.choice(["i8", "i32", "i64", "u64", "d9", "d18", "d38", "(f64 * 2)", e("integer")])
+    # Sums of floats that may be infinite or NaN are for expressions
+    plain = lambda: r.choice(["i8", "i32", "d9", "d18", "u16", "(i8 / 4)"])
+    order = f"i32 {r.choice(['', 'DESC'])} NULLS {r.choice(['FIRST', 'LAST'])}, {ROW}"
+    share = r.choice(["0", "0.1", "0.25", "0.5", "0.9", "1"])
+    name, args, ordered = r.choice([
+        lambda: ("count", "*", ""), lambda: ("count", e(any_kind()), ""), lambda: ("count_if", e("bool"), ""),
+        lambda: ("sum", number(), ""), lambda: ("sum", plain(), ""), lambda: ("avg", plain(), ""), lambda: ("avg", number(), ""),
+        lambda: (r.choice(["min", "max"]), e(any_kind()), ""), lambda: (r.choice(["min", "max"]), e(any_kind(), 0), ""),
+        lambda: (r.choice(["min", "max"]), r.choice(["f32", "f64"]), ""),
+        lambda: (r.choice(["arg_min", "arg_max"]), f"{e(any_kind(), 0)}, {ROW}", ""),
+        lambda: (r.choice(["first", "last", "any_value"]), e(any_kind(), 0), f" ORDER BY {order}"),
+        lambda: (r.choice(["first", "last", "any_value"]), e(any_kind(), 0), ""),
+        lambda: (r.choice(["bool_and", "bool_or"]), e("bool"), ""),
+        lambda: (r.choice(["stddev_samp", "stddev_pop", "var_samp", "var_pop"]), plain(), ""),
+        lambda: (r.choice(["corr", "covar_samp", "covar_pop"]), f"{plain()}, {plain()}", ""),
+        lambda: ("median", plain(), ""), lambda: ("quantile_cont", f"{plain()}, {share}", ""),
+        lambda: ("quantile_disc", f"{r.choice(['i32', 'd18', 'd', 'ts', 's'])}, {share}", ""),
+        lambda: ("string_agg", f"{e('text')}, {r.choice([chr(39) + ', ' + chr(39), chr(39) * 2])}", f" ORDER BY {order}"),
+        lambda: ("list", e(any_kind()), f" ORDER BY {order}"), lambda: ("list", e(any_kind()), ""),
+        # Few enough to be exact with us. DuckDB always estimates.
+        lambda: ("approx_count_distinct", e(any_kind()), ""),
+        lambda: ("avg", r.choice(["iv", "up"]), ""),
+    ])()
+    # From fine groups DuckDB makes coarse ones, so there is no first row
+    if several and not ordered and name in ("first", "last", "any_value", "list"):
+        ordered = f" ORDER BY {order}"
+    distinct = ""
+    if name in ("count", "sum", "avg", "min", "max", "median", "bool_or") and args != "*" and "f64" not in args and r.random() < 0.3:
+        distinct = "DISTINCT "
+    text = f"{name}({distinct}{args}{ordered})"
+    theirs = f"count(DISTINCT {args})" if name == "approx_count_distinct" else text
+    # A decimal between two others it cuts off
+    if name in ("median", "quantile_cont"):
+        value, *share_ = args.split(", ")
+        theirs = f"{name}({distinct}{', '.join([f'CAST({value} AS DOUBLE)', *share_])})"
+    filter = f" FILTER (WHERE {e('bool')})" if r.random() < 0.2 else ""
+    # Of no rows theirs is null
+    return text + filter, f"coalesce({theirs + filter}, 0)" if name == "count_if" else theirs + filter
+
+
+# Tells the rows apart
+ROW = "id"
+
+
+def group_by(w, r):
+    keys = []
+    for _ in range(r.choice([0, 1, 1, 1, 2, 2, 3])):
+        kind = r.choice(["number", "integer", "text", "bool", "date", "interval", "time", "list", "words"])
+        key = r.choice(["b", "b2", "s", "s2", "i8 % 4", "u8 % 3", "li", "ls", "f64", "f32", "iv", "d9", w.expr(kind, 1)])
+        # A constant would be the number of a column
+        if key not in keys and any(c in key for c in COLUMNS) and "id" not in key:
+            keys.append(key)
+    how = r.random()
+    if not keys or how < 0.6:
+        return keys, ", ".join(keys), False
+    if how < 0.75:
+        return keys, f"{r.choice(['ROLLUP', 'CUBE'])} ({', '.join(keys)})", True
+    sets = [r.sample(keys, r.randint(0, len(keys))) for _ in range(r.randint(1, 4))]
+    # All of them, so that each may be selected
+    sets.append(keys)
+    return keys, f"GROUPING SETS ({', '.join('(' + ', '.join(s) + ')' for s in sets)})", True
+
+
+def sort_key(row):
+    """Any order that both have. Floats are rounded, as sums may differ a little."""
+
+    def plain(v):
+        if v is None:
+            return ""
+        if isinstance(v, (float, Decimal, int)) and not isinstance(v, bool):
+            return "nan" if v != v else f"{float(v) + 0.0:.6g}"
+        if isinstance(v, list):
+            return "[" + ",".join(plain(x) + "." for x in v) + "]"
+        if isinstance(v, datetime) and v.tzinfo:
+            return str(v.timestamp())
+        if isinstance(v, pa.MonthDayNano):
+            return str((v.months * 30 + v.days) * 86400 * 10**9 + v.nanoseconds)
+        return repr(v)
+
+    return [plain(v) for v in row]
+
+
+def aggregates_run(seed):
+    r = random.Random(1000 + seed)
+    zone = ["UTC", "Europe/Zurich"][seed % 2]
+    t = random_table(r, r.choice([0, 1, 20, 150, 150, 1000]))
+    t = t.append_column(ROW, pa.array(range(len(t)), pa.int32()))
+    connection = duckdb.connect()
+    connection.execute("SET threads = 1")
+    connection.execute(f"SET TimeZone = '{zone}'")
+    types = ", ".join(f"{c} {k}" for c, k in {**COLUMNS, ROW: "INTEGER"}.items())
+    connection.execute(f"CREATE TABLE t ({types})")
+    connection.register("rows", t.cast(pa.schema([(f.name, pa.string() if f.type == pa.string_view() else pa.list_(pa.string()) if f.name == "ls" else f.type) for f in t.schema])))
+    connection.execute("INSERT INTO t SELECT * FROM rows")
+    session = Session(f"CREATE TABLE t ({types});", {"t": t}, zone)
+    sizes = random.Random(seed)
+    counts, failures = Counter(), []
+    for _ in range(QUERIES // 2):
+        w = Writer(r)
+        where = f" WHERE {w.expr('bool', 1)}" if r.random() < 0.3 else ""
+        rough = set()
+        if r.random() < 0.1:
+            columns = ", ".join(r.sample(["b", "s", "i8", "li", "iv", "f64", "d", "u8 % 2 AS x", "f32", "ls"], r.randint(1, 3)))
+            text = theirs = f"SELECT DISTINCT {columns} FROM t{where}"
+        else:
+            keys, groups, several = group_by(w, r)
+            calls = [aggregate(w, r, several) for _ in range(r.randint(0 if keys else 1, 3))]
+            rough = {len(keys) + several + i for i, c in enumerate(calls) if c[0].startswith("approx")}
+            grouping = [f"grouping({', '.join(r.sample(keys, r.randint(1, len(keys))))})"] if several else []
+            tail = f" FROM t{where}" + (f" GROUP BY {groups}" if groups else "") + (" HAVING count(*) > 1" if r.random() < 0.1 else "")
+            text, theirs = (f"SELECT {', '.join([*keys, *grouping, *[c[i] for c in calls]])}{tail}" for i in (0, 1))
+        mine = session.run(text, sizes.choice([1, 7, 64, 8192]))
+        try:
+            expected = connection.sql(theirs).to_arrow_table()
+            expected = list(zip(*[c.to_pylist() for c in expected.columns]))
+        except (duckdb.Error, OverflowError, ValueError) as e:
+            expected = str(e).split("\n")[0]
+        if mine == "IntervalTooLong":
+            counts["Arrow has no room for the interval"] += 1
+            continue
+        if isinstance(mine, str) or isinstance(expected, str):
+            if isinstance(mine, str) and isinstance(expected, str):
+                counts["both fail"] += 1
+            elif re.search(r"Overflow in (\w+ of U?INT|left shift)", str(expected)):
+                counts["only a small type of DuckDB overflows"] += 1
+            else:
+                who = "we fail" if isinstance(mine, str) else "DuckDB fails"
+                counts[who] += 1
+                failures.append((text, f"{who}: {mine if isinstance(mine, str) else expected}"))
+            continue
+        for column in mine.columns:
+            column.validate(full=True)
+        mine = list(zip(*[c.to_pylist() for c in mine.columns]))
+        if len(mine) != len(expected):
+            counts["different"] += 1
+            failures.append((text, f"{len(mine)} rows, not {len(expected)}"))
+            continue
+        mine.sort(key=sort_key)
+        expected.sort(key=sort_key)
+        bad = [(a, b) for a, b in zip(mine, expected) if not all(near(x, y) or i in rough and y >= 384 and abs(x - y) <= 0.07 * y for i, (x, y) in enumerate(zip(a, b)))]
+        counts["different" if bad else "same"] += 1
+        if bad:
+            failures.append((text, f"different: {len(bad)} of {len(mine)} rows, as {bad[0][0]!r}, DuckDB has {bad[0][1]!r}"))
+    return counts, failures
+
+
+def near(mine, theirs):
+    """The order in which floats are added is not said."""
+    if isinstance(mine, float) and isinstance(theirs, (float, Decimal)) and math.isfinite(mine):
+        return math.isclose(mine, float(theirs), rel_tol=1e-9, abs_tol=1e-9)
+    if isinstance(mine, pa.MonthDayNano) and isinstance(theirs, pa.MonthDayNano):
+        # Equal ones are one group, whichever came first. Averages of DuckDB are
+        # rounded on the way, ours are not.
+        a, b = ((v.months * 30 + v.days) * 86400 * 10**9 + v.nanoseconds for v in (mine, theirs))
+        return abs(a - b) <= 1_000_000
+    return same(mine, theirs)
+
+
 QUERIES = 2000
 SEED = int(os.environ.get("SEED", 0))
 
 
 def main():
-    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random"]
+    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates"]
     failed = check_values() if "values" in parts else 0
     with Pool() as pool:
         for name in parts:
             if name == "values":
                 continue
-            results = pool.imap_unordered(logic_file, corpus()) if name == "sqllogictest" else pool.imap_unordered(random_run, range(SEED, SEED + 12))
+            if name == "sqllogictest":
+                results = pool.imap_unordered(logic_file, corpus())
+            else:
+                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run}[name], range(SEED, SEED + 12))
             counts, shown = Counter(), 0
             for count, failures in results:
                 counts += count

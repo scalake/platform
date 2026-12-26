@@ -6,6 +6,7 @@ const columnar = @import("columnar");
 const sql = @import("sql");
 const plan = @import("plan");
 const eval = @import("eval.zig");
+const group = @import("group.zig");
 const Allocator = std.mem.Allocator;
 const Array = columnar.Array;
 const Expr = plan.logical.Expr;
@@ -27,9 +28,65 @@ pub const Context = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     fault: ?sql.Error = null,
     messages: std.heap.ArenaAllocator,
+    /// Bytes that the query may hold at a time
+    memory_limit: usize = std.math.maxInt(usize),
+    memory_used: std.atomic.Value(usize) = .init(0),
+    /// Whether the limit was the reason for `error.OutOfMemory`
+    over_limit: std.atomic.Value(bool) = .init(false),
 
     pub fn init(gpa: Allocator) Context {
         return .{ .gpa = gpa, .messages = .init(gpa) };
+    }
+
+    /// For all that a query holds. It counts, and keeps to the limit.
+    pub fn allocator(ctx: *Context) Allocator {
+        return .{ .ptr = ctx, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn take(ctx: *Context, bytes: usize) bool {
+        const before = ctx.memory_used.fetchAdd(bytes, .monotonic);
+        if (bytes <= ctx.memory_limit and before <= ctx.memory_limit - bytes) return true;
+        _ = ctx.memory_used.fetchSub(bytes, .monotonic);
+        ctx.over_limit.store(true, .monotonic);
+        return false;
+    }
+    fn give(ctx: *Context, bytes: usize) void {
+        _ = ctx.memory_used.fetchSub(bytes, .monotonic);
+    }
+    fn alloc(context: *anyopaque, length: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const ctx: *Context = @ptrCast(@alignCast(context));
+        if (!ctx.take(length)) return null;
+        return ctx.gpa.rawAlloc(length, alignment, ra) orelse {
+            ctx.give(length);
+            return null;
+        };
+    }
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, length: usize, ra: usize) bool {
+        const ctx: *Context = @ptrCast(@alignCast(context));
+        const more = length -| memory.len;
+        if (!ctx.take(more)) return false;
+        const done = ctx.gpa.rawResize(memory, alignment, length, ra);
+        ctx.give(if (done) memory.len -| length else more);
+        return done;
+    }
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, length: usize, ra: usize) ?[*]u8 {
+        const ctx: *Context = @ptrCast(@alignCast(context));
+        const more = length -| memory.len;
+        if (!ctx.take(more)) return null;
+        const moved = ctx.gpa.rawRemap(memory, alignment, length, ra);
+        ctx.give(if (moved != null) memory.len -| length else more);
+        return moved;
+    }
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const ctx: *Context = @ptrCast(@alignCast(context));
+        ctx.gpa.rawFree(memory, alignment, ra);
+        ctx.give(memory.len);
+    }
+
+    /// Says why there is no memory, if it was the limit
+    fn explain(ctx: *Context, err: Error) Error {
+        if (err != error.OutOfMemory or !ctx.over_limit.load(.monotonic)) return err;
+        return ctx.fail(.{ .start = 0, .end = 0 }, "the query needs more memory than its limit of {Bi:.1}", .{ctx.memory_limit});
     }
 
     pub fn deinit(ctx: *Context) void {
@@ -74,7 +131,7 @@ pub const Chunk = struct {
     length: usize,
 };
 
-const Operator = struct {
+pub const Operator = struct {
     ids: []const Id,
     context: *anyopaque,
     vtable: *const VTable,
@@ -84,10 +141,10 @@ const Operator = struct {
         close: *const fn (context: *anyopaque) void,
     };
 
-    fn next(op: Operator) Error!?Chunk {
+    pub fn next(op: Operator) Error!?Chunk {
         return op.vtable.next(op.context);
     }
-    fn close(op: Operator) void {
+    pub fn close(op: Operator) void {
         op.vtable.close(op.context);
     }
 
@@ -113,25 +170,25 @@ const Operator = struct {
 };
 
 /// What every operator has. The arena lives from one chunk to the next.
-const Base = struct {
+pub const Base = struct {
     ctx: *Context,
     arena: std.heap.ArenaAllocator,
 
-    fn init(ctx: *Context) Base {
-        return .{ .ctx = ctx, .arena = .init(ctx.gpa) };
+    pub fn init(ctx: *Context) Base {
+        return .{ .ctx = ctx, .arena = .init(ctx.allocator()) };
     }
 
-    fn evaluator(base: *Base) eval.Evaluator {
+    pub fn evaluator(base: *Base) eval.Evaluator {
         return .{ .arena = base.arena.allocator(), .zone = base.ctx.zone, .now = base.ctx.now };
     }
 
     /// Keeps the message of an evaluator when its memory goes
-    fn failed(base: *Base, ev: *const eval.Evaluator, err: eval.Error) Error {
+    pub fn failed(base: *Base, ev: *const eval.Evaluator, err: eval.Error) Error {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return base.ctx.fail(ev.fault.?.span, "{s}", .{ev.fault.?.message});
     }
 
-    fn input(base: *Base, ids: []const Id, chunk: Chunk) Allocator.Error!eval.Input {
+    pub fn input(base: *Base, ids: []const Id, chunk: Chunk) Allocator.Error!eval.Input {
         const taken = try base.arena.allocator().alloc(?Array, ids.len);
         @memset(taken, null);
         return .{ .ids = ids, .columns = chunk.columns, .length = chunk.length, .rows = chunk.rows, .taken = taken };
@@ -151,7 +208,11 @@ pub const Query = struct {
 
     /// `p` must live as long as the query.
     pub fn open(ctx: *Context, p: plan.Plan) Error!Query {
-        var arena_state: std.heap.ArenaAllocator = .init(ctx.gpa);
+        return openInner(ctx, p) catch |err| ctx.explain(err);
+    }
+
+    fn openInner(ctx: *Context, p: plan.Plan) Error!Query {
+        var arena_state: std.heap.ArenaAllocator = .init(ctx.allocator());
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
         const order = try arena.alloc(usize, p.columns.len);
@@ -169,7 +230,8 @@ pub const Query = struct {
     pub fn next(q: *Query) Error!?Chunk {
         while (!q.done) {
             errdefer q.done = true;
-            const chunk = try q.root.next() orelse {
+            const found = q.root.next() catch |err| return q.ctx.explain(err);
+            const chunk = found orelse {
                 q.done = true;
                 break;
             };
@@ -191,7 +253,7 @@ pub const Query = struct {
         const arrays = try arena.alloc(Array, columns.len);
         for (fields, arrays, columns, q.order) |*field, *array, column, at| {
             field.* = .{ .name = column.name, .type = column.type, .nullable = column.nullable };
-            array.* = columnar.gather(arena, column.type, &.{chunk.columns[at]}, picks) catch |err| switch (err) {
+            array.* = columnar.copy(arena, column.type, &.{chunk.columns[at]}, picks) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.ValueTooLong => return q.ctx.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),
             };
@@ -251,26 +313,35 @@ fn build(ctx: *Context, arena: Allocator, node: *const Node) Error!Operator {
             return .of(Limit, self, self.input.ids);
         },
         .aggregate => |a| {
-            if (a.keys.len > 0 or a.sets.len != 1) return ctx.fail(.{ .start = 0, .end = 0 }, "GROUP BY is not supported yet", .{});
-            const ids = try arena.alloc(Id, a.calls.len);
-            for (ids, a.calls) |*id, call| {
-                id.* = call.column.id;
-                const name = call.function.name; // count or count_star
-                if (call.distinct or call.filter != null or (!std.mem.startsWith(u8, name, "count") and !(std.mem.eql(u8, name, "sum") and call.column.type != .interval))) {
-                    return ctx.fail(.{ .start = 0, .end = 0 }, "the aggregate {s}{s} is not supported yet", .{ name, if (call.distinct) " with DISTINCT" else if (call.filter != null) " with FILTER" else "" });
-                }
-            }
-            const self = try arena.create(Total);
-            const totals = try arena.alloc(Total.Sum, a.calls.len);
-            @memset(totals, .{});
-            self.* = .{ .base = .init(ctx), .input = try build(ctx, arena, a.input), .calls = a.calls, .totals = totals };
-            return .of(Total, self, ids);
+            const ids = try arena.alloc(Id, a.keys.len + a.calls.len);
+            for (ids[0..a.keys.len], a.keys) |*id, key| id.* = key.column.id;
+            for (ids[a.keys.len..], a.calls) |*id, call| id.* = call.column.id;
+            const self = try arena.create(group.Group);
+            const input = try build(ctx, arena, a.input);
+            errdefer input.close();
+            self.* = try .init(ctx, arena, input, a);
+            return .of(group.Group, self, ids);
+        },
+        .distinct => |d| {
+            const self = try arena.create(group.Distinct);
+            const input = try build(ctx, arena, d.input);
+            errdefer input.close();
+            self.* = try .init(ctx, arena, input, d);
+            return .of(group.Distinct, self, input.ids);
+        },
+        .join => |j| {
+            if (j.kind != .cross or j.condition != null) return ctx.fail(.{ .start = 0, .end = 0 }, "a join with a condition is not supported yet", .{});
+            const self = try arena.create(Cross);
+            const left = try build(ctx, arena, j.left);
+            errdefer left.close();
+            const right = try build(ctx, arena, j.right);
+            errdefer right.close();
+            self.* = .{ .base = .init(ctx), .left = left, .right = right, .kept = .init(ctx.allocator()) };
+            return .of(Cross, self, try std.mem.concat(arena, Id, &.{ left.ids, right.ids }));
         },
         inline else => |_, kind| return ctx.fail(.{ .start = 0, .end = 0 }, "{s} is not supported yet", .{switch (kind) {
-            .join => "a join",
             .sort => "ORDER BY",
             .window => "a window function",
-            .distinct => "DISTINCT",
             .set => "UNION, INTERSECT or EXCEPT",
             .with, .cte => "WITH",
             else => comptime unreachable,
@@ -400,68 +471,83 @@ const Limit = struct {
     }
 };
 
-/// Aggregates of all rows together
-const Total = struct {
+/// Every row of one side with every row of the other
+const Cross = struct {
     base: Base,
-    input: Operator,
-    calls: []const plan.logical.Aggregate,
-    totals: []Sum,
-    done: bool = false,
+    left: Operator,
+    right: Operator,
+    /// Holds the right side
+    kept: std.heap.ArenaAllocator,
+    /// For each of its columns the parts, one a chunk
+    columns: []std.ArrayList(Array) = &.{},
+    lengths: std.ArrayList(usize) = .empty,
+    chunk: ?Chunk = null,
+    /// Where the next pair is
+    row: usize = 0,
+    part: usize = 0,
+    right_row: usize = 0,
+    ready: bool = false,
 
-    const Sum = struct { count: i64 = 0, whole: i128 = 0, float: f64 = 0 };
-
-    fn next(op: *Total) Error!?Chunk {
-        if (op.done) return null;
-        op.done = true;
+    fn next(op: *Cross) Error!?Chunk {
         const arena = op.base.arena.allocator();
-        while (try op.input.next()) |chunk| {
-            try op.base.ctx.check();
-            _ = op.base.arena.reset(.retain_capacity);
-            var ev = op.base.evaluator();
-            var input = try op.base.input(op.input.ids, chunk);
-            for (op.calls, op.totals) |call, *total| {
-                if (call.arguments.len == 0) {
-                    total.count += @intCast(chunk.length);
-                    continue;
-                }
-                const column = ev.evaluate(call.arguments[0], &input) catch |err| return op.base.failed(&ev, err);
-                total.count += @intCast(column.length - column.null_count);
-                if (call.column.type != .int64) try op.add(call, total, column);
+        if (!op.ready) try op.keep();
+        if (op.lengths.items.len == 0) return null;
+        const max = op.base.ctx.batch_rows;
+        var a: std.ArrayList(columnar.Pick) = try .initCapacity(arena, max);
+        var b: std.ArrayList(columnar.Pick) = try .initCapacity(arena, max);
+        while (a.items.len < max) {
+            // Pairs with rows of a chunk go before the next chunk is there
+            if (op.chunk == null or op.row == op.chunk.?.length) {
+                if (a.items.len > 0) break;
+                op.chunk = try op.left.next() orelse return null;
+                op.row = 0;
+                continue;
             }
+            const row: u32 = if (op.chunk.?.rows) |rows| rows[op.row] else @intCast(op.row);
+            const n = @min(max - a.items.len, op.lengths.items[op.part] - op.right_row);
+            for (op.right_row..op.right_row + n) |i| {
+                a.appendAssumeCapacity(.{ .row = row });
+                b.appendAssumeCapacity(.{ .part = @intCast(op.part), .row = @intCast(i) });
+            }
+            op.right_row += n;
+            if (op.right_row < op.lengths.items[op.part]) continue;
+            op.right_row = 0;
+            op.part += 1;
+            if (op.part < op.lengths.items.len) continue;
+            op.part = 0;
+            op.row += 1;
         }
-        const columns = try arena.alloc(Array, op.calls.len);
-        for (columns, op.calls, op.totals) |*column, call, total| {
-            const value: types.Value = switch (call.column.type) {
-                .int64 => .{ .int = total.count },
-                .float64 => if (total.count == 0) .null else .{ .float = total.float },
-                else => if (total.count == 0) .null else .{ .int = total.whole },
-            };
-            var ev = op.base.evaluator();
-            column.* = (ev.constant(call.column.type, value) catch |err| return op.base.failed(&ev, err)).array;
-        }
-        return .{ .columns = columns, .length = 1 };
+        var ev = op.base.evaluator();
+        const left = op.chunk.?.columns;
+        const out = try arena.alloc(Array, left.len + op.columns.len);
+        for (out[0..left.len], left) |*o, column| o.* = ev.gather(column.type, &.{column}, a.items) catch |err| return op.base.failed(&ev, err);
+        for (out[left.len..], op.columns) |*o, parts| o.* = ev.gather(parts.items[0].type, parts.items, b.items) catch |err| return op.base.failed(&ev, err);
+        return .{ .columns = out, .length = a.items.len };
     }
 
-    fn add(op: *Total, call: plan.logical.Aggregate, total: *Sum, column: Array) Error!void {
-        switch (column.type) {
-            inline .int8, .int16, .int32, .int64, .uint8, .uint16, .uint32, .uint64, .decimal => |_, k| {
-                const limit = types.decimal.pow10(types.decimal.max_precision);
-                for (column.values(k), 0..) |v, i| {
-                    if (column.isNull(i)) continue;
-                    // Both are less than 10^38, and twice that still fits
-                    total.whole = std.math.add(i128, total.whole, v) catch limit;
-                    if (@abs(total.whole) >= limit) return op.base.ctx.fail(call.arguments[0].span, "the sum has more than 38 digits", .{});
-                }
-            },
-            inline .float32, .float64 => |_, k| for (column.values(k), 0..) |v, i| {
-                if (!column.isNull(i)) total.float += v;
-            },
-            else => unreachable,
+    fn keep(op: *Cross) Error!void {
+        const arena = op.kept.allocator();
+        op.columns = try arena.alloc(std.ArrayList(Array), op.right.ids.len);
+        @memset(op.columns, .empty);
+        while (try op.right.next()) |chunk| {
+            if (chunk.length == 0) continue;
+            const picks = try op.base.arena.allocator().alloc(columnar.Pick, chunk.length);
+            for (picks, 0..) |*pick, i| pick.* = .{ .row = if (chunk.rows) |rows| rows[i] else @intCast(i) };
+            for (op.columns, chunk.columns) |*parts, column| {
+                try parts.append(arena, columnar.copy(arena, column.type, &.{column}, picks) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ValueTooLong => return op.base.ctx.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),
+                });
+            }
+            try op.lengths.append(arena, chunk.length);
         }
+        op.ready = true;
     }
 
-    fn close(op: *Total) void {
-        op.input.close();
+    fn close(op: *Cross) void {
+        op.kept.deinit();
+        op.left.close();
+        op.right.close();
     }
 };
 
@@ -511,7 +597,10 @@ const TestCatalog = struct {
     source: *const Source,
 
     fn catalog(self: *const TestCatalog) plan.Catalog {
-        return .{ .context = self, .vtable = &.{ .table = table, .names = names } };
+        return .{ .context = self, .vtable = &.{ .table = table, .names = names, .function = function } };
+    }
+    fn function(_: *const anyopaque, arena: Allocator, request: plan.catalog.Request) plan.catalog.Error!plan.catalog.Answer {
+        return @import("range.zig").table(arena, request);
     }
     fn table(context: *const anyopaque, _: Allocator, _: []const []const u8) plan.catalog.Error!?plan.Table {
         const self: *const TestCatalog = @ptrCast(@alignCast(context));
@@ -529,7 +618,13 @@ fn runTest(numbers: *Numbers, ctx: *Context, text: []const u8) !std.ArrayList(i6
     const source = numbers.source();
     const tables: TestCatalog = .{ .source = &source };
     const parsed = try sql.parse(arena, text);
-    const p = (try plan.bind(arena, tables.catalog(), parsed.statements[0].kind.query, .{})).plan;
+    const p = switch (try plan.bind(arena, tables.catalog(), parsed.statements[0].kind.query, .{})) {
+        .plan => |p| p,
+        .fault => |f| {
+            std.debug.print("{s}: {s}\n", .{ text, f.message });
+            return error.TestUnexpectedResult;
+        },
+    };
     var q: Query = try .open(ctx, p);
     defer q.close();
     var out: std.ArrayList(i64) = .empty;
@@ -589,4 +684,99 @@ test "failure and cancel give everything back" {
     var divided: Numbers = .{ .batches = 10, .size = 4, .arena = .init(std.testing.allocator) };
     try std.testing.expectError(error.Failed, runTest(&divided, &ctx, "select 1 // (x - 6) from t"));
     try std.testing.expect(std.mem.startsWith(u8, ctx.fault.?.message, "division by zero"));
+}
+
+test "groups" {
+    const cases = .{
+        .{ "select x % 3 from t group by 1", &[_]i64{ 0, 1, 2 } },
+        .{ "select count(*) from t group by x % 3", &[_]i64{ 14, 13, 13 } },
+        .{ "select sum(distinct x % 4)::bigint from t", &[_]i64{6} },
+        .{ "select count(*) filter (where x > 35) + count(distinct x // 10) from t", &[_]i64{8} },
+        .{ "select count(*) from t group by rollup (x % 2)", &[_]i64{ 20, 20, 40 } },
+        .{ "select count(*) from t where x < 0 group by x", &[_]i64{} },
+        .{ "select count(*) from t where x < 0 group by rollup (x)", &[_]i64{0} },
+        .{ "select grouping(x % 2, x) from t where x = 1 group by cube (x % 2, x)", &[_]i64{ 0, 1, 2, 3 } },
+        .{ "select list(x order by x % 3 desc, x)[3] from t", &[_]i64{8} },
+        .{ "select length(string_agg(distinct (x % 7)::varchar)) from t", &[_]i64{13} },
+        .{ "select median(x)::bigint from t where x < 9", &[_]i64{4} },
+        .{ "select distinct x // 15 from t", &[_]i64{ 0, 1, 2 } },
+        .{ "select distinct on (x // 15) x from t", &[_]i64{ 0, 15, 30 } },
+        .{ "select x * 10 + y from t, (values (1), (2), (3), (4)) b(y) where x in (0, 39)", &[_]i64{ 1, 2, 3, 4, 391, 392, 393, 394 } },
+        .{ "select x from t, (select 1 where false) b", &[_]i64{} },
+    };
+    inline for (cases) |case| {
+        for ([_]usize{ 1, 3, 8192 }) |batch_rows| {
+            var ctx: Context = .init(std.testing.allocator);
+            defer ctx.deinit();
+            ctx.batch_rows = batch_rows;
+            // The reader gives no more than it is asked for
+            const size: usize = if (batch_rows < 4) 1 else 4;
+            var numbers: Numbers = .{ .batches = 40 / size, .size = size, .arena = .init(std.testing.allocator) };
+            var rows = runTest(&numbers, &ctx, case[0]) catch |err| {
+                std.debug.print("{s}: {s}\n", .{ case[0], if (ctx.fault) |f| f.message else "" });
+                return err;
+            };
+            defer rows.deinit(std.testing.allocator);
+            // Groups have no order
+            var expected = case[1][0..].*;
+            std.mem.sort(i64, &expected, {}, std.sort.asc(i64));
+            std.mem.sort(i64, rows.items, {}, std.sort.asc(i64));
+            std.testing.expectEqualSlices(i64, &expected, rows.items) catch |err| {
+                std.debug.print("{s}\n", .{case[0]});
+                return err;
+            };
+            try std.testing.expectEqual(numbers.opened, numbers.closed);
+            try std.testing.expectEqual(0, ctx.memory_used.load(.monotonic));
+        }
+    }
+}
+
+test "aggregates that DuckDB does not have or only estimates" {
+    const cases = .{
+        // The months, days and hours each have their own sum, and an average hands down what is left
+        .{ "select (sum(to_months) = interval '3 months 3 days')::int::bigint from (values (interval '1 month'), (interval '2 months 3 days'), (null)) v(to_months)", 1, 0 },
+        .{ "select (avg(i) = interval '1 month 16 days 12 hours')::int::bigint from (values (interval '1 month'), (interval '2 months 3 days'), (null)) v(i)", 1, 0 },
+        .{ "select approx_quantile(range, 0.5)::bigint from range(100000)", 50000, 500 },
+        .{ "select approx_quantile(range, 0.01)::bigint from range(100000)", 1000, 100 },
+        .{ "select approx_quantile(range, 0.999)::bigint from range(100000)", 99900, 50 },
+        .{ "select approx_quantile(range % 10, 1)::bigint from range(100000)", 9, 0 },
+        .{ "select (sum(generate_series) filter (where generate_series > 0))::bigint from generate_series(10, 0, -5)", 15, 0 },
+    };
+    inline for (cases) |case| {
+        var ctx: Context = .init(std.testing.allocator);
+        defer ctx.deinit();
+        var numbers: Numbers = .{ .batches = 1, .size = 4, .arena = .init(std.testing.allocator) };
+        var rows = runTest(&numbers, &ctx, case[0]) catch |err| {
+            std.debug.print("{s}: {s}\n", .{ case[0], if (ctx.fault) |f| f.message else "" });
+            return err;
+        };
+        defer rows.deinit(std.testing.allocator);
+        errdefer std.debug.print("{s}: {any}\n", .{ case[0], rows.items });
+        try std.testing.expectEqual(1, rows.items.len);
+        try std.testing.expect(@abs(rows.items[0] - case[1]) <= case[2]);
+    }
+}
+
+test "a query stops at its limit, wherever it is, and gives everything back" {
+    const text = "select x // 3, list(x), string_agg(distinct x || ' and more than twelve'), max(x || ''), approx_count_distinct(x), median(x) from t group by x // 3";
+    var limit: usize = 0;
+    while (true) : (limit += 1500) {
+        var ctx: Context = .init(std.testing.allocator);
+        defer ctx.deinit();
+        ctx.memory_limit = limit;
+        var numbers: Numbers = .{ .batches = 10, .size = 4, .arena = .init(std.testing.allocator) };
+        const result = runTest(&numbers, &ctx, text);
+        try std.testing.expectEqual(numbers.opened, numbers.closed);
+        try std.testing.expectEqual(0, ctx.memory_used.load(.monotonic));
+        if (result) |found| {
+            var rows = found;
+            defer rows.deinit(std.testing.allocator);
+            try std.testing.expectEqual(14, rows.items.len);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.Failed, err);
+            try std.testing.expect(std.mem.startsWith(u8, ctx.fault.?.message, "the query needs more memory than its limit"));
+        }
+    }
+    try std.testing.expect(limit > 10_000);
 }

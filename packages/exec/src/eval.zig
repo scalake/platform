@@ -44,7 +44,7 @@ pub const Input = struct {
     /// The columns at `rows`, once they were needed
     taken: []?Array = &.{},
 
-    fn column(in: *Input, ev: *Evaluator, id: Id) Error!Array {
+    pub fn column(in: *Input, ev: *Evaluator, id: Id) Error!Array {
         const at = std.mem.indexOfScalar(Id, in.ids, id).?;
         const rows = in.rows orelse return in.columns[at];
         if (in.taken[at] == null) {
@@ -56,7 +56,7 @@ pub const Input = struct {
     }
 
     /// Only the rows at `positions` of these
-    fn some(in: *const Input, ev: *Evaluator, positions: []const u32) Error!Input {
+    pub fn some(in: *const Input, ev: *Evaluator, positions: []const u32) Error!Input {
         const taken = try ev.arena.alloc(?Array, in.ids.len);
         @memset(taken, null);
         var rows = positions;
@@ -456,6 +456,6 @@ pub fn orderNullable(a: Array, i: usize, b: Array, j: usize) Order {
 }
 
 /// For comparison a month has 30 days and a day 24 hours.
-fn normal(v: types.Interval) i128 {
+pub fn normal(v: types.Interval) i128 {
     return (@as(i128, v.months) * 30 + v.days) * types.calendar.micros_per_day + v.micros;
 }

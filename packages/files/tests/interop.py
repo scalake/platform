@@ -1,6 +1,6 @@
 """Runs queries on files and compares the rows with DuckDB's.
 
-Parts, all by default: random, tpch, s3, cancel. random-1 and random-2 are the
+Parts, all by default: random, tpch, s3, cancel, groups. random-1 and random-2 are the
 halves of random, for two machines."""
 
 import ctypes
@@ -18,6 +18,7 @@ from pathlib import Path
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute  # noqa: F401
 
 PACKAGE = Path(__file__).parent.parent
 sys.path.insert(0, str(PACKAGE.parent / "storage/tests"))
@@ -36,8 +37,8 @@ class Session:
     def __init__(self, environ={}):
         self.handle = ctypes.c_void_p(lib.open("\n".join(f"{k}={v}" for k, v in environ.items()).encode()))
 
-    def batches(self, text, batch_rows=8192):
-        if error := lib.start(self.handle, text.encode(), ctypes.c_size_t(batch_rows)):
+    def batches(self, text, batch_rows=8192, memory_limit=0):
+        if error := lib.start(self.handle, text.encode(), ctypes.c_size_t(batch_rows), ctypes.c_size_t(memory_limit)):
             raise Failed(error.decode())
         try:
             while True:
@@ -78,6 +79,7 @@ from range({rows}) r(i)"""
 
 VALUES = ["i", "n", "d", "f", "s", "day", "ts", "b", "i + n", "n * 2 - i", "d * 3", "f * f", "length(s)", "upper(s)", "extract(year from day)",
           "coalesce(n, i)", "case when b then n else -i end", "s || '!'", "day + 1", "n is null", "date_trunc('month', ts)", "abs(f)"]
+KEYS = ["n", "s", "b", "day", "d", "i % 5", "extract(year from day)", "length(s)", "n is null", "f > 0"]
 CONDITIONS = ["b", "not b", "n > {k}", "n between -{k} and {k}", "d < {k} * 5", "f >= 0", "s like '%a%'", "s = ''", "s is null", "n is not null",
               "day >= date '2021-01-01'", "extract(month from ts) = 3", "i % 7 = 3", "i < {k} * 30", "n in (1, 2, 3, {k})", "n > {k} or b", "10 // n > 0"]
 TOTALS = ["count(*)", "count(n)", "count(s)", "sum(n)", "sum(i)", "sum(d)", "sum(f)", "sum(d * n)", "sum(case when b then 1 else 0 end)", "sum(n) + count(*)"]
@@ -92,6 +94,9 @@ def random_query(rnd):
         text += " where " + " and ".join(condition() for _ in range(rnd.randint(1, 3)))
     if rnd.random() < 0.3:
         return f"select {', '.join(rnd.sample(TOTALS, rnd.randint(1, 4)))} {text}"
+    if rnd.random() < 0.3:
+        keys = rnd.sample(KEYS, rnd.randint(1, 3))
+        return f"select {', '.join([*keys, *rnd.sample(TOTALS, rnd.randint(0, 3))])} {text} group by {', '.join(keys)}"
     text = f"select {', '.join(rnd.sample(VALUES, rnd.randint(1, 5)))} {text}"
     if rnd.random() < 0.2:
         text = f"select * from ({text} limit {rnd.randint(0, 3000)}) as q"
@@ -190,6 +195,10 @@ def random_queries(seed, count=400):
                 counts["fail in both"] += 1
                 continue
             assert len(expected) == len(found), f"seed {seed}: {mine}\n{len(expected)} rows, not {len(found)}"
+            if " group by " in text:
+                # Keys first, and those are unique
+                expected.sort(key=repr)
+                found.sort(key=repr)
             for a, b in zip(expected, found):
                 assert all(map(same, a, b)), f"seed {seed}, batches of {batch_rows}: {mine}\n{a}\n{b}"
             counts[f"{kind} the same"] += 1
@@ -216,6 +225,20 @@ where l_shipdate >= cast('1994-01-01' as date) and l_shipdate < cast('1995-01-01
 ANSWER = Decimal("123141078.2283")
 
 
+Q1 = """select l_returnflag, l_linestatus, sum(l_quantity) as sum_qty, sum(l_extendedprice) as sum_base_price,
+  sum(l_extendedprice * (1 - l_discount)) as sum_disc_price, sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)) as sum_charge,
+  avg(l_quantity) as avg_qty, avg(l_extendedprice) as avg_price, avg(l_discount) as avg_disc, count(*) as count_order
+from {} where l_shipdate <= cast('1998-12-01' as date) - interval '90' day
+group by l_returnflag, l_linestatus"""
+# Published too, with two digits after the point. The averages as well.
+Q1_ANSWER = [
+    ("A", "F", "37734107.00", "56586554400.73", "53758257134.87", "55909065222.83", "25.52", "38273.13", "0.05", 1478493),
+    ("N", "F", "991417.00", "1487504710.38", "1413082168.05", "1469649223.19", "25.52", "38284.47", "0.05", 38854),
+    ("N", "O", "74476040.00", "111701729697.74", "106118230307.61", "110367043872.50", "25.50", "38249.12", "0.05", 2920374),
+    ("R", "F", "37719753.00", "56568041380.90", "53741292684.60", "55889619119.83", "25.51", "38250.85", "0.05", 1478870),
+]
+
+
 def lineitem(folder):
     start, db = time.monotonic(), duck()
     db.sql("set threads = 4; install tpch; load tpch; call dbgen(sf = 1)")
@@ -223,7 +246,7 @@ def lineitem(folder):
     db.sql(f"copy lineitem to '{folder}/lineitem.parquet' (format parquet)")
     # Only what the query needs, or the JSON has more than 2 GB
     for kind in ["csv, header", "json"]:
-        db.sql(f"copy (select l_quantity, l_extendedprice, l_discount, l_shipdate from lineitem) to '{folder}/lineitem.{kind.split(',')[0]}' (format {kind})")
+        db.sql(f"copy (select l_quantity, l_extendedprice, l_discount, l_tax, l_returnflag, l_linestatus, l_shipdate from lineitem) to '{folder}/lineitem.{kind.split(',')[0]}' (format {kind})")
     db.close()
     print(f"made the files in {time.monotonic() - start:.0f} s", flush=True)
 
@@ -236,7 +259,25 @@ def q6(session, path, name):
     print(f"TPC-H Q6 at scale 1 is right from {name}, {seconds:.2f} s on one thread", flush=True)
 
 
+def q1(session, path, name):
+    start = time.monotonic()
+    # ORDER BY is for another wave
+    found = sorted(session.rows(Q1.format(f"'{path}'")))
+    seconds = time.monotonic() - start
+    for row, right in zip(found, Q1_ANSWER, strict=True):
+        # Decimals are exact. From CSV and JSON the numbers are DOUBLE.
+        ok = [f"{a:.2f}" == b if isinstance(a, Decimal) else math.isclose(a, float(b), rel_tol=1e-9, abs_tol=0.0051) for a, b in zip(row[2:9], right[2:9])]
+        assert all(ok) and row[:2] == right[:2] and row[9] == right[9], (name, row, right)
+    print(f"TPC-H Q1 at scale 1 is right from {name}, {seconds:.2f} s on one thread", flush=True)
+
+
 def tpch(folder):
+    # Every digit, against DuckDB
+    path = f"'{folder}/lineitem.parquet'"
+    for mine, theirs in zip(sorted(Session().rows(Q1.format(path))), sorted(duck().sql(Q1.format(path)).fetchall()), strict=True):
+        assert all(map(same, mine, theirs)), (mine, theirs)
+    threads = [threading.Thread(target=run, args=(q1, Session(), f"{folder}/lineitem.{kind}", kind)) for kind in ["parquet", "csv", "json"]]
+    join(threads)
     threads = [threading.Thread(target=run, args=(q6, Session(), f"{folder}/lineitem.{kind}", kind)) for kind in ["parquet", "csv", "json"]]
     join(threads)
 
@@ -259,6 +300,43 @@ def s3(folder):
             except Failed as e:
                 assert str(e) == message, e
         print(f"patterns and mistakes on {NAME} are as they should be", flush=True)
+
+
+GROUPS = 100_000_000
+
+
+def many_groups(limit):
+    """Runs in a process of its own, to see how much memory that takes."""
+    import resource
+
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    start, rows, total, session = time.monotonic(), 0, 0, Session()
+    text = f"select x, count(*) as n from (select range * 7 as x from range({GROUPS})) as t group by x"
+    try:
+        for batch in session.batches(text, memory_limit=limit):
+            rows += batch.num_rows
+            # Each of them once
+            total += pa.compute.sum(batch.column(0)).as_py()
+            assert pa.compute.min_max(batch.column(1)).as_py() == {"min": 1, "max": 1}
+        result = (rows, total)
+    except Failed as e:
+        result = str(e)
+    return result, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024 - before, time.monotonic() - start
+
+
+def groups():
+    import multiprocessing
+
+    enough, little = 5 << 30, 1 << 30
+    with multiprocessing.get_context("spawn").Pool(1, maxtasksperchild=1) as pool:
+        for limit in (little, enough):
+            result, used, seconds = pool.apply(many_groups, (limit,))
+            if limit == little:
+                assert result == "the query needs more memory than its limit of 1.0GiB", result
+            else:
+                assert result == (GROUPS, 7 * GROUPS * (GROUPS - 1) // 2), result
+            assert used < limit * 1.1, used
+            print(f"{GROUPS:,} groups with a limit of {limit >> 30} GiB: {'refused' if limit == little else 'right'} after {seconds:.1f} s, {used / 2**30:.2f} GiB used", flush=True)
 
 
 def cancel(folder):
@@ -316,11 +394,13 @@ def random_part(half):
 
 
 def main():
-    parts = sys.argv[1:] or ["random", "tpch", "s3", "cancel"]
-    assert set(parts) <= {"random", "random-1", "random-2", "tpch", "s3", "cancel"}, parts
+    parts = sys.argv[1:] or ["random", "tpch", "s3", "cancel", "groups"]
+    assert set(parts) <= {"random", "random-1", "random-2", "tpch", "s3", "cancel", "groups"}, parts
     for name, half in {"random": None, "random-1": 1, "random-2": 2}.items():
         if name in parts:
             random_part(half)
+    if "groups" in parts:
+        groups()
     if set(parts) & {"tpch", "s3", "cancel"}:
         with tempfile.TemporaryDirectory() as folder:
             lineitem(folder)

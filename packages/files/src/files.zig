@@ -48,7 +48,7 @@ pub const Files = struct {
         var look: Look = .{ .files = f, .arena = arena };
         const table = look.table(request) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            error.Unknown => .unknown,
+            error.Unknown => exec.range.table(arena, request),
             error.Refused => .{ .refused = look.message },
         };
         return .{ .table = table };
@@ -457,8 +457,8 @@ fn reasonText(reason: textfile.Reason) []const u8 {
 
 fn open(context: *const anyopaque, ctx: *exec.Context, positions: []const usize) exec.Error!exec.Reader {
     const t: *const Table = @ptrCast(@alignCast(context));
-    const self = try ctx.gpa.create(TableReader);
-    errdefer ctx.gpa.destroy(self);
-    self.* = .{ .gpa = ctx.gpa, .table = t, .positions = positions, .columns = try ctx.gpa.alloc(Array, positions.len) };
+    const self = try ctx.allocator().create(TableReader);
+    errdefer ctx.allocator().destroy(self);
+    self.* = .{ .gpa = ctx.allocator(), .table = t, .positions = positions, .columns = try ctx.allocator().alloc(Array, positions.len) };
     return .{ .context = self, .vtable = &.{ .next = TableReader.nextRows, .close = TableReader.close } };
 }

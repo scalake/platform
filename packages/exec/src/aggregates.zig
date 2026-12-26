@@ -1,0 +1,834 @@
+//! What aggregates remember about each group.
+
+const std = @import("std");
+const types = @import("types");
+const columnar = @import("columnar");
+const sql = @import("sql");
+const plan = @import("plan");
+const eval = @import("eval.zig");
+const kernels = @import("kernels.zig");
+const keys = @import("keys.zig");
+const Allocator = std.mem.Allocator;
+const Array = columnar.Array;
+const Context = @import("operators.zig").Context;
+const DataType = types.DataType;
+const Error = @import("operators.zig").Error;
+const Pick = columnar.Pick;
+const Value = types.Value;
+
+/// Rows for the aggregates: `rows[i]` of the arguments belongs to `groups[i]`.
+pub const Update = struct {
+    ctx: *Context,
+    scratch: Allocator,
+    groups: []const u32,
+    /// All rows in order if null
+    rows: ?[]const u32,
+    args: []const Array,
+    span: sql.Span,
+
+    fn row(u: Update, i: usize) usize {
+        return if (u.rows) |rows| rows[i] else i;
+    }
+};
+
+/// Those that look at a row once
+pub const State = union(enum) {
+    count: Count,
+    sum_whole: SumWhole,
+    sum_float: SumFloat,
+    sum_interval: SumInterval,
+    pick: Picked,
+    truth: Truth,
+    moments: Moments,
+    pairs: Pairs,
+    distinct: Distinct,
+    digest: Digest,
+
+    /// Not for those that need all their values: they have `Rows`.
+    pub fn of(call: plan.logical.Aggregate) State {
+        const Name = enum { count_star, count, count_if, sum, avg, min, max, arg_min, arg_max, any_value, first, last, bool_and, bool_or, stddev_samp, stddev_pop, var_samp, var_pop, corr, covar_samp, covar_pop, approx_count_distinct, approx_quantile };
+        const name = std.meta.stringToEnum(Name, call.function.name).?;
+        const t = call.column.type;
+        return switch (name) {
+            .count_star => .{ .count = .{ .what = .rows } },
+            .count => .{ .count = .{ .what = .values } },
+            .count_if => .{ .count = .{ .what = .true_ones } },
+            .sum, .avg => switch (t) {
+                .interval => .{ .sum_interval = .{ .average = name == .avg } },
+                .float64 => .{ .sum_float = .{ .average = name == .avg } },
+                else => .{ .sum_whole = .{} },
+            },
+            inline .min, .max, .arg_min, .arg_max, .any_value, .first, .last => |n| .{ .pick = .{
+                .how = switch (n) {
+                    .min, .arg_min => .least,
+                    .max, .arg_max => .greatest,
+                    .any_value => .any,
+                    .first => .first,
+                    .last => .last,
+                    else => comptime unreachable,
+                },
+                .held = .{ .type = t },
+                .by = if (n == .arg_min or n == .arg_max) .{ .type = call.arguments[1].type } else null,
+            } },
+            .bool_and => .{ .truth = .{ .wanted = false } },
+            .bool_or => .{ .truth = .{ .wanted = true } },
+            .stddev_samp => .{ .moments = .{ .root = true, .sample = true } },
+            .stddev_pop => .{ .moments = .{ .root = true, .sample = false } },
+            .var_samp => .{ .moments = .{ .root = false, .sample = true } },
+            .var_pop => .{ .moments = .{ .root = false, .sample = false } },
+            .corr => .{ .pairs = .{ .what = .corr } },
+            .covar_samp => .{ .pairs = .{ .what = .sample } },
+            .covar_pop => .{ .pairs = .{ .what = .population } },
+            .approx_count_distinct => .{ .distinct = .{} },
+            .approx_quantile => .{ .digest = .{} },
+        };
+    }
+
+    pub fn deinit(s: *State, gpa: Allocator) void {
+        switch (s.*) {
+            inline else => |*x| x.deinit(gpa),
+        }
+    }
+
+    /// Room for so many groups
+    pub fn grow(s: *State, gpa: Allocator, groups: usize) Allocator.Error!void {
+        switch (s.*) {
+            inline else => |*x| try x.grow(gpa, groups),
+        }
+    }
+
+    pub fn update(s: *State, u: Update) Error!void {
+        if (u.groups.len == 0) return;
+        switch (s.*) {
+            inline else => |*x| try x.update(u),
+        }
+    }
+
+    pub fn finish(s: *State, arena: Allocator, group: usize) Allocator.Error!Value {
+        switch (s.*) {
+            inline else => |*x| return x.finish(arena, group),
+        }
+    }
+};
+
+fn fill(comptime T: type, gpa: Allocator, list: *std.ArrayList(T), length: usize, value: T) Allocator.Error!void {
+    if (length > list.items.len) try list.appendNTimes(gpa, value, length - list.items.len);
+}
+
+const Count = struct {
+    what: enum { rows, values, true_ones },
+    counts: std.ArrayList(i64) = .empty,
+
+    fn deinit(s: *Count, gpa: Allocator) void {
+        s.counts.deinit(gpa);
+    }
+    fn grow(s: *Count, gpa: Allocator, groups: usize) !void {
+        try fill(i64, gpa, &s.counts, groups, 0);
+    }
+    fn update(s: *Count, u: Update) Error!void {
+        const counts = s.counts.items;
+        if (s.what == .rows or (s.what == .values and u.args[0].null_count == 0)) {
+            for (u.groups) |g| counts[g] += 1;
+            return;
+        }
+        const a = u.args[0];
+        for (u.groups, 0..) |g, i| {
+            const row = u.row(i);
+            if (!a.isNull(row) and (s.what == .values or a.value(.boolean, row))) counts[g] += 1;
+        }
+    }
+    fn finish(s: *Count, _: Allocator, group: usize) !Value {
+        return .{ .int = s.counts.items[group] };
+    }
+};
+
+const SumWhole = struct {
+    sums: std.ArrayList(i128) = .empty,
+    seen: std.ArrayList(bool) = .empty,
+
+    fn deinit(s: *SumWhole, gpa: Allocator) void {
+        s.sums.deinit(gpa);
+        s.seen.deinit(gpa);
+    }
+    fn grow(s: *SumWhole, gpa: Allocator, groups: usize) !void {
+        try fill(i128, gpa, &s.sums, groups, 0);
+        try fill(bool, gpa, &s.seen, groups, false);
+    }
+    fn update(s: *SumWhole, u: Update) Error!void {
+        const a = u.args[0];
+        const limit = types.decimal.pow10(types.decimal.max_precision);
+        switch (a.type) {
+            inline .int8, .int16, .int32, .int64, .uint8, .uint16, .uint32, .uint64, .decimal => |_, k| {
+                const values = a.values(k);
+                for (u.groups, 0..) |g, i| {
+                    const row = u.row(i);
+                    if (a.isNull(row)) continue;
+                    // Both are less than 10^38, and twice that still fits
+                    s.sums.items[g] += values[row];
+                    s.seen.items[g] = true;
+                    if (@abs(s.sums.items[g]) >= limit) return u.ctx.fail(u.span, "the sum has more than 38 digits", .{});
+                }
+            },
+            else => unreachable,
+        }
+    }
+    fn finish(s: *SumWhole, _: Allocator, group: usize) !Value {
+        return if (s.seen.items[group]) .{ .int = s.sums.items[group] } else .null;
+    }
+};
+
+const SumFloat = struct {
+    average: bool,
+    sums: std.ArrayList(f64) = .empty,
+    counts: std.ArrayList(u64) = .empty,
+
+    fn deinit(s: *SumFloat, gpa: Allocator) void {
+        s.sums.deinit(gpa);
+        s.counts.deinit(gpa);
+    }
+    fn grow(s: *SumFloat, gpa: Allocator, groups: usize) !void {
+        try fill(f64, gpa, &s.sums, groups, 0);
+        try fill(u64, gpa, &s.counts, groups, 0);
+    }
+    fn update(s: *SumFloat, u: Update) Error!void {
+        const a = u.args[0];
+        switch (a.type) {
+            inline .float32, .float64 => |_, k| {
+                const values = a.values(k);
+                for (u.groups, 0..) |g, i| {
+                    const row = u.row(i);
+                    if (a.isNull(row)) continue;
+                    s.sums.items[g] += values[row];
+                    s.counts.items[g] += 1;
+                }
+            },
+            else => unreachable,
+        }
+    }
+    fn finish(s: *SumFloat, _: Allocator, group: usize) !Value {
+        const n = s.counts.items[group];
+        if (n == 0) return .null;
+        const sum = s.sums.items[group];
+        return .{ .float = if (s.average) sum / @as(f64, @floatFromInt(n)) else sum };
+    }
+};
+
+const SumInterval = struct {
+    average: bool,
+    sums: std.ArrayList(types.Interval) = .empty,
+    counts: std.ArrayList(u64) = .empty,
+
+    fn deinit(s: *SumInterval, gpa: Allocator) void {
+        s.sums.deinit(gpa);
+        s.counts.deinit(gpa);
+    }
+    fn grow(s: *SumInterval, gpa: Allocator, groups: usize) !void {
+        try fill(types.Interval, gpa, &s.sums, groups, .{});
+        try fill(u64, gpa, &s.counts, groups, 0);
+    }
+    fn update(s: *SumInterval, u: Update) Error!void {
+        for (u.groups, 0..) |g, i| {
+            if (u.args[0].isNull(u.row(i))) continue;
+            const v = u.args[0].value(.interval, u.row(i));
+            const sum = &s.sums.items[g];
+            inline for (.{ "months", "days", "micros" }) |part| {
+                @field(sum, part) = std.math.add(@TypeOf(@field(v, part)), @field(sum, part), @field(v, part)) catch
+                    return u.ctx.fail(u.span, "the sum of the intervals is out of range", .{});
+            }
+            s.counts.items[g] += 1;
+        }
+    }
+    fn finish(s: *SumInterval, _: Allocator, group: usize) !Value {
+        const count = s.counts.items[group];
+        if (count == 0) return .null;
+        const sum = s.sums.items[group];
+        if (!s.average) return .{ .interval = sum };
+        // What is left of a month is counted in days, and of a day in hours
+        const n: i128 = count;
+        const days = @as(i128, sum.days) + @rem(sum.months, n) * 30;
+        const micros = @as(i128, sum.micros) + @rem(days, n) * types.calendar.micros_per_day;
+        return .{ .interval = .{
+            .months = @intCast(@divTrunc(sum.months, n)),
+            .days = @intCast(@divTrunc(days, n)),
+            .micros = @intCast(@divTrunc(micros, n)),
+        } };
+    }
+};
+
+/// One value of any type for each group. Up to 16 bytes are kept in place.
+const Held = struct {
+    type: DataType,
+    cells: std.ArrayList(Cell) = .empty,
+    tags: std.ArrayList(Tag) = .empty,
+
+    const Tag = enum(u8) { none, null, value };
+    const Cell = extern union {
+        bytes: [16]u8,
+        /// Written by `keys.encode`. The memory is used again for the next value.
+        away: extern struct { ptr: ?[*]u8 = null, length: u32 = 0, capacity: u32 = 0 },
+    };
+
+    fn isInPlace(h: *const Held) bool {
+        return switch (columnar.array.Layout.of(h.type)) {
+            .bits, .fixed => true,
+            else => false,
+        };
+    }
+    fn deinit(h: *Held, gpa: Allocator) void {
+        if (!h.isInPlace()) for (h.cells.items) |c| if (c.away.ptr) |ptr| gpa.free(ptr[0..c.away.capacity]);
+        h.cells.deinit(gpa);
+        h.tags.deinit(gpa);
+    }
+    fn grow(h: *Held, gpa: Allocator, groups: usize) !void {
+        try fill(Cell, gpa, &h.cells, groups, .{ .away = .{} });
+        try fill(Tag, gpa, &h.tags, groups, .none);
+    }
+
+    fn set(h: *Held, u: Update, group: u32, a: Array, row: usize) Error!void {
+        if (a.isNull(row)) {
+            h.tags.items[group] = .null;
+            return;
+        }
+        const cell = &h.cells.items[group];
+        switch (h.type) {
+            .boolean => cell.bytes[0] = @intFromBool(a.value(.boolean, row)),
+            .string, .binary, .list, .map, .@"struct" => {
+                var out: std.ArrayList(u8) = .empty;
+                try keys.encode(u.scratch, &out, a, row, .exact);
+                const length = std.math.cast(u32, out.items.len) orelse return u.ctx.fail(u.span, "a value has more than 4 GB", .{});
+                const gpa = u.ctx.allocator();
+                if (cell.away.capacity < length) {
+                    const capacity: u32 = @intCast(@min(std.math.maxInt(u32), @as(u64, length) + length / 4));
+                    const bigger = try gpa.alloc(u8, capacity);
+                    if (cell.away.ptr) |ptr| gpa.free(ptr[0..cell.away.capacity]);
+                    cell.away = .{ .ptr = bigger.ptr, .capacity = capacity };
+                }
+                @memcpy(cell.away.ptr.?[0..length], out.items);
+                cell.away.length = length;
+            },
+            inline else => |_, k| {
+                const v = a.value(k, row);
+                cell.bytes[0..@sizeOf(@TypeOf(v))].* = std.mem.toBytes(v);
+            },
+        }
+        h.tags.items[group] = .value;
+    }
+
+    /// Points into the cell
+    fn get(h: *const Held, arena: Allocator, group: usize) Allocator.Error!Value {
+        if (h.tags.items[group] != .value) return .null;
+        const cell = &h.cells.items[group];
+        var rest: []const u8 = undefined;
+        var buffer: [17]u8 = undefined;
+        if (h.isInPlace()) {
+            buffer = .{1} ++ cell.bytes;
+            rest = &buffer;
+        } else rest = cell.away.ptr.?[0..cell.away.length];
+        return keys.decode(arena, h.type, &rest);
+    }
+
+    /// How a value that is not null compares with the one held
+    fn order(h: *const Held, u: Update, group: u32, a: Array, row: usize) Error!std.math.Order {
+        const cell = &h.cells.items[group];
+        switch (h.type) {
+            .boolean => return std.math.order(@intFromBool(a.value(.boolean, row)), cell.bytes[0]),
+            // After the flag and the length
+            inline .string, .binary => |_, k| return std.mem.order(u8, a.value(k, row), cell.away.ptr.?[5..cell.away.length]),
+            .list, .map, .@"struct" => {
+                var b: columnar.ValueBuilder = try .init(u.scratch, h.type);
+                b.append(try h.get(u.scratch, group)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => unreachable,
+                };
+                return eval.order(a, row, try b.finish(), 0);
+            },
+            .interval => return std.math.order(eval.normal(a.value(.interval, row)), eval.normal(std.mem.bytesToValue(types.Interval, &cell.bytes))),
+            inline else => |_, k| {
+                const T = columnar.array.Scalar(k);
+                return kernels.order(T, a.value(k, row), std.mem.bytesToValue(T, cell.bytes[0..@sizeOf(T)]));
+            },
+        }
+    }
+};
+
+/// The value of one of the rows
+const Picked = struct {
+    how: enum { least, greatest, any, first, last },
+    held: Held,
+    /// What decides, if not the value
+    by: ?Held,
+
+    fn deinit(s: *Picked, gpa: Allocator) void {
+        s.held.deinit(gpa);
+        if (s.by) |*by| by.deinit(gpa);
+    }
+    fn grow(s: *Picked, gpa: Allocator, groups: usize) !void {
+        try s.held.grow(gpa, groups);
+        if (s.by) |*by| try by.grow(gpa, groups);
+    }
+    fn update(s: *Picked, u: Update) Error!void {
+        const a = u.args[0];
+        for (u.groups, 0..) |g, i| {
+            const row = u.row(i);
+            const is_new = s.held.tags.items[g] == .none;
+            switch (s.how) {
+                .last => try s.held.set(u, g, a, row),
+                .first => if (is_new) try s.held.set(u, g, a, row),
+                .any => if (is_new and !a.isNull(row)) try s.held.set(u, g, a, row),
+                .least, .greatest => {
+                    // A row without one of the two does not count
+                    const wanted: std.math.Order = if (s.how == .least) .lt else .gt;
+                    if (a.isNull(row)) continue;
+                    if (s.by) |*by| {
+                        if (u.args[1].isNull(row)) continue;
+                        if (!is_new and try by.order(u, g, u.args[1], row) != wanted) continue;
+                        try by.set(u, g, u.args[1], row);
+                    } else if (!is_new and try s.held.order(u, g, a, row) != wanted) continue;
+                    try s.held.set(u, g, a, row);
+                },
+            }
+        }
+    }
+    fn finish(s: *Picked, arena: Allocator, group: usize) !Value {
+        return s.held.get(arena, group);
+    }
+};
+
+const Truth = struct {
+    /// The value that decides, once it is there
+    wanted: bool,
+    found: std.ArrayList(Found) = .empty,
+
+    const Found = enum(u8) { nothing, other, wanted };
+
+    fn deinit(s: *Truth, gpa: Allocator) void {
+        s.found.deinit(gpa);
+    }
+    fn grow(s: *Truth, gpa: Allocator, groups: usize) !void {
+        try fill(Found, gpa, &s.found, groups, .nothing);
+    }
+    fn update(s: *Truth, u: Update) Error!void {
+        const a = u.args[0];
+        for (u.groups, 0..) |g, i| {
+            const row = u.row(i);
+            if (a.isNull(row)) continue;
+            const found = &s.found.items[g];
+            if (a.value(.boolean, row) == s.wanted) found.* = .wanted else if (found.* == .nothing) found.* = .other;
+        }
+    }
+    fn finish(s: *Truth, _: Allocator, group: usize) !Value {
+        return switch (s.found.items[group]) {
+            .nothing => .null,
+            .other => .{ .boolean = !s.wanted },
+            .wanted => .{ .boolean = s.wanted },
+        };
+    }
+};
+
+/// Welford's way: exact enough when the values are large and close together
+const Moments = struct {
+    root: bool,
+    sample: bool,
+    groups: std.ArrayList(One) = .empty,
+
+    const One = struct { count: f64 = 0, mean: f64 = 0, squares: f64 = 0 };
+
+    fn deinit(s: *Moments, gpa: Allocator) void {
+        s.groups.deinit(gpa);
+    }
+    fn grow(s: *Moments, gpa: Allocator, groups: usize) !void {
+        try fill(One, gpa, &s.groups, groups, .{});
+    }
+    fn update(s: *Moments, u: Update) Error!void {
+        const a = u.args[0];
+        for (u.groups, 0..) |g, i| {
+            const row = u.row(i);
+            if (a.isNull(row)) continue;
+            const v = a.value(.float64, row);
+            const one = &s.groups.items[g];
+            one.count += 1;
+            const difference = v - one.mean;
+            one.mean += difference / one.count;
+            one.squares += difference * (v - one.mean);
+        }
+    }
+    fn finish(s: *Moments, _: Allocator, group: usize) !Value {
+        const one = s.groups.items[group];
+        const n = one.count - @as(f64, if (s.sample) 1 else 0);
+        if (n <= 0) return .null;
+        const variance = one.squares / n;
+        return .{ .float = if (s.root) @sqrt(variance) else variance };
+    }
+};
+
+const Pairs = struct {
+    what: enum { corr, sample, population },
+    groups: std.ArrayList(One) = .empty,
+
+    const One = struct { count: f64 = 0, x: f64 = 0, y: f64 = 0, xy: f64 = 0, xx: f64 = 0, yy: f64 = 0 };
+
+    fn deinit(s: *Pairs, gpa: Allocator) void {
+        s.groups.deinit(gpa);
+    }
+    fn grow(s: *Pairs, gpa: Allocator, groups: usize) !void {
+        try fill(One, gpa, &s.groups, groups, .{});
+    }
+    fn update(s: *Pairs, u: Update) Error!void {
+        for (u.groups, 0..) |g, i| {
+            const row = u.row(i);
+            if (u.args[0].isNull(row) or u.args[1].isNull(row)) continue;
+            const x = u.args[0].value(.float64, row);
+            const y = u.args[1].value(.float64, row);
+            const one = &s.groups.items[g];
+            one.count += 1;
+            const dx = x - one.x;
+            const dy = y - one.y;
+            one.x += dx / one.count;
+            one.y += dy / one.count;
+            one.xy += dx * (y - one.y);
+            one.xx += dx * (x - one.x);
+            one.yy += dy * (y - one.y);
+        }
+    }
+    fn finish(s: *Pairs, _: Allocator, group: usize) !Value {
+        const one = s.groups.items[group];
+        if (one.count == 0 or (s.what == .sample and one.count == 1)) return .null;
+        return .{ .float = switch (s.what) {
+            .corr => one.xy / (@sqrt(one.xx) * @sqrt(one.yy)),
+            .sample => one.xy / (one.count - 1),
+            .population => one.xy / one.count,
+        } };
+    }
+};
+
+/// HyperLogLog with 4096 registers: 1.6% standard error. Before it is worth
+/// that much memory, the hashes themselves are kept and the count is exact.
+const Distinct = struct {
+    groups: std.ArrayList(One) = .empty,
+
+    const One = struct {
+        /// A set of hashes; as many bytes as `registers` when it is full
+        hashes: []u64 = &.{},
+        count: u32 = 0,
+        registers: ?*[4096]u8 = null,
+    };
+
+    fn deinit(s: *Distinct, gpa: Allocator) void {
+        for (s.groups.items) |one| {
+            gpa.free(one.hashes);
+            if (one.registers) |r| gpa.destroy(r);
+        }
+        s.groups.deinit(gpa);
+    }
+    fn grow(s: *Distinct, gpa: Allocator, groups: usize) !void {
+        try fill(One, gpa, &s.groups, groups, .{});
+    }
+    fn update(s: *Distinct, u: Update) Error!void {
+        const a = u.args[0];
+        const gpa = u.ctx.allocator();
+        var out: std.ArrayList(u8) = .empty;
+        for (u.groups, 0..) |g, i| {
+            const row = u.row(i);
+            if (a.isNull(row)) continue;
+            out.clearRetainingCapacity();
+            try keys.encode(u.scratch, &out, a, row, .equal);
+            const h = @max(1, keys.hash(out.items));
+            const one = &s.groups.items[g];
+            if (one.registers) |r| {
+                put(r, h);
+                continue;
+            }
+            if (one.count * 4 >= one.hashes.len * 3) {
+                if (one.hashes.len == 512) {
+                    const r = try gpa.create([4096]u8);
+                    @memset(r, 0);
+                    for (one.hashes) |x| if (x != 0) put(r, x);
+                    put(r, h);
+                    one.registers = r;
+                    gpa.free(one.hashes);
+                    one.hashes = &.{};
+                    continue;
+                }
+                const bigger = try gpa.alloc(u64, @max(8, one.hashes.len * 2));
+                @memset(bigger, 0);
+                for (one.hashes) |x| if (x != 0) {
+                    _ = insert(bigger, x);
+                };
+                gpa.free(one.hashes);
+                one.hashes = bigger;
+            }
+            one.count += @intFromBool(insert(one.hashes, h));
+        }
+    }
+    fn insert(set: []u64, h: u64) bool {
+        var i: usize = @intCast(h & (set.len - 1));
+        while (set[i] != 0) : (i = (i + 1) & (set.len - 1)) if (set[i] == h) return false;
+        set[i] = h;
+        return true;
+    }
+    fn put(r: *[4096]u8, h: u64) void {
+        const rank: u8 = @min(53, @clz(h << 12) + 1);
+        const register = &r[@intCast(h >> 52)];
+        register.* = @max(register.*, rank);
+    }
+    fn finish(s: *Distinct, _: Allocator, group: usize) !Value {
+        const one = s.groups.items[group];
+        const r = one.registers orelse return .{ .int = one.count };
+        const m = 4096.0;
+        var sum: f64 = 0;
+        var zeros: f64 = 0;
+        for (r) |rank| {
+            sum += std.math.ldexp(@as(f64, 1), -@as(i32, rank));
+            if (rank == 0) zeros += 1;
+        }
+        const estimate = 0.7213 / (1.0 + 1.079 / m) * m * m / sum;
+        const better = if (estimate <= 2.5 * m and zeros > 0) m * @log(m / zeros) else estimate;
+        return .{ .int = @intFromFloat(@round(better)) };
+    }
+};
+
+/// A merging t-digest: values close to each other become one with a weight,
+/// fewer of them near both ends.
+const Digest = struct {
+    groups: std.ArrayList(One) = .empty,
+    share: ?f64 = null,
+
+    const Point = struct { value: f64, weight: f64 = 1 };
+    const One = struct { points: std.ArrayList(Point) = .empty, is_sorted: bool = false };
+    const most = 512;
+
+    fn deinit(s: *Digest, gpa: Allocator) void {
+        for (s.groups.items) |*one| one.points.deinit(gpa);
+        s.groups.deinit(gpa);
+    }
+    fn grow(s: *Digest, gpa: Allocator, groups: usize) !void {
+        try fill(One, gpa, &s.groups, groups, .{});
+    }
+    fn update(s: *Digest, u: Update) Error!void {
+        const a = u.args[0];
+        s.share = try shareOf(u, u.args[1], s.share);
+        for (u.groups, 0..) |g, i| {
+            const row = u.row(i);
+            if (a.isNull(row)) continue;
+            const one = &s.groups.items[g];
+            if (one.points.items.len == most) merge(&one.points);
+            try one.points.append(u.ctx.allocator(), .{ .value = a.value(.float64, row) });
+            one.is_sorted = false;
+        }
+    }
+    fn lessThan(_: void, a: Point, b: Point) bool {
+        return kernels.order(f64, a.value, b.value) == .lt;
+    }
+    fn merge(points: *std.ArrayList(Point)) void {
+        const p = points.items;
+        std.mem.sort(Point, p, {}, lessThan);
+        var total: f64 = 0;
+        for (p) |x| total += x.weight;
+        var out: usize = 0;
+        var before: f64 = 0;
+        for (p[1..]) |x| {
+            const weight = p[out].weight + x.weight;
+            const q = (before + weight / 2) / total;
+            if (weight <= 4 * total * q * (1 - q) / 200) {
+                p[out].value += (x.value - p[out].value) * x.weight / weight;
+                p[out].weight = weight;
+            } else {
+                before += p[out].weight;
+                out += 1;
+                p[out] = x;
+            }
+        }
+        points.shrinkRetainingCapacity(out + 1);
+    }
+    fn finish(s: *Digest, _: Allocator, group: usize) !Value {
+        const p = s.groups.items[group].points.items;
+        if (p.len == 0) return .null;
+        std.mem.sort(Point, p, {}, lessThan);
+        var total: f64 = 0;
+        for (p) |x| total += x.weight;
+        // Each point stands in the middle of its weight
+        const wanted = s.share.? * (total - 1) + 0.5;
+        var before: f64 = 0;
+        for (p, 0..) |x, i| {
+            const middle = before + x.weight / 2;
+            if (wanted <= middle or i + 1 == p.len) {
+                if (i == 0 or wanted >= middle) return .{ .float = x.value };
+                const previous = before - p[i - 1].weight / 2;
+                return .{ .float = p[i - 1].value + (x.value - p[i - 1].value) * (wanted - previous) / (middle - previous) };
+            }
+            before += x.weight;
+        }
+        unreachable;
+    }
+};
+
+/// The second argument of a quantile. It must be the same for all rows.
+fn shareOf(u: Update, a: Array, known: ?f64) Error!f64 {
+    var share = known;
+    for (0..u.groups.len) |i| {
+        const v = if (a.isNull(u.row(i))) std.math.nan(f64) else a.value(.float64, u.row(i));
+        if (!(v >= 0 and v <= 1)) return u.ctx.fail(u.span, "the share of a quantile is a number from 0 to 1", .{});
+        if (share) |s| if (s != v) return u.ctx.fail(u.span, "the share of a quantile must be the same for all rows", .{});
+        share = v;
+    }
+    return share.?;
+}
+
+/// The rows of an aggregate that needs them all, or in an order. They are kept
+/// until the last one came.
+pub const Rows = struct {
+    arena: std.heap.ArenaAllocator,
+    argument_count: usize,
+    order_by: []const plan.logical.Order,
+    parts: std.ArrayList([]const Array) = .empty,
+    entries: std.ArrayList(Entry) = .empty,
+    /// Where the entries of each group start, once sorted
+    starts: []usize = &.{},
+    share: ?f64 = null,
+
+    pub const Entry = struct { group: u32, part: u32, row: u32 };
+
+    pub fn deinit(s: *Rows, gpa: Allocator) void {
+        s.arena.deinit();
+        s.parts.deinit(gpa);
+        s.entries.deinit(gpa);
+        gpa.free(s.starts);
+    }
+
+    /// `u.args` has the values to order by after the arguments.
+    pub fn add(s: *Rows, u: Update, what: What) Error!void {
+        if (u.groups.len == 0) return;
+        const skip_null = switch (what) {
+            .list, .first, .last => false,
+            else => true,
+        };
+        if (what == .quantile_cont or what == .quantile_disc) s.share = try shareOf(u, u.args[1], s.share);
+        const gpa = u.ctx.allocator();
+        const part: u32 = @intCast(s.parts.items.len);
+        var picks: std.ArrayList(Pick) = .empty;
+        for (u.groups, 0..) |g, i| {
+            const row = u.row(i);
+            if (skip_null and u.args[0].isNull(row)) continue;
+            try s.entries.append(gpa, .{ .group = g, .part = part, .row = @intCast(picks.items.len) });
+            try picks.append(u.scratch, .{ .row = @intCast(row) });
+        }
+        const kept = try s.arena.allocator().alloc(Array, u.args.len);
+        for (kept, u.args) |*k, a| k.* = columnar.copy(s.arena.allocator(), a.type, &.{a}, picks.items) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ValueTooLong => return u.ctx.fail(u.span, "the values of a batch have more than 2 GB", .{}),
+        };
+        try s.parts.append(gpa, kept);
+    }
+
+    fn lessThan(s: *const Rows, a: Entry, b: Entry) bool {
+        if (a.group != b.group) return a.group < b.group;
+        const x = s.parts.items[a.part];
+        const y = s.parts.items[b.part];
+        for (s.order_by, s.argument_count..) |o, k| {
+            const x_null = x[k].isNull(a.row);
+            const y_null = y[k].isNull(b.row);
+            if (x_null != y_null) return x_null == o.nulls_first;
+            if (x_null) continue;
+            switch (eval.order(x[k], a.row, y[k], b.row)) {
+                .eq => {},
+                .lt => return !o.descending,
+                .gt => return o.descending,
+            }
+        }
+        return if (a.part != b.part) a.part < b.part else a.row < b.row;
+    }
+
+    pub fn sort(s: *Rows, gpa: Allocator, groups: usize) Allocator.Error!void {
+        std.mem.sortUnstable(Entry, s.entries.items, @as(*const Rows, s), lessThan);
+        s.starts = try gpa.alloc(usize, groups + 1);
+        var at: usize = 0;
+        for (s.starts, 0..) |*start, g| {
+            while (at < s.entries.items.len and s.entries.items[at].group < g) at += 1;
+            start.* = at;
+        }
+    }
+
+    pub fn of(s: *const Rows, group: usize) []const Entry {
+        return s.entries.items[s.starts[group]..s.starts[group + 1]];
+    }
+    fn array(s: *const Rows, e: Entry, argument: usize) Array {
+        return s.parts.items[e.part][argument];
+    }
+
+    pub const What = enum { list, string_agg, median, quantile_cont, quantile_disc, first, last, any_value };
+
+    pub fn finish(s: *const Rows, arena: Allocator, group: usize, what: What) Allocator.Error!Value {
+        const entries = s.of(group);
+        if (entries.len == 0) return .null;
+        switch (what) {
+            .first, .any_value => return s.array(entries[0], 0).get(arena, entries[0].row),
+            .last => {
+                const e = entries[entries.len - 1];
+                return s.array(e, 0).get(arena, e.row);
+            },
+            .list => {
+                const items = try arena.alloc(Value, entries.len);
+                for (items, entries) |*item, e| item.* = try s.array(e, 0).get(arena, e.row);
+                return .{ .items = items };
+            },
+            .string_agg => {
+                var out: std.ArrayList(u8) = .empty;
+                for (entries, 0..) |e, i| {
+                    const separator = s.array(e, 1);
+                    if (i > 0 and !separator.isNull(e.row)) try out.appendSlice(arena, separator.value(.string, e.row));
+                    try out.appendSlice(arena, s.array(e, 0).value(.string, e.row));
+                }
+                return .{ .bytes = out.items };
+            },
+            .median, .quantile_cont => {
+                const values = try arena.alloc(f64, entries.len);
+                for (values, entries) |*v, e| v.* = s.array(e, 0).value(.float64, e.row);
+                std.mem.sortUnstable(f64, values, {}, struct {
+                    fn f(_: void, a: f64, b: f64) bool {
+                        return kernels.order(f64, a, b) == .lt;
+                    }
+                }.f);
+                const at = (if (what == .median) 0.5 else s.share.?) * @as(f64, @floatFromInt(values.len - 1));
+                const low = values[@intFromFloat(@floor(at))];
+                const high = values[@intFromFloat(@ceil(at))];
+                return .{ .float = if (low == high) low else low + (high - low) * (at - @floor(at)) };
+            },
+            .quantile_disc => {
+                const sorted = try arena.dupe(Entry, entries);
+                std.mem.sortUnstable(Entry, sorted, s, struct {
+                    fn f(rows: *const Rows, a: Entry, b: Entry) bool {
+                        return eval.order(rows.array(a, 0), a.row, rows.array(b, 0), b.row) == .lt;
+                    }
+                }.f);
+                const n: f64 = @floatFromInt(sorted.len);
+                const at = @max(1, n - @floor(n - s.share.? * n)) - 1;
+                const e = sorted[@intFromFloat(at)];
+                return s.array(e, 0).get(arena, e.row);
+            },
+        }
+    }
+};
+
+test "distinct values are counted within a few percent" {
+    const gpa = std.testing.allocator;
+    var ctx: Context = .init(gpa);
+    defer ctx.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    for ([_]usize{ 1, 380, 5_000, 200_000 }) |count| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        var b: columnar.Builder(.int64) = .init(arena);
+        for (0..count * 2) |i| try b.append(@intCast(i % count * 7));
+        const groups = try arena.alloc(u32, count * 2);
+        @memset(groups, 0);
+        var s: Distinct = .{};
+        defer s.deinit(ctx.allocator());
+        try s.grow(ctx.allocator(), 1);
+        try s.update(.{ .ctx = &ctx, .scratch = arena, .groups = groups, .rows = null, .args = &.{try b.finish()}, .span = .{ .start = 0, .end = 0 } });
+        const found: f64 = @floatFromInt((try s.finish(arena, 0)).int);
+        const right: f64 = @floatFromInt(count);
+        if (count < 384) try std.testing.expectEqual(right, found);
+        try std.testing.expectApproxEqRel(right, found, 0.06);
+    }
+}

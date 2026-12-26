@@ -7,7 +7,7 @@ dependsOn: [types, columnar, sql, plan]
 
 project:
   title: Scalake exec
-  description: Computes expressions on columns.
+  description: Runs plans on columns.
 
 fileGroups:
   dependencies:
@@ -25,9 +25,11 @@ tasks:
     description: Compare our values with DuckDB's and the answers of sqllogictest. Needs uv
     script: >-
       zig build interop -Dcpu=${ZIG_CPU:-native} &&
-      uv run --no-project --with duckdb==2.0.1 --with pyarrow==27.0.0 python tests/interop.py
+      uv run --no-project --with duckdb==2.0.1 --with pyarrow==27.0.0 python tests/interop.py $INTEROP_PARTS
     toolchains: system
     inputs:
+      # A run of some parts is not a run of all
+      - $INTEROP_PARTS
       - group://zig
       - group://dependencies
       - /.prototools

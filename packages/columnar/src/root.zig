@@ -10,6 +10,7 @@ pub const builder = @import("builder.zig");
 pub const c_data = @import("c_data.zig");
 
 pub const gather = @import("gather.zig").gather;
+pub const copy = @import("gather.zig").copy;
 pub const Pick = @import("gather.zig").Pick;
 pub const allocBuffer = @import("gather.zig").allocBuffer;
 pub const setBit = @import("gather.zig").setBit;
