@@ -1,0 +1,45 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: typescript
+layer: application
+stack: frontend
+tags: [svelte]
+
+project:
+  title: Scalake console
+  description: The web console, a single-page SvelteKit app that the server will serve.
+
+fileGroups:
+  app:
+    - src/**/*
+    - static/**/*
+    - vite.config.ts
+    - tsconfig.json
+    - package.json
+    - /bun.lock
+
+tasks:
+  dev:
+    description: Serve the console with reload on save
+    command: vite dev
+    preset: server
+
+  build:
+    description: Write the static console to apps/console/dist
+    command: vite build
+    inputs:
+      - group://app
+    outputs:
+      - dist
+
+  check:
+    description: Type-check the Svelte and TypeScript sources
+    script: svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --fail-on-warnings
+    inputs:
+      - group://app
+
+  test:
+    description: Run the unit tests
+    command: bun test src
+    inputs:
+      - group://app

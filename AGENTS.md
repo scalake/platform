@@ -14,11 +14,16 @@ Each has a `moon.yml`. A Zig project is tagged `zig` and inherits `check` and
 `test` from `.moon/tasks/zig.yml`; they run the `zig` on `PATH`, because moon has
 no Zig toolchain. `packages/core/build.zig` refuses any version but the pinned one.
 
+`apps/console` is a single-page app. Its pages reach data only through the `Api`
+interface in `src/lib/api`. Until the server exists, `sample.ts` implements it with
+made-up tables, and refuses any SQL that it cannot answer exactly.
+
 ## Commands
 
 ```
 bun install
 moon run site:dev      # dev server on localhost:5173; run it in the background
+moon run console:dev   # web console on localhost:5174, with sample data
 moon run :check        # formatting and types
 moon run :test         # tests
 moon run :interop      # compare with other implementations, needs uv

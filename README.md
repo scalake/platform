@@ -100,6 +100,7 @@ apps/scalake/zig-out/bin/scalake version
 | `moon run :interop` | Compare with DuckDB, pyarrow and others. Needs uv |
 | `moon run :build` | Build every project |
 | `moon run site:dev` | Serve the website on `localhost:5173` |
+| `moon run console:dev` | Serve the web console on `localhost:5174`, with sample data |
 | `moon run site:deploy` | Publish the website to `scalake.com`. Needs `bunx wrangler login` with access to that zone and its DNS |
 
 ## License
