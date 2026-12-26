@@ -145,33 +145,104 @@ pub const PageHeader = struct {
     pub const ids = .{ 1, 2, 3, 4, 5, 7, 8 };
 };
 
+pub const Statistics = struct {
+    null_count: ?i64 = null,
+    max_value: ?[]const u8 = null,
+    min_value: ?[]const u8 = null,
+    is_max_value_exact: ?bool = null,
+    is_min_value_exact: ?bool = null,
+    nan_count: ?i64 = null,
+    pub const ids = .{ 3, 5, 6, 7, 8, 9 };
+};
+
 pub const ColumnMetaData = struct {
     type: Type,
+    encodings: ?[]const Encoding = null,
+    path_in_schema: ?[]const []const u8 = null,
     codec: Codec,
     num_values: i64,
+    total_uncompressed_size: i64 = 0,
     total_compressed_size: i64,
     data_page_offset: i64,
     dictionary_page_offset: ?i64 = null,
-    pub const ids = .{ 1, 4, 5, 7, 9, 11 };
+    statistics: ?Statistics = null,
+    bloom_filter_offset: ?i64 = null,
+    bloom_filter_length: ?i32 = null,
+    pub const ids = .{ 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 14, 15 };
 };
 
 pub const ColumnChunk = struct {
     file_path: ?[]const u8 = null,
+    file_offset: i64 = 0,
     meta_data: ?ColumnMetaData = null,
+    offset_index_offset: ?i64 = null,
+    offset_index_length: ?i32 = null,
+    column_index_offset: ?i64 = null,
+    column_index_length: ?i32 = null,
     crypto_metadata: ?Empty = null,
-    pub const ids = .{ 1, 3, 8 };
+    pub const ids = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
 };
 
 pub const RowGroup = struct {
     columns: []const ColumnChunk,
+    total_byte_size: i64 = 0,
     num_rows: i64,
-    pub const ids = .{ 1, 3 };
+    file_offset: ?i64 = null,
+    total_compressed_size: ?i64 = null,
+    pub const ids = .{ 1, 2, 3, 5, 6 };
+};
+
+/// How the bounds of a column are compared. There is one member for the order
+/// that goes by the logical type.
+pub const ColumnOrder = struct {
+    type_order: ?Empty = null,
+    pub const ids = .{1};
 };
 
 pub const FileMetaData = struct {
+    version: i32 = 2,
     schema: []const SchemaElement,
     num_rows: i64,
     row_groups: []const RowGroup,
     created_by: ?[]const u8 = null,
-    pub const ids = .{ 2, 3, 4, 6 };
+    column_orders: ?[]const ColumnOrder = null,
+    pub const ids = .{ 1, 2, 3, 4, 6, 7 };
+};
+
+pub const PageLocation = struct {
+    offset: i64,
+    compressed_page_size: i32,
+    first_row_index: i64,
+    pub const ids = .{ 1, 2, 3 };
+};
+
+pub const OffsetIndex = struct {
+    page_locations: []const PageLocation,
+    pub const ids = .{1};
+};
+
+pub const BoundaryOrder = enum(i32) { unordered, ascending, descending, _ };
+
+pub const ColumnIndex = struct {
+    null_pages: []const bool,
+    min_values: []const []const u8,
+    max_values: []const []const u8,
+    boundary_order: BoundaryOrder,
+    null_counts: ?[]const i64 = null,
+    nan_counts: ?[]const i64 = null,
+    pub const ids = .{ 1, 2, 3, 4, 5, 8 };
+};
+
+/// The only algorithm, hash and compression there are.
+pub const BloomFilterHeader = struct {
+    num_bytes: i32,
+    algorithm: First = .{ .first = .{} },
+    hash: First = .{ .first = .{} },
+    compression: First = .{ .first = .{} },
+    pub const ids = .{ 1, 2, 3, 4 };
+
+    pub const First = struct {
+        first: ?Empty = null,
+        pub const ids = .{1};
+    };
 };

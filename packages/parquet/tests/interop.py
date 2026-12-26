@@ -116,11 +116,11 @@ def simple(values):
 
 
 def micros(t):
-    return rebuild(t, lambda t: pa.timestamp("us", t.tz) if pa.types.is_timestamp(t) else t)
+    return loosen(t, lambda t: pa.timestamp("us", t.tz) if pa.types.is_timestamp(t) else t)
 
 
 def numbers(t):
-    return rebuild(t, lambda t: pa.int64() if pa.types.is_timestamp(t) else t)
+    return loosen(t, lambda t: pa.int64() if pa.types.is_timestamp(t) else t)
 
 
 def rebuild(t, change):
@@ -133,6 +133,19 @@ def rebuild(t, change):
     if pa.types.is_struct(t):
         return pa.struct([f.with_type(rebuild(f.type, change)) for f in t])
     return change(t.value_type if pa.types.is_dictionary(t) else t)
+
+
+def loosen(t, change):
+    """Like rebuild, with nulls allowed everywhere: Arrow refuses to cast a
+    required field with nulls, even those below a null struct."""
+    t = rebuild(t, change)
+    if pa.types.is_map(t):
+        return pa.map_(loosen(t.key_type, change), loosen(t.item_type, change))
+    if pa.types.is_list(t):
+        return pa.list_(loosen(t.value_type, change))
+    if pa.types.is_struct(t):
+        return pa.struct([pa.field(f.name, loosen(f.type, change)) for f in t])
+    return t
 
 
 def comparable(v):
@@ -430,8 +443,8 @@ def attempt(job):
         return f"{getattr(argument, 'name', argument)}: {type(error).__name__} {str(error)[:900]}"
 
 
-def run_all(pool, function, arguments):
-    results = list(pool.map(attempt, [(function, a) for a in arguments], chunksize=4))
+def run_all(pool, function, arguments, chunksize=4):
+    results = list(pool.map(attempt, [(function, a) for a in arguments], chunksize=chunksize))
     failures = [r for r in results if isinstance(r, str)]
     for failure in failures[:40]:
         print("FAILED", failure)

@@ -64,3 +64,54 @@ export fn close(self: *Open) void {
     self.file.deinit();
     gpa.destroy(self);
 }
+
+const Writing = struct {
+    out: std.Io.Writer.Allocating,
+    writer: ?parquet.Writer = null,
+    options: Options,
+    blooms: []const usize,
+
+    const Options = extern struct { codec: u32, dictionary: bool, page_rows: usize, page_bytes: usize, dictionary_bytes: usize, group_rows: usize };
+};
+
+export fn writer_create(options: *const Writing.Options, blooms: [*]const usize, bloom_count: usize) ?*Writing {
+    const self = gpa.create(Writing) catch return null;
+    self.* = .{ .out = .init(gpa), .options = options.*, .blooms = gpa.dupe(usize, blooms[0..bloom_count]) catch return null };
+    return self;
+}
+
+export fn writer_write(self: *Writing, schema: *c.ArrowSchema, array: *c.ArrowArray) ?[*:0]const u8 {
+    writeInner(self, schema, array) catch |err| return @errorName(err);
+    return null;
+}
+
+fn writeInner(self: *Writing, schema: *c.ArrowSchema, array: *c.ArrowArray) !void {
+    const batch = try c.importBatch(gpa, schema, array);
+    defer batch.release();
+    if (self.writer == null) self.writer = try .init(gpa, &self.out.writer, batch.fields, .{
+        .pages = .{
+            .codec = @enumFromInt(self.options.codec),
+            .dictionary = self.options.dictionary,
+            .page_rows = self.options.page_rows,
+            .page_bytes = self.options.page_bytes,
+            .dictionary_bytes = self.options.dictionary_bytes,
+        },
+        .row_group_rows = self.options.group_rows,
+        .bloom_filters = self.blooms,
+    });
+    try self.writer.?.write(batch);
+}
+
+export fn writer_finish(self: *Writing, bytes: *[*]const u8, len: *usize) ?[*:0]const u8 {
+    self.writer.?.finish() catch |err| return @errorName(err);
+    bytes.* = self.out.written().ptr;
+    len.* = self.out.written().len;
+    return null;
+}
+
+export fn writer_close(self: *Writing) void {
+    if (self.writer) |*writer| writer.deinit();
+    self.out.deinit();
+    gpa.free(self.blooms);
+    gpa.destroy(self);
+}
