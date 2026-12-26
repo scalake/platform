@@ -280,6 +280,7 @@ const TableReader = struct {
     gpa: Allocator,
     table: *const Table,
     positions: []const usize,
+    check: ?exec.prune.Check,
     /// The next file
     index: usize = 0,
     object: ?storage.Object = null,
@@ -297,7 +298,7 @@ const TableReader = struct {
         self.release();
         while (true) {
             if (self.current == .none and !try self.openNext(ctx)) return null;
-            const found = self.read(max_rows) catch |err| return self.failed(ctx, err);
+            const found = self.read(ctx, max_rows) catch |err| return self.failed(ctx, err);
             const batch = found orelse {
                 self.closeFile();
                 continue;
@@ -309,11 +310,12 @@ const TableReader = struct {
         }
     }
 
-    fn read(self: *TableReader, max_rows: usize) !?*columnar.Batch {
+    fn read(self: *TableReader, ctx: *exec.Context, max_rows: usize) !?*columnar.Batch {
         switch (self.current) {
             .none => unreachable,
             .parquet => |*p| while (true) {
                 if (p.reader == null) {
+                    p.group = nextGroup(ctx, &p.file, p.columns, self.check, p.group);
                     if (p.group == p.file.row_groups.len) return null;
                     p.reader = try p.file.rowGroup(self.gpa, p.group, .{ .columns = p.columns });
                     p.group += 1;
@@ -429,6 +431,30 @@ const TableReader = struct {
     }
 };
 
+/// The first row group from `first` on that may have a row that is wanted
+fn nextGroup(ctx: *exec.Context, file: *const parquet.File, columns: []const usize, check: ?exec.prune.Check, first: usize) usize {
+    const Group = struct {
+        file: *const parquet.File,
+        columns: []const usize,
+        index: usize,
+
+        pub fn facts(g: @This(), column: usize) exec.prune.Facts {
+            const f = g.file.facts(g.index, g.columns[column]);
+            return .{ .rows = f.rows, .nulls = f.nulls, .bounds = f.bounds };
+        }
+    };
+    var i = first;
+    while (i < file.row_groups.len) : (i += 1) {
+        const wanted = if (check) |c| exec.prune.mayBeTrue(c, Group{ .file = file, .columns = columns, .index = i }) else true;
+        if (ctx.pruned) |p| {
+            _ = p.groups.fetchAdd(1, .monotonic);
+            if (!wanted) _ = p.groups_skipped.fetchAdd(1, .monotonic);
+        }
+        if (wanted) break;
+    }
+    return i;
+}
+
 /// Where the columns at `positions` of the table are in a file
 const OpenParquet = struct { file: parquet.File, columns: []usize };
 
@@ -465,6 +491,7 @@ const Pieces = struct {
     gpa: Allocator,
     table: *const Table,
     positions: []const usize,
+    check: ?exec.prune.Check,
     mutex: std.Io.Mutex = .init,
     /// The next row group, and its file
     group: usize = 0,
@@ -489,11 +516,11 @@ const Pieces = struct {
     };
     const Piece = struct { opened: *Opened, index: usize, group: usize };
 
-    fn split(context: *const anyopaque, ctx: *exec.Context, positions: []const usize) exec.Error!exec.Split {
+    fn split(context: *const anyopaque, ctx: *exec.Context, request: exec.Source.Request) exec.Error!exec.Split {
         const t: *const Table = @ptrCast(@alignCast(context));
         const gpa = ctx.allocator();
         const self = try gpa.create(Pieces);
-        self.* = .{ .gpa = gpa, .table = t, .positions = positions };
+        self.* = .{ .gpa = gpa, .table = t, .positions = request.positions, .check = request.check };
         errdefer close(self);
         // Only the number of files is known of more than one
         var orders: u64 = @as(u64, t.list.len) << 32;
@@ -526,6 +553,7 @@ const Pieces = struct {
                 self.current = try self.open(ctx, self.index);
             }
             const o = self.current.?;
+            self.group = nextGroup(ctx, &o.file, o.columns, self.check, self.group);
             if (self.group < o.file.row_groups.len) {
                 defer self.group += 1;
                 _ = o.users.fetchAdd(1, .monotonic);
@@ -616,10 +644,10 @@ fn reasonText(reason: textfile.Reason) []const u8 {
     };
 }
 
-fn open(context: *const anyopaque, ctx: *exec.Context, positions: []const usize) exec.Error!exec.Reader {
+fn open(context: *const anyopaque, ctx: *exec.Context, request: exec.Source.Request) exec.Error!exec.Reader {
     const t: *const Table = @ptrCast(@alignCast(context));
     const self = try ctx.allocator().create(TableReader);
     errdefer ctx.allocator().destroy(self);
-    self.* = .{ .gpa = ctx.allocator(), .table = t, .positions = positions, .columns = try ctx.allocator().alloc(Array, positions.len) };
+    self.* = .{ .gpa = ctx.allocator(), .table = t, .positions = request.positions, .check = request.check, .columns = try ctx.allocator().alloc(Array, request.positions.len) };
     return .{ .context = self, .vtable = &.{ .next = TableReader.nextRows, .close = TableReader.close } };
 }

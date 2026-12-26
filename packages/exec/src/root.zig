@@ -13,6 +13,7 @@ pub const Split = operators.Split;
 pub const Pieces = operators.Pieces;
 pub const Reader = operators.Reader;
 pub const Error = operators.Error;
+pub const prune = @import("prune.zig");
 pub const Spill = @import("spill.zig").Spill;
 
 test {
@@ -25,5 +26,6 @@ test {
     _ = @import("regex.zig");
     _ = @import("spill.zig");
     _ = @import("optimize.zig");
+    _ = prune;
     _ = @import("tests.zig");
 }

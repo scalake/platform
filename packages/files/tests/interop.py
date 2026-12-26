@@ -1,6 +1,6 @@
 """Runs queries on files and compares the rows with DuckDB's.
 
-Parts, all by default: random, tpch, s3, cancel, groups, queries. random-1 and random-2 are the
+Parts, all by default: random, prune, tpch, s3, cancel, groups, queries. random-1 and random-2 are the
 halves of random, for two machines."""
 
 import ctypes
@@ -21,6 +21,7 @@ from pathlib import Path
 import duckdb
 import pyarrow as pa
 import pyarrow.compute  # noqa: F401
+import pyarrow.parquet  # noqa: F401
 
 PACKAGE = Path(__file__).parent.parent
 sys.path.insert(0, str(PACKAGE.parent / "storage/tests"))
@@ -60,6 +61,14 @@ class Session:
 
     def rows(self, text, batch_rows=8192, threads=None):
         return [tuple(row.values()) for batch in self.batches(text, batch_rows, threads=threads) for row in batch.to_pylist()]
+
+    def optimize(self, on):
+        lib.optimize(self.handle, ctypes.c_bool(on))
+
+    def pruned(self):
+        groups, skipped = ctypes.c_uint64(), ctypes.c_uint64()
+        lib.pruned(self.handle, ctypes.byref(groups), ctypes.byref(skipped))
+        return groups.value, skipped.value
 
     def cancel(self):
         lib.cancel(self.handle)
@@ -473,6 +482,154 @@ def join(threads):
     assert not failures, failures
 
 
+# Leaving out row groups
+
+def scattered(rnd, rows):
+    """Columns of many types whose values lie close together in each row group."""
+    def column(kind, make, *, nulls):
+        values, at = [], rnd.randint(-90, 50)
+        mode = rnd.choice(["rising", "steps", "random", "same"])
+        empty_from = rnd.randint(0, rows) if nulls and rnd.random() < 0.3 else rows
+        for i in range(rows):
+            if mode == "rising":
+                at = min(90, at + (rnd.random() < 100 / rows))
+            elif mode == "steps" and rnd.random() < 0.01:
+                at = rnd.randint(-90, 90)
+            elif mode == "random":
+                at = rnd.randint(-90, 90)
+            values.append(None if i >= empty_from or (nulls and rnd.random() < 0.1) else make(at))
+        return pa.array(values, kind)
+
+    from datetime import date, datetime, time as clock, timedelta
+    text = ["", "a", "ab", "b", "é", "zz", "\U0010ffff", "a" * 80, "\x7f", "Z"]
+    special = rnd.random() < 0.5
+    floats = {7: math.nan, 9: math.inf, -9: -math.inf, 0: -0.0} if special else {0: -0.0}
+    moment = lambda n: datetime(1970, 1, 3) + timedelta(hours=n, milliseconds=n)
+    makers = {
+        "i8": (pa.int8(), lambda n: n), "i32": (pa.int32(), lambda n: n * 1000), "i64": (pa.int64(), lambda n: n * 10**12),
+        "u8": (pa.uint8(), lambda n: n + 100), "u32": (pa.uint32(), lambda n: 2**31 + n), "u64": (pa.uint64(), lambda n: 2**63 + n),
+        "f32": (pa.float32(), lambda n: floats.get(n, n / 4)), "f64": (pa.float64(), lambda n: floats.get(n, n / 10)),
+        "d9": (pa.decimal128(9, 2), lambda n: Decimal(n * 7) / 100), "d30": (pa.decimal128(30, 3), lambda n: Decimal(n * 10**15) / 1000),
+        "s": (pa.string(), lambda n: text[n % 10] + (str(n) if n > 40 else "")), "y": (pa.binary(), lambda n: bytes([n + 128, 0])),
+        "day": (pa.date32(), lambda n: date(1970, 1, 1) + timedelta(days=n)), "t": (pa.time64("us"), lambda n: clock(12, (n + 90) % 60, 0, n + 90)),
+        "ms": (pa.timestamp("ms"), moment), "us": (pa.timestamp("us"), moment), "ns": (pa.timestamp("ns"), moment),
+        "tz": (pa.timestamp("us", "UTC"), moment), "b": (pa.bool_(), lambda n: n > 0),
+    }
+    return pa.table({name: column(kind, make, nulls=rnd.random() < 0.7) for name, (kind, make) in makers.items()} | {"id": pa.array(range(rows), pa.int32())})
+
+
+def literal(name, value):
+    if name in ("f32", "f64"):
+        return f"'{value}'::{'float' if name == 'f32' else 'double'}"
+    if name == "y":
+        return "'" + "".join(f"\\x{b:02X}" for b in value) + "'::blob"
+    kinds = {"day": "date", "t": "time", "ms": "timestamp", "us": "timestamp", "ns": "timestamp", "tz": "timestamptz"}
+    if name == "s":
+        return f"'{value}'"
+    return f"{kinds[name]} '{value}'" if name in kinds else str(value).lower()
+
+
+def pruning_condition(rnd, table, depth=0):
+    if depth < 2 and rnd.random() < 0.35:
+        parts = [pruning_condition(rnd, table, depth + 1) for _ in range(rnd.randint(2, 3))]
+        return "(" + rnd.choice([" and ", " or "]).join(parts) + ")"
+    if rnd.random() < 0.15:
+        return f"not ({pruning_condition(rnd, table, depth + 1)})"
+    name = rnd.choice(table.column_names)
+    column = table[name]
+    some = lambda: next((v for v in (column[rnd.randrange(len(column))].as_py() for _ in range(20)) if v is not None), None)
+    kind = rnd.random()
+    values = [some() for _ in range(3)]
+    if kind < 0.12 or None in values:
+        return f"{name} is {rnd.choice(['', 'not '])}null"
+    if name == "b" and kind < 0.6:
+        return name
+    a, b, c = (literal(name, v) for v in values)
+    if kind < 0.25:
+        return f"{name} in ({a}, {b}, {c})"
+    if kind < 0.35:
+        return f"{name} between {a} and {b}"
+    if kind < 0.45 and name in ("i8", "i32", "i64", "u8", "u32", "d9", "f32"):
+        return f"{name}::{rnd.choice(['double', 'bigint', 'decimal(38, 1)'])} {rnd.choice(['=', '<', '>='])} {rnd.randint(-90000, 90000) / rnd.choice([1, 10, 1000])}"
+    if kind < 0.5 and name == "day":
+        return f"day {rnd.choice(['<', '>', '='])} timestamp '1970-01-{rnd.randint(1, 31):02} {rnd.choice(['00', '12'])}:00:00'"
+    op = rnd.choice(["=", "=", "<", "<=", ">", ">=", "<>"])
+    return f"{a} {op} {name}" if rnd.random() < 0.2 else f"{name} {op} {a}"
+
+
+def pruning(seed):
+    rnd, db, ours, counts = random.Random(seed), duck(), Session(), Counter()
+    with tempfile.TemporaryDirectory() as folder:
+        for round in range(4):
+            table = scattered(rnd, rnd.randint(1, 3000))
+            db.register("t", table)
+            path = f"{folder}/{round}.parquet"
+            size = rnd.choice([20, 100, 700])
+            if rnd.random() < 0.7:
+                pa.parquet.write_table(table, path, row_group_size=size, version=rnd.choice(["2.4", "2.6"]), write_page_index=rnd.random() < 0.5,
+                                       store_decimal_as_integer=rnd.random() < 0.5, write_statistics=rnd.random() < 0.9, coerce_timestamps=None)
+            else:
+                # Its own limit is 2,048 rows
+                db.sql(f"copy t to '{path}' (format parquet, row_group_size {size})")
+            for _ in range(100):
+                condition = pruning_condition(rnd, table)
+                try:
+                    expected = sorted(db.sql(f"select id from t where {condition}").fetchall())
+                except duckdb.Error as e:
+                    expected = str(e)
+                query = f"select id from read_parquet('{path}') where {condition}"
+                found = []
+                for on in (True, False):
+                    ours.optimize(on)
+                    try:
+                        found.append(sorted(ours.rows(query)))
+                    except Failed as e:
+                        found.append(str(e))
+                    if on:
+                        groups, skipped = ours.pruned()
+                if isinstance(expected, str) or isinstance(found[1], str):
+                    counts["fails"] += 1
+                    continue
+                assert found[0] == found[1], f"seed {seed}: {query}: {len(found[0])} rows, but {len(found[1])} without skipping"
+                if found[1] != expected:
+                    raise AssertionError(f"seed {seed}: {query}: {len(found[1])} rows, but DuckDB has {len(expected)}")
+                counts["the same"] += 1
+                counts["row groups"] += groups
+                counts["skipped"] += skipped
+                counts["queries that skip"] += skipped > 0
+            db.unregister("t")
+    return counts
+
+
+def planted_bound():
+    """A wrong bound in a file must lead to other rows, or the test sees nothing."""
+    ours, value = Session(), 987654321987
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "x.parquet"
+        pa.parquet.write_table(pa.table({"x": pa.array([1, 2, value])}), path)
+        data = path.read_bytes()
+        cut = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
+        assert value.to_bytes(8, "little") in data[cut:]
+        query = f"select x from '{path}' where x = {value}"
+        assert ours.rows(query) == [(value,)]
+        path.write_bytes(data[:cut] + data[cut:].replace(value.to_bytes(8, "little"), (5).to_bytes(8, "little")))
+        assert ours.rows(query) == [], "the wrong bound was not used"
+        ours.optimize(False)
+        assert ours.rows(query) == [(value,)]
+
+
+def prune_part():
+    from multiprocessing import Pool
+
+    planted_bound()
+    first, counts = int(os.environ.get("SEED", "0")), Counter()
+    with Pool(min(8, os.cpu_count())) as pool:
+        for c in pool.imap_unordered(pruning, range(first, first + 40)):
+            counts += c
+    print("prune:", json.dumps(dict(counts)), flush=True)
+    assert counts["the same"] > 10000 and counts["skipped"] > counts["row groups"] / 5 and counts["fails"] < counts["the same"] / 20, counts
+
+
 def random_part(half):
     from multiprocessing import Pool
 
@@ -488,11 +645,13 @@ def random_part(half):
 
 
 def main():
-    parts = sys.argv[1:] or ["random", "tpch", "s3", "cancel", "groups", "queries", "clickbench"]
-    assert set(parts) <= {"random", "random-1", "random-2", "tpch", "s3", "cancel", "groups", "queries", "clickbench"}, parts
+    parts = sys.argv[1:] or ["random", "prune", "tpch", "s3", "cancel", "groups", "queries", "clickbench"]
+    assert set(parts) <= {"random", "prune", "random-1", "random-2", "tpch", "s3", "cancel", "groups", "queries", "clickbench"}, parts
     for name, half in {"random": None, "random-1": 1, "random-2": 2}.items():
         if name in parts:
             random_part(half)
+    if "prune" in parts:
+        prune_part()
     if "groups" in parts:
         groups()
     if "clickbench" in parts:

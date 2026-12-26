@@ -53,6 +53,7 @@ pub const Crew = struct {
             c.batch_rows = ctx.batch_rows;
             c.cancel = ctx.cancel;
             c.stop = &crew.stop;
+            c.pruned = ctx.pruned;
             c.rows_total = ctx.rows_total orelse &ctx.rows_read;
         }
         return contexts;

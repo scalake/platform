@@ -1,6 +1,8 @@
 const std = @import("std");
 const columnar = @import("columnar");
 const compress = @import("compress");
+const types = @import("types");
+const bounds = @import("bounds.zig");
 const storage = @import("storage");
 const assemble = @import("assemble.zig");
 const column = @import("column.zig");
@@ -26,6 +28,8 @@ pub const File = struct {
     columns: []const schema.Column,
     row_groups: []const format.RowGroup,
     rows: u64,
+    /// For each leaf whether its bounds have the order of its type
+    ordered: []const bool,
     /// The stated size of a column leaves out a dictionary page's header
     sizes_too_small: bool,
 
@@ -76,11 +80,53 @@ pub const File = struct {
             if (group.columns.len != leaves) return error.Corrupt;
             rows = std.math.add(u64, rows, std.math.cast(u64, group.num_rows) orelse return error.Corrupt) catch return error.Corrupt;
         }
-        return .{ .object = object, .arena = arena_state, .columns = columns, .row_groups = meta.row_groups, .rows = rows, .sizes_too_small = isOldParquetMr(meta.created_by orelse "") };
+        const ordered = try arena.alloc(bool, leaves);
+        for (ordered, 0..) |*o, i| o.* = if (meta.column_orders) |all| all.len == leaves and all[i].type_order != null else false;
+        return .{ .object = object, .arena = arena_state, .ordered = ordered, .columns = columns, .row_groups = meta.row_groups, .rows = rows, .sizes_too_small = isOldParquetMr(meta.created_by orelse "") };
     }
 
     pub fn deinit(self: *File) void {
         self.arena.deinit();
+    }
+
+    /// What the file says about the values of a column in a row group
+    pub const Facts = struct {
+        rows: u64,
+        nulls: ?u64 = null,
+        /// None is smaller than the first or larger than the second. NaN is the
+        /// largest number, and the second one unless there is none for sure.
+        bounds: ?[2]types.Value = null,
+    };
+
+    /// Lists and structs have none.
+    pub fn facts(self: *const File, group: usize, index: usize) Facts {
+        const g = self.row_groups[group];
+        var out: Facts = .{ .rows = @intCast(g.num_rows) };
+        const from = self.columns[index];
+        const node = from.node catch return out;
+        if (from.leaves.len != 1) return out;
+        const leaf = from.leaves[0];
+        if (leaf.max_rep > 0 or leaf.max_def > 1 or !node.type.eql(leaf.type)) return out;
+        const meta = g.columns[from.first_leaf].meta_data orelse return out;
+        if (meta.type != leaf.physical) return out;
+        const s = meta.statistics orelse return out;
+        if (s.null_count) |n| if (n >= 0 and n <= g.num_rows) {
+            out.nulls = @intCast(n);
+        };
+        if (!self.ordered[from.first_leaf]) return out;
+        const low = bounds.decode(leaf, s.min_value orelse return out, .min) orelse return out;
+        var high = bounds.decode(leaf, s.max_value orelse return out, .max) orelse return out;
+        const wrong = switch (low) {
+            .float => |v| v > high.float,
+            .bytes => |v| std.mem.order(u8, v, high.bytes) == .gt,
+            .boolean => |v| v and !high.boolean,
+            inline .int, .date, .micros => |v, tag| v > @field(high, @tagName(tag)),
+            else => true,
+        };
+        if (wrong) return out;
+        if (low == .float and s.nan_count != @as(?i64, 0)) high = .{ .float = std.math.nan(f64) };
+        out.bounds = .{ low, high };
+        return out;
     }
 
     pub const Options = struct {

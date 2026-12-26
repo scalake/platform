@@ -153,6 +153,9 @@ pub const Node = union(enum) {
         /// Where each of them is in the table
         positions: []const usize,
         source: ?*const anyopaque,
+        /// Only rows that meet all of them are of use. The filter above still asks
+        /// them, so the source may give others too.
+        conditions: []const Expr = &.{},
     };
 };
 

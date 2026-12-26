@@ -16,6 +16,7 @@ const rewrite = @import("rewrite.zig");
 const aggregates = @import("aggregates.zig");
 const sets = @import("sets.zig");
 const shared = @import("shared.zig");
+const prune = @import("prune.zig");
 const spills = @import("spill.zig");
 const sort = @import("sort.zig");
 const unnest = @import("unnest.zig");
@@ -65,6 +66,8 @@ pub const Context = struct {
     stop: ?*const Stop = null,
     /// `rows_read` of the query
     rows_total: ?*std.atomic.Value(u64) = null,
+    /// Counts what scans read and leave out, if someone wants to know
+    pruned: ?*Pruned = null,
     /// Of the rows that were read last
     order: u64 = 0,
     /// While operators are built: the rows of each `with` around them
@@ -184,12 +187,30 @@ pub const Stop = struct {
 };
 
 /// Where the rows of a table come from. `Table.source` points to one.
+/// Pieces of files, as row groups, that scans came to
+pub const Pruned = struct {
+    groups: std.atomic.Value(u64) = .init(0),
+    groups_skipped: std.atomic.Value(u64) = .init(0),
+};
+
 pub const Source = struct {
     context: *const anyopaque,
     /// The reader gives the columns at these positions of the table, in this order.
-    open: *const fn (context: *const anyopaque, ctx: *Context, positions: []const usize) Error!Reader,
+    open: *const fn (context: *const anyopaque, ctx: *Context, request: Request) Error!Reader,
     /// Null if the rows can only be read by one thread, or are too few
-    split: ?*const fn (context: *const anyopaque, ctx: *Context, positions: []const usize) Error!Split = null,
+    split: ?*const fn (context: *const anyopaque, ctx: *Context, request: Request) Error!Split = null,
+
+    /// Lives as long as the query
+    pub const Request = struct {
+        positions: []const usize,
+        /// Rows that cannot meet it need not be given. Its columns are those of
+        /// `positions`, in that order.
+        check: ?prune.Check = null,
+    };
+
+    fn request(arena: Allocator, s: Node.Scan) Error!Request {
+        return .{ .positions = s.positions, .check = try prune.checkOf(arena, s.columns, s.conditions) };
+    }
 };
 
 /// Readers for several threads that share the pieces of a table
@@ -459,7 +480,7 @@ fn split(b: *crews.Builder, node: *const Node) Error!crews.Pipe {
         .scan => |s| {
             const source: *const Source = @ptrCast(@alignCast(s.source.?));
             const pieces = try arena.create(Split);
-            pieces.* = try source.split.?(source.context, ctx, s.positions);
+            pieces.* = try source.split.?(source.context, ctx, try Source.request(arena, s));
             {
                 errdefer pieces.vtable.close(pieces.context);
                 try b.commons.append(arena, .{ .context = pieces.context, .close = pieces.vtable.close });
@@ -727,7 +748,7 @@ fn buildOne(ctx: *Context, arena: Allocator, node: *const Node, keep: ?usize) Er
                 return ctx.fail(.{ .start = 0, .end = 0 }, "the table {s} has no rows to read", .{s.table})));
             const self = try arena.create(Scan);
             const ids = try idsOf(arena, s.columns);
-            self.* = .{ .base = .init(ctx), .reader = try source.open(source.context, ctx, s.positions) };
+            self.* = .{ .base = .init(ctx), .reader = try source.open(source.context, ctx, try Source.request(arena, s)) };
             return .of(Scan, self, ids);
         },
         .filter => |f| {
@@ -994,7 +1015,7 @@ const Numbers = struct {
     fn source(self: *Numbers) Source {
         return .{ .context = self, .open = open };
     }
-    fn open(context: *const anyopaque, _: *Context, _: []const usize) Error!Reader {
+    fn open(context: *const anyopaque, _: *Context, _: Source.Request) Error!Reader {
         const self: *Numbers = @ptrCast(@alignCast(@constCast(context)));
         self.opened += 1;
         return .{ .context = self, .vtable = &.{ .next = next, .close = close } };

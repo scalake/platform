@@ -19,6 +19,8 @@ const Session = struct {
     context: exec.Context = undefined,
     columns: []const plan.logical.Column = &.{},
     query: ?exec.Query = null,
+    pruned: exec.operators.Pruned = .{},
+    optimize: bool = true,
 };
 
 /// `settings` has lines of NAME=value.
@@ -42,6 +44,9 @@ export fn start(s: *Session, text: [*:0]const u8, batch_rows: usize, memory_limi
     s.context = .init(gpa);
     s.context.batch_rows = batch_rows;
     s.context.cancel = &s.cancel;
+    s.pruned = .{};
+    s.context.pruned = &s.pruned;
+    s.context.optimize = s.optimize;
     s.context.threads = threads;
     s.context.io = s.threaded.io();
     if (memory_limit > 0) s.context.memory_limit = memory_limit;
@@ -84,6 +89,17 @@ export fn next(s: *Session, schema: *c.ArrowSchema, array: *c.ArrowArray) ?[*:0]
     defer batch.release();
     c.exportBatch(batch, schema, array) catch |err| return message(s, err);
     return null;
+}
+
+/// Whether the next queries are rewritten. Without it scans read everything.
+export fn optimize(s: *Session, on: bool) void {
+    s.optimize = on;
+}
+
+/// Row groups that the last query came to, and those of them it skipped
+export fn pruned(s: *Session, groups: *u64, skipped: *u64) void {
+    groups.* = s.pruned.groups.load(.monotonic);
+    skipped.* = s.pruned.groups_skipped.load(.monotonic);
 }
 
 /// From any thread

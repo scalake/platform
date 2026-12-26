@@ -40,7 +40,7 @@ jobs:
           - { package: files, parts: random-2 }
           - { package: files, parts: tpch s3 cancel }
           - { package: files, parts: groups clickbench }
-          - { package: files, parts: queries }
+          - { package: files, parts: queries prune }
           - { package: markdown }
           - { package: parquet, parts: read write }
           - { package: parquet, parts: sizes }

@@ -104,7 +104,8 @@ const Kept = struct {
     const Reading = struct { batch: *columnar.Batch, positions: []const usize, columns: []Array, at: usize = 0, end: usize, order: u64 = 0, pieces: ?*exec.Pieces = null, gpa: Allocator };
     const Parts = struct { batch: *columnar.Batch, positions: []const usize, pieces: exec.Pieces };
 
-    fn split(context: *const anyopaque, ctx: *exec.Context, positions: []const usize) exec.Error!exec.Split {
+    fn split(context: *const anyopaque, ctx: *exec.Context, request: exec.Source.Request) exec.Error!exec.Split {
+        const positions = request.positions;
         const self: *const Kept = @ptrCast(@alignCast(context));
         const parts = try gpa.create(Parts);
         parts.* = .{ .batch = self.batch, .positions = positions, .pieces = .{ .rows = self.batch.length, .size = ctx.batch_rows } };
@@ -121,7 +122,8 @@ const Kept = struct {
         gpa.destroy(@as(*Parts, @ptrCast(@alignCast(context))));
     }
 
-    fn open(context: *const anyopaque, ctx: *exec.Context, positions: []const usize) exec.Error!exec.Reader {
+    fn open(context: *const anyopaque, ctx: *exec.Context, request: exec.Source.Request) exec.Error!exec.Reader {
+        const positions = request.positions;
         const self: *const Kept = @ptrCast(@alignCast(context));
         const r = try gpa.create(Reading);
         errdefer gpa.destroy(r);

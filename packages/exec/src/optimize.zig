@@ -479,6 +479,18 @@ const Optimizer = struct {
         return out.items;
     }
 
+    /// Tells a scan what the filters right above it ask, so that it can leave out
+    /// what no row of can meet.
+    fn told(o: *Optimizer, n: *const Node, condition: Expr) Error!*const Node {
+        var out = n.*;
+        switch (out) {
+            .filter => |*f| f.input = try o.told(f.input, condition),
+            .scan => |*s| s.conditions = try std.mem.concat(o.arena, Expr, &.{ s.conditions, &.{condition} }),
+            else => return n,
+        }
+        return o.node(out);
+    }
+
     /// The columns of the result may be more than `given`.
     fn pruned(o: *Optimizer, n: *const Node, given: Needed) Error!*const Node {
         var needed = try given.clone(o.arena);
@@ -507,7 +519,7 @@ const Optimizer = struct {
             },
             .filter => |*f| {
                 try o.also(&needed, &.{f.predicate});
-                f.input = try o.pruned(f.input, needed);
+                f.input = try o.told(try o.pruned(f.input, needed), f.predicate);
             },
             .project => |*p| {
                 var items: std.ArrayList(Named) = .empty;

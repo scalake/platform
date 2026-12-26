@@ -16,7 +16,8 @@ const Range = struct {
     count: u64,
     source: operators.Source = undefined,
 
-    fn open(context: *const anyopaque, ctx: *Context, positions: []const usize) Error!operators.Reader {
+    fn open(context: *const anyopaque, ctx: *Context, request: operators.Source.Request) Error!operators.Reader {
+        const positions = request.positions;
         const self = try ctx.allocator().create(Numbers);
         self.* = .{ .range = @as(*const Range, @ptrCast(@alignCast(context))).*, .arena = .init(ctx.allocator()), .width = positions.len, .end = self.range.count };
         return .{ .context = self, .vtable = &.{ .next = Numbers.next, .close = Numbers.close } };
@@ -71,7 +72,8 @@ const Parts = struct {
     gpa: Allocator,
     pieces: operators.Pieces,
 
-    fn split(context: *const anyopaque, ctx: *Context, positions: []const usize) Error!operators.Split {
+    fn split(context: *const anyopaque, ctx: *Context, request: operators.Source.Request) Error!operators.Split {
+        const positions = request.positions;
         const range: *const Range = @ptrCast(@alignCast(context));
         const self = try ctx.allocator().create(Parts);
         self.* = .{ .range = range.*, .width = positions.len, .gpa = ctx.allocator(), .pieces = .{ .rows = range.count, .size = @as(u64, ctx.batch_rows) *| 8 } };

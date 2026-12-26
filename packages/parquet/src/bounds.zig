@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const columnar = @import("columnar");
+const types = @import("types");
 const format = @import("format.zig");
 const Leaf = @import("schema.zig").Leaf;
 const Allocator = std.mem.Allocator;
@@ -109,6 +110,97 @@ pub const Bounds = struct {
         }
     }
 };
+
+/// The value of a bound in a file, as the column would give it. Of one that was
+/// cut the nearest value on the safe side. Null if it says nothing.
+pub fn decode(leaf: Leaf, bytes: []const u8, side: enum { min, max }) ?types.Value {
+    const number: ?i128 = switch (leaf.physical) {
+        .boolean => if (bytes.len == 1) bytes[0] else return null,
+        .int32 => if (bytes.len == 4) std.mem.readInt(i32, bytes[0..4], .little) else return null,
+        .int64 => if (bytes.len == 8) std.mem.readInt(i64, bytes[0..8], .little) else return null,
+        else => null,
+    };
+    switch (leaf.type) {
+        .boolean => return .{ .boolean = (number orelse return null) != 0 },
+        .string, .binary => return if (number == null) .{ .bytes = bytes } else null,
+        .float32 => {
+            if (leaf.physical != .float or bytes.len != 4) return null;
+            return floatOf(@as(f32, @bitCast(std.mem.readInt(u32, bytes[0..4], .little))));
+        },
+        .float64 => {
+            if (leaf.physical != .double or bytes.len != 8) return null;
+            return floatOf(@bitCast(std.mem.readInt(u64, bytes[0..8], .little)));
+        },
+        .date => return .{ .date = std.math.cast(i32, number orelse return null) orelse return null },
+        .time, .timestamp, .timestamp_tz => {
+            const n = number orelse return null;
+            const micros = switch (leaf.unit) {
+                .millis => n * 1000,
+                .micros => n,
+                .nanos => if (side == .min) @divFloor(n, 1000) else -@divFloor(-n, 1000),
+            };
+            return .{ .micros = std.math.cast(i64, micros) orelse return null };
+        },
+        .decimal => |d| {
+            const digits = number orelse big: {
+                if (leaf.physical != .byte_array and leaf.physical != .fixed_len_byte_array) return null;
+                if (bytes.len == 0 or bytes.len > 16) return null;
+                var n: i128 = if (bytes[0] >> 7 == 1) -1 else 0;
+                for (bytes) |b| n = n << 8 | b;
+                break :big n;
+            };
+            return .{ .int = types.decimal.fit(digits, d.precision) orelse return null };
+        },
+        else => {
+            const range = leaf.type.integerRange() orelse return null;
+            var n = number orelse return null;
+            if (leaf.type == .uint32) n = @as(u32, @bitCast(std.math.cast(i32, n) orelse return null));
+            if (leaf.type == .uint64) n = @as(u64, @bitCast(@as(i64, @intCast(n))));
+            return if (n < range.min or n > range.max) null else .{ .int = n };
+        },
+    }
+}
+
+fn floatOf(v: f64) ?types.Value {
+    return if (std.math.isNan(v)) null else .{ .float = v };
+}
+
+test decode {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const base: Leaf = .{ .physical = .int32, .length = 0, .type = .int32, .unit = .micros, .max_def = 0, .max_rep = 0 };
+    // What the writer writes comes back
+    for ([_]struct { format.Type, usize, columnar.DataType, i128, types.Value }{
+        .{ .int32, 0, .int8, -5, .{ .int = -5 } },
+        .{ .int32, 0, .uint32, 4_000_000_000, .{ .int = 4_000_000_000 } },
+        .{ .int64, 0, .uint64, std.math.maxInt(u64), .{ .int = std.math.maxInt(u64) } },
+        .{ .int32, 0, .date, -1, .{ .date = -1 } },
+        .{ .int64, 0, .timestamp, -7, .{ .micros = -7 } },
+        .{ .fixed_len_byte_array, 9, .{ .decimal = .{ .precision = 20, .scale = 2 } }, -12345678901234567890, .{ .int = -12345678901234567890 } },
+        .{ .boolean, 0, .boolean, 1, .{ .boolean = true } },
+    }) |case| {
+        var leaf = base;
+        leaf.physical, leaf.length, leaf.type, const n, const value = case;
+        var bounds: Bounds = .{};
+        bounds.addInt(n, n);
+        const encoded = (try bounds.encode(arena, leaf)).?;
+        try std.testing.expect(value.eql(decode(leaf, encoded.min, .min).?));
+        try std.testing.expect(value.eql(decode(leaf, encoded.max, .max).?));
+    }
+    var nanos = base;
+    nanos.physical, nanos.type, nanos.unit = .{ .int64, .timestamp, .nanos };
+    const odd = std.mem.asBytes(&@as(i64, -1500));
+    try std.testing.expectEqual(-2, decode(nanos, odd, .min).?.micros);
+    try std.testing.expectEqual(-1, decode(nanos, odd, .max).?.micros);
+    // Wrong lengths, NaN, and what has no order
+    try std.testing.expectEqual(null, decode(base, "abc", .min));
+    var other = base;
+    other.physical, other.type = .{ .float, .float32 };
+    try std.testing.expectEqual(null, decode(other, std.mem.asBytes(&std.math.nan(f32)), .min));
+    other.physical, other.type = .{ .int96, .timestamp };
+    try std.testing.expectEqual(null, decode(other, &@as([12]u8, @splat(0)), .min));
+}
 
 fn bytesOf(arena: Allocator, v: anytype) Allocator.Error![]const u8 {
     return arena.dupe(u8, std.mem.asBytes(&v));
