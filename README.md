@@ -43,12 +43,12 @@ These parts work today:
 - Keep files on a local disk or in S3 storage, tested with MinIO.
 - Parse SQL, and point at the mistakes in it.
 - Plan a query: find its tables and columns, and the type of every result.
-- Calculate expressions on columns, with more than 100 SQL functions and operators.
+- Calculate expressions on columns, with more than 100 SQL functions and operators, and regular expressions as in RE2.
 - Group and summarize rows with DISTINCT, FILTER, GROUPING SETS, ROLLUP and CUBE, within a memory limit.
 - Join tables: INNER, LEFT, RIGHT, FULL, CROSS, SEMI and ANTI.
 - Sort rows by any type, and combine queries with UNION, INTERSECT and EXCEPT.
 - Use subqueries, WITH RECURSIVE, and window functions with every kind of frame.
-- Query Parquet, CSV, JSON and Markdown files with SQL, in a folder or in S3. All 22 TPC-H queries return the reference answers.
+- Query Parquet, CSV, JSON and Markdown files with SQL, in a folder or in S3. All 22 TPC-H queries return the reference answers, and all 43 ClickBench queries give the rows of DuckDB.
 - Hand data to other tools in the [Arrow](https://arrow.apache.org/) layout.
 
 ## Web console

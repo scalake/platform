@@ -31,6 +31,16 @@ pub const File = struct {
 
     /// Reads the footer. `object` must stay open as long as the file is used.
     pub fn open(gpa: Allocator, object: storage.Object) Error!File {
+        return openAs(gpa, object, .{});
+    }
+
+    pub const OpenOptions = struct {
+        /// Bytes of which the file does not say what they are become text. Some
+        /// old programs write text so.
+        binary_as_string: bool = false,
+    };
+
+    pub fn openAs(gpa: Allocator, object: storage.Object, options: OpenOptions) Error!File {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -55,7 +65,11 @@ pub const File = struct {
 
         var r: thrift.Reader = .{ .rest = footer };
         const meta = try r.read(arena, format.FileMetaData);
-        const columns = try schema.columns(arena, meta.schema);
+        const elements = try arena.dupe(format.SchemaElement, meta.schema);
+        if (options.binary_as_string) for (elements) |*e| {
+            if (e.type == .byte_array and e.logical_type == null and e.converted_type == null) e.converted_type = .utf8;
+        };
+        const columns = try schema.columns(arena, elements);
         const leaves = if (columns.len == 0) 0 else columns[columns.len - 1].first_leaf + columns[columns.len - 1].leaf_count;
         var rows: u64 = 0;
         for (meta.row_groups) |group| {

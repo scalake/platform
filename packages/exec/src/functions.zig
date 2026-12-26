@@ -10,6 +10,7 @@ const dates = @import("dates.zig");
 const eval = @import("eval.zig");
 const kernels = @import("kernels.zig");
 const text = @import("like.zig");
+const regex = @import("regex.zig");
 const Array = columnar.Array;
 const DataType = types.DataType;
 const Datum = eval.Datum;
@@ -111,6 +112,7 @@ const handlers: std.StaticStringMap(Handler) = .initComptime(.{
     .{ "least", extreme(.lt) },
     .{ "length", &length_ },
     .{ "octet_length", rows(byteLength) },
+    .{ "strlen", rows(byteLength) },
     .{ "lower", rows(lower) },
     .{ "upper", rows(upper) },
     .{ "reverse", rows(reverse) },
@@ -135,6 +137,11 @@ const handlers: std.StaticStringMap(Handler) = .initComptime(.{
     .{ "ascii", rows(ascii) },
     .{ "chr", rows(character) },
     .{ "md5", rows(md5) },
+    .{ "regexp_matches", rows(regexMatches) },
+    .{ "regexp_full_match", rows(regexFullMatch) },
+    .{ "similar_to", rows(similarTo) },
+    .{ "regexp_extract", rows(regexExtract) },
+    .{ "regexp_replace", rows(regexReplace) },
     .{ "year", dates.part(.year) },
     .{ "quarter", dates.part(.quarter) },
     .{ "month", dates.part(.month) },
@@ -152,6 +159,7 @@ const handlers: std.StaticStringMap(Handler) = .initComptime(.{
     .{ "date_trunc", rows(dates.truncate) },
     .{ "date_diff", rows(dates.difference) },
     .{ "make_date", rows(dates.make) },
+    .{ "epoch_ms", rows(dates.epochMilliseconds) },
     .{ "last_day", rows(dates.lastDay) },
     .{ "strftime", rows(dates.format) },
     .{ "strptime", rows(dates.parse) },
@@ -661,6 +669,132 @@ fn ilike(ev: *Evaluator, value: []const u8, pattern: []const u8, escape: ?[]cons
     const end = ev.more_text.items.len;
     try text.changeCase(ev.arena, &ev.more_text, escape orelse "", .lower);
     return text.like(ev.text.items, ev.more_text.items[0..end], ev.more_text.items[end..]);
+}
+
+pub const Pattern = struct {
+    text: []const u8 = "",
+    options: []const u8 = "",
+    compiled: ?regex.Regex = null,
+    global: bool = false,
+    matcher: ?regex.Matcher = null,
+};
+
+/// Gets `Evaluator.regex` ready for a pattern
+fn usePattern(ev: *Evaluator, pattern: []const u8, options: ?[]const u8, can_be_global: bool) RowError!*Pattern {
+    const p = &ev.regex;
+    const letters = options orelse "";
+    if (p.matcher == null) p.matcher = .{ .gpa = ev.arena };
+    if (p.compiled != null and std.mem.eql(u8, p.text, pattern) and std.mem.eql(u8, p.options, letters)) return p;
+    p.compiled = null;
+    p.global = false;
+    var o: regex.Options = .{};
+    var is_literal = false;
+    for (letters) |c| switch (c) {
+        'c' => o.ignore_case = false,
+        'i' => o.ignore_case = true,
+        'l' => is_literal = true,
+        'm', 'n', 'p' => o.dot_newline = false,
+        's' => o.dot_newline = true,
+        ' ', '\t', '\n' => {},
+        'g' => if (can_be_global) {
+            p.global = true;
+        } else return wrong(ev, "the option g is only for regexp_replace", .{}),
+        else => return wrong(ev, "there is no option {c} for a regular expression", .{c}),
+    };
+    p.text = try ev.arena.dupe(u8, pattern);
+    p.options = try ev.arena.dupe(u8, letters);
+    var source = p.text;
+    if (is_literal) {
+        // Every character that could mean something is escaped
+        var out: std.ArrayList(u8) = .empty;
+        for (pattern) |c| {
+            if (c < 128 and !std.ascii.isAlphanumeric(c) and c != '_') try out.append(ev.arena, '\\');
+            try out.append(ev.arena, c);
+        }
+        source = out.items;
+    }
+    var message: []const u8 = "";
+    p.compiled = regex.Regex.compile(ev.arena, source, o, &message) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => return wrong(ev, "the regular expression '{s}' cannot be used: {s}", .{ pattern, message }),
+    };
+    return p;
+}
+
+fn findPattern(ev: *Evaluator, p: *Pattern, value: []const u8, from: usize, whole: bool, slots: []regex.Slot) RowError!bool {
+    return p.matcher.?.match(&p.compiled.?, value, from, whole, slots) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooLong => wrong(ev, "a text of {d} bytes is too long for this regular expression", .{value.len}),
+    };
+}
+
+fn regexMatches(ev: *Evaluator, value: []const u8, pattern: []const u8, options: ?[]const u8) RowError!bool {
+    return findPattern(ev, try usePattern(ev, pattern, options, false), value, 0, false, &.{});
+}
+fn regexFullMatch(ev: *Evaluator, value: []const u8, pattern: []const u8, options: ?[]const u8) RowError!bool {
+    return findPattern(ev, try usePattern(ev, pattern, options, false), value, 0, true, &.{});
+}
+fn similarTo(ev: *Evaluator, value: []const u8, pattern: []const u8) RowError!bool {
+    return regexFullMatch(ev, value, pattern, null);
+}
+
+/// Empty without a match
+fn regexExtract(ev: *Evaluator, value: []const u8, pattern: []const u8, group: ?i64, options: ?[]const u8) RowError![]const u8 {
+    const p = try usePattern(ev, pattern, options, false);
+    const g = group orelse 0;
+    if (g < 0 or g > 9) return wrong(ev, "the group must be from 0 to 9", .{});
+    if (g >= p.compiled.?.groups) return "";
+    var slots: [20]regex.Slot = undefined;
+    const at: usize = @intCast(2 * g);
+    if (!try findPattern(ev, p, value, 0, false, slots[0 .. at + 2]) or slots[at] == regex.unset) return "";
+    return value[slots[at]..slots[at + 1]];
+}
+
+/// The first match, or all with the option g. In `with`, \\1 is a group.
+fn regexReplace(ev: *Evaluator, value: []const u8, pattern: []const u8, with: []const u8, options: ?[]const u8) RowError![]const u8 {
+    const p = try usePattern(ev, pattern, options, true);
+    var highest: usize = 0;
+    var i: usize = 0;
+    while (i < with.len) : (i += 1) if (with[i] == '\\') {
+        i += 1;
+        if (i < with.len and with[i] == '\\') continue;
+        if (i == with.len or !std.ascii.isDigit(with[i])) return wrong(ev, "in '{s}' a \\ needs a digit or a second \\ behind it", .{with});
+        highest = @max(highest, with[i] - '0');
+    };
+    if (highest >= p.compiled.?.groups) return wrong(ev, "'{s}' asks for group {d}, and the regular expression has {d}", .{ with, highest, p.compiled.?.groups - 1 });
+
+    var slots: [20]regex.Slot = undefined;
+    var at: usize = 0;
+    var end_before: ?usize = null;
+    while (at <= value.len and try findPattern(ev, p, value, at, false, slots[0 .. 2 * highest + 2])) {
+        try ev.text.appendSlice(ev.arena, value[at..slots[0]]);
+        if (slots[0] == slots[1] and end_before != null and end_before.? == slots[0]) {
+            // Not a second time at the end of the last match
+            at = slots[0];
+            if (at == value.len) break;
+            const n = text.step(value[at..]);
+            try ev.text.appendSlice(ev.arena, value[at..][0..n]);
+            at += n;
+            continue;
+        }
+        i = 0;
+        while (i < with.len) : (i += 1) {
+            if (with[i] == '\\') {
+                i += 1;
+                if (with[i] != '\\') {
+                    const g = 2 * @as(usize, with[i] - '0');
+                    if (slots[g] != regex.unset) try ev.text.appendSlice(ev.arena, value[slots[g]..slots[g + 1]]);
+                    continue;
+                }
+            }
+            try ev.text.append(ev.arena, with[i]);
+        }
+        at = slots[1];
+        end_before = at;
+        if (!p.global) break;
+    }
+    if (at < value.len) try ev.text.appendSlice(ev.arena, value[at..]);
+    return ev.text.items;
 }
 
 fn checkEscape(ev: *Evaluator, pattern: []const u8, escape: []const u8) RowError!void {

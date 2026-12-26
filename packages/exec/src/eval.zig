@@ -81,6 +81,8 @@ pub const Evaluator = struct {
     /// Room for functions to write their text in
     text: std.ArrayList(u8) = .empty,
     more_text: std.ArrayList(u8) = .empty,
+    /// The last regular expression. Most columns have only one.
+    regex: functions.Pattern = .{},
 
     /// One value for each row
     pub fn evaluate(ev: *Evaluator, e: Expr, input: *Input) Error!Array {

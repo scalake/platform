@@ -855,6 +855,91 @@ def windows_run(seed):
     return on_one_table(seed, 6000, [0, 20, 150, 400], window_text)
 
 
+# Regular expressions
+
+LETTERS = ["a", "b", "c", "A", "B", "0", "7", "_", " ", "-", ".", "\n", "é", "É", "日", "ß", "k", "K", "\u212a", "s", "\u017f", "i", "\u0131", "Σ", "ς"]
+
+
+def pattern_text(r, depth=0):
+    def one():
+        kind = r.randrange(12 if depth < 3 else 8)
+        if kind < 4:
+            return r.choice([c for c in LETTERS if c not in ".-"])
+        if kind == 4:
+            return r.choice([".", "\\d", "\\D", "\\w", "\\W", "\\s", "\\S", "\\.", "\\-", "\\x41", "\\x{e9}", "\\n", "\\101", "\\Qa.\\E"])
+        if kind == 5:
+            return r.choice(["^", "$", "\\b", "\\B", "\\A", "\\z"])
+        if kind < 8:
+            items = []
+            for _ in range(r.randint(1, 3)):
+                a, b = sorted(r.choices([c for c in LETTERS if c not in "-\n "], k=2))
+                items.append(r.choice([a, a, f"{a}-{b}", "\\d", "\\W", "\\s", "[:alpha:]", "[:^digit:]", "[:punct:]", "-", "\\-", "\\n"]))
+            return "[" + r.choice(["", "", "^"]) + "".join(items) + "]"
+        inside = pattern_text(r, depth + 1)
+        return r.choice(["(", "(", "(?:", "(?i:", "(?s:", "(?U:", "(?m:", "(?i)(", f"(?P<n{r.randrange(10**6)}>"]) + inside + ")"
+
+    def repeated():
+        x = one()
+        if r.random() < 0.35:
+            x += r.choice(["*", "+", "?", "*?", "+?", "??", "{2}", "{1,3}", "{0,2}?", "{2,}", "{0}", "{,2}", "{x"])
+        return x
+
+    parts = ["".join(repeated() for _ in range(r.randint(0 if depth else 1, 4))) for _ in range(r.choice([1, 1, 1, 2, 3]))]
+    text = "|".join(parts)
+    if depth == 0 and r.random() < 0.1:
+        # Mostly wrong
+        i = r.randint(0, len(text))
+        text = text[:i] + r.choice(list("()[]{}*+?\\|^-") + ["(?", "(?i", "\\1", "\\8", "[[:x:]]", "{3,1}", "(?-i)", "(?i-s:"]) + text[i:]
+    return text
+
+
+def regex_run(seed):
+    r = random.Random(8000 + seed)
+    texts = ["", None] + ["".join(r.choices(LETTERS, k=r.randint(1, 12))) for _ in range(60)]
+    ascii_only = [s is not None and s.isascii() for s in texts]
+    t = pa.table({"s": pa.array(texts, pa.string_view()), "a": pa.array(ascii_only)})
+    connection = duckdb.connect()
+    connection.execute("SET threads = 1")
+    connection.register("t", pa.table({"s": pa.array(texts, pa.string()), "a": pa.array(ascii_only)}))
+    # With it, a(?i:) finds nothing in "a"
+    connection.execute("PRAGMA disable_optimizer")
+    session = Session("CREATE TABLE t (s VARCHAR, a BOOLEAN);", {"t": t})
+    counts, failures = Counter(), []
+    for i in range(2500):
+        quoted = lambda s: "'" + s.replace("'", "''") + "'"
+        pattern = quoted(pattern_text(r))
+        options = r.choice(["", "i", "s", "c", "is", "m"])
+        with_ = quoted("".join(r.choices(["x", "\\0", "\\1", "\\2", "\\\\", "é"], [4, 4, 2, 1, 1, 1], k=r.randint(0, 3))))
+        text = r.choice(
+            [
+                f"SELECT regexp_matches(s, {pattern}, '{options}'), regexp_full_match(s, {pattern}, '{options}') FROM t",
+                f"SELECT regexp_extract(s, {pattern}, {r.choice([0, 0, 1, 2, 3])}, '{options}') FROM t",
+                f"SELECT regexp_replace(s, {pattern}, {with_}, '{options}{r.choice(['', 'g', 'g'])}') FROM t",
+                f"SELECT s SIMILAR TO {pattern}, s ~ {pattern} FROM t",
+            ]
+        )
+        # RE2 finds \\B in the middle of a character. DuckDB then breaks off, or worse
+        if "\\B" in text:
+            text += " WHERE a"
+        mine = session.run(text)
+        try:
+            expected = [c.to_pylist() for c in connection.sql(text).to_arrow_table().columns]
+        except duckdb.Error as e:
+            expected = str(e).split("\n")[0]
+        found = mine if isinstance(mine, str) else [c.to_pylist() for c in mine.columns]
+        if isinstance(found, str) and isinstance(expected, str):
+            counts["both refuse"] += 1
+        elif found == expected:
+            counts["the same"] += 1
+        elif isinstance(found, str) and "nothing comes before" in found and re.search(r"\(\?-?i\)[*+?{]", text):
+            counts["we refuse to repeat flags"] += 1
+        else:
+            counts["different"] += 1
+            bad = [(a, b) for a, b in zip(found, expected) for a, b in zip(a, b) if a != b] if isinstance(found, list) and isinstance(expected, list) else (found if isinstance(found, str) else "rows", expected if isinstance(expected, str) else "rows")
+            failures.append((repr(text), str(bad[:2])))
+    return counts, failures
+
+
 # Random joins
 
 
@@ -963,7 +1048,7 @@ SEED = int(os.environ.get("SEED", 0))
 
 
 def main():
-    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2", "selects", "subqueries", "windows"]
+    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2", "selects", "subqueries", "windows", "regex"]
     failed = check_values() if "values" in parts else 0
     with Pool() as pool:
         for name in parts:
@@ -972,7 +1057,7 @@ def main():
             if name in SUITES:
                 results = pool.imap_unordered(logic_file, corpus(name))
             else:
-                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "windows": windows_run}[name], range(SEED, SEED + 12))
+                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "windows": windows_run, "regex": regex_run}[name], range(SEED, SEED + 12))
             counts, shown = Counter(), 0
             for count, failures in results:
                 counts += count

@@ -332,11 +332,21 @@ pub fn difference(ev: *Evaluator, name: []const u8, a: i64, b: i64) RowError!i64
     return numberOf(unit, dayOf(y)) - numberOf(unit, dayOf(x));
 }
 
-pub fn make(ev: *Evaluator, y: i64, m: i64, d: i64) RowError!i32 {
+/// From three numbers, or from the days since 1970
+pub fn make(ev: *Evaluator, y: i64, month_or_none: ?i64, day_or_none: ?i64) RowError!i32 {
+    const m = month_or_none orelse {
+        if (y < calendar.daysFromCivil(1, 1, 1) or y > calendar.daysFromCivil(9999, 12, 31)) return wrong(ev, "there is no day {d} days from 1970", .{y});
+        return @intCast(y);
+    };
+    const d = day_or_none.?;
     if (y < 1 or y > 9999 or m < 1 or m > 12 or d < 1 or d > calendar.daysInMonth(@intCast(y), @intCast(m))) {
         return wrong(ev, "there is no day {d}-{d}-{d}", .{ y, m, d });
     }
     return calendar.daysFromCivil(@intCast(y), @intCast(m), @intCast(d));
+}
+
+pub fn epochMilliseconds(_: *Evaluator, at: i64) RowError!i64 {
+    return std.math.mul(i64, at, 1000) catch error.OutOfRange;
 }
 
 /// On the calendar of the session if it is an instant

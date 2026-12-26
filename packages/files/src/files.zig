@@ -85,6 +85,7 @@ const Table = struct {
     kind: Kind,
     list: []const File = &.{},
     columns: []const Field = &.{},
+    parquet: parquet.File.OpenOptions = .{},
     csv: textfile.csv.Options = .{},
     json: textfile.json.Options = .{},
     /// Pattern and schema of the Markdown files
@@ -179,6 +180,10 @@ const Look = struct {
     }
 
     fn setOption(look: *Look, t: *Table, shown: []const u8, name: []const u8, value: Value) Error!void {
+        if (t.kind == .parquet and std.ascii.eqlIgnoreCase(name, "binary_as_string")) {
+            t.parquet.binary_as_string = if (value == .boolean) value.boolean else return look.refuse("binary_as_string is true or false", .{});
+            return;
+        }
         const Option = enum { header, delim, sep, quote, escape, nullstr };
         var buffer: [16]u8 = undefined;
         const option = if (t.kind != .csv or name.len > buffer.len) null else std.meta.stringToEnum(Option, std.ascii.lowerString(&buffer, name));
@@ -219,7 +224,7 @@ const Look = struct {
         defer object.close();
         switch (t.kind) {
             .parquet => {
-                var opened = parquet.File.open(gpa, object) catch |err| return look.failed(file.path, err);
+                var opened = parquet.File.openAs(gpa, object, t.parquet) catch |err| return look.failed(file.path, err);
                 defer opened.deinit();
                 const columns = try arena.alloc(Field, opened.columns.len);
                 for (columns, opened.columns) |*out, column| {
@@ -347,7 +352,7 @@ const TableReader = struct {
             .parquet => {
                 const columns = try self.gpa.alloc(usize, self.positions.len);
                 errdefer self.gpa.free(columns);
-                var opened = parquet.File.open(self.gpa, object) catch |err| return self.failed(ctx, err);
+                var opened = parquet.File.openAs(self.gpa, object, t.parquet) catch |err| return self.failed(ctx, err);
                 errdefer opened.deinit();
                 if (opened.columns.len != t.columns.len) return ctx.fail(nowhere, "{s} has {d} columns, but {s} has {d}", .{ file.path, opened.columns.len, t.list[0].path, t.columns.len });
                 for (columns, self.positions) |*c, position| {

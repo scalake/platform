@@ -23,6 +23,7 @@ import pyarrow.compute  # noqa: F401
 
 PACKAGE = Path(__file__).parent.parent
 sys.path.insert(0, str(PACKAGE.parent / "storage/tests"))
+import clickbench  # noqa: E402
 from s3_server import NAME, s3 as s3_server  # noqa: E402
 
 lib = ctypes.CDLL(str(PACKAGE / "zig-out/lib/libinterop.so"))
@@ -339,6 +340,39 @@ def queries(folder):
         print(f"TPC-H Q{number} at scale 1 has the {len(found)} rows of DuckDB and of the reference answer in order, {seconds:.2f} s on one thread", flush=True)
 
 
+def clickbench_part():
+    """Many queries leave open which of equal rows they give. So each row must be
+    one that DuckDB gives without the limit, and the values to sort by the same."""
+    db, session = duck(), Session()
+    db.sql("set threads = 4")
+    sorted_by = 0
+    for number, text in enumerate(clickbench.queries(), 1):
+        start = time.monotonic()
+        found = [row for batch in session.batches(text) for row in zip(*[c.to_pylist() for c in batch.columns])]
+        seconds = time.monotonic() - start
+        limit = re.search(r" LIMIT \d+( OFFSET \d+)?$", text)
+        expected = db.sql(text).fetchall()
+        every = db.sql(text[: limit.start()]).fetchall() if limit else expected
+        plain = lambda row: tuple(float(f"{v:.9g}") if isinstance(v, float) else v for v in row)
+        missing = Counter(map(plain, found)) - Counter(map(plain, every))
+        assert len(found) == len(expected) and not missing, (number, len(found), len(expected), list(missing)[:2])
+        # The columns in which DuckDB's rows are in order
+        order = re.search(r" ORDER BY (.*?)( DESC)?( LIMIT|$)", text)
+        items, depth = [""], 0
+        for c in text[len("SELECT ") : text.index(" FROM read_parquet")]:
+            depth += (c == "(") - (c == ")")
+            if c == "," and depth == 0:
+                items.append("")
+            else:
+                items[-1] += c
+        for at, item in enumerate(items):
+            if order and order[1] in (item.strip(), item.split(" AS ")[-1]):
+                assert [plain(r)[at] for r in found] == [plain(r)[at] for r in expected], (number, at)
+                sorted_by += 1
+        print(f"ClickBench Q{number} on 1 million rows has DuckDB's {len(found)} rows, {seconds:.2f} s on one thread", flush=True)
+    assert sorted_by == 28, sorted_by
+
+
 def is_answer(value, text):
     if value is None:
         return text in ("", "NULL")
@@ -453,13 +487,15 @@ def random_part(half):
 
 
 def main():
-    parts = sys.argv[1:] or ["random", "tpch", "s3", "cancel", "groups", "queries"]
-    assert set(parts) <= {"random", "random-1", "random-2", "tpch", "s3", "cancel", "groups", "queries"}, parts
+    parts = sys.argv[1:] or ["random", "tpch", "s3", "cancel", "groups", "queries", "clickbench"]
+    assert set(parts) <= {"random", "random-1", "random-2", "tpch", "s3", "cancel", "groups", "queries", "clickbench"}, parts
     for name, half in {"random": None, "random-1": 1, "random-2": 2}.items():
         if name in parts:
             random_part(half)
     if "groups" in parts:
         groups()
+    if "clickbench" in parts:
+        clickbench_part()
     if "queries" in parts:
         with tempfile.TemporaryDirectory() as folder:
             queries(folder)

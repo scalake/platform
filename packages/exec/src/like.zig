@@ -95,6 +95,23 @@ fn change(letter: u21, to: Case) u21 {
     return letter;
 }
 
+/// Every letter outside of ASCII with the one that it becomes in another case
+pub const Pairs = struct {
+    to: Case = .lower,
+    i: usize = 0,
+
+    pub fn next(p: *Pairs) ?[2]u21 {
+        const skipped = if (p.to == .lower) 0 else 1 + 2 * readTable(0);
+        if (p.i == readTable(skipped)) {
+            if (p.to == .upper) return null;
+            p.* = .{ .to = .upper };
+            return p.next();
+        }
+        defer p.i += 1;
+        return .{ @intCast(readTable(skipped + 1 + 2 * p.i)), @intCast(readTable(skipped + 2 + 2 * p.i)) };
+    }
+};
+
 pub fn changeCase(gpa: Allocator, out: *std.ArrayList(u8), text: []const u8, to: Case) Allocator.Error!void {
     try out.ensureUnusedCapacity(gpa, text.len);
     var i: usize = 0;

@@ -17,5 +17,6 @@ test {
     _ = @import("keys.zig");
     _ = @import("kernels.zig");
     _ = @import("like.zig");
+    _ = @import("regex.zig");
     _ = @import("tests.zig");
 }
