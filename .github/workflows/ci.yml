@@ -10,7 +10,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-  # Every commit on main gets a full result
+  # Every commit on main gets a result
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -27,9 +27,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Every interop task is in the list below
+      - name: Every interop task is in interop.yml
         run: |
-          diff <(grep -l '^  interop:' packages/*/moon.yml | cut -d/ -f2 | sort) <(sed -n 's/^ *- { package: \([a-z]*\).*/\1/p' .github/workflows/ci.yml | sort -u)
+          diff <(grep -l '^  interop:' packages/*/moon.yml | cut -d/ -f2 | sort) <(sed -n 's/^ *- { package: \([a-z]*\).*/\1/p' .github/workflows/interop.yml | sort -u)
       # Installs the moon version pinned in .prototools; moon installs bun.
       - uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
       # moon has no Zig toolchain. The version is read from .prototools.
@@ -39,57 +39,3 @@ jobs:
         with:
           version: ${{ steps.zig.outputs.version }}
       - run: moon run :check :test :build
-
-  # Against DuckDB, pyarrow, zoneinfo, botocore and others. Each package
-  # has a machine of its own, as together they take many times as long.
-  interop:
-    name: interop (${{ matrix.package }}${{ matrix.parts && format(' {0}', matrix.parts) }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        # Suites that take longest are spread over several machines
-        include:
-          - { package: columnar }
-          - { package: compress }
-          - { package: exec, parts: values random aggregates }
-          - { package: exec, parts: sqllogictest }
-          - { package: files, parts: random-1 }
-          - { package: files, parts: random-2 }
-          - { package: files, parts: tpch s3 cancel }
-          - { package: files, parts: groups }
-          - { package: markdown }
-          - { package: parquet, parts: read write }
-          - { package: parquet, parts: sizes }
-          - { package: plan }
-          - { package: sql }
-          - { package: storage }
-          - { package: textfile }
-          - { package: types }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: moonrepo/setup-toolchain@966619d7b96f9e64b8b672ae3e1f70dc3aeb6dfc # v0.6.5
-      - id: zig
-        run: sed -n 's/^zig = "\(.*\)"/version=\1/p' .prototools >> "$GITHUB_OUTPUT"
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: ${{ steps.zig.outputs.version }}
-          cache-key: ${{ matrix.package }}-${{ matrix.parts }}
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with:
-          cache-suffix: ${{ matrix.package }}
-          cache-dependency-glob: packages/${{ matrix.package }}/moon.yml
-      # Test files. Their folders are named after their versions, so what an older
-      # cache has is right or not looked at.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/scalake
-          key: tools-${{ matrix.package }}-${{ hashFiles(format('packages/{0}/tests/*.py', matrix.package)) }}
-          restore-keys: tools-${{ matrix.package }}-
-      - run: moon run "$PACKAGE:interop"
-        env:
-          PACKAGE: ${{ matrix.package }}
-          INTEROP_PARTS: ${{ matrix.parts }}
