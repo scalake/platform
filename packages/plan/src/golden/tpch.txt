@@ -1,0 +1,1017 @@
+-- Q1
+SELECT
+    l_returnflag,
+    l_linestatus,
+    sum(l_quantity) AS sum_qty,
+    sum(l_extendedprice) AS sum_base_price,
+    sum(l_extendedprice * (1 - l_discount)) AS sum_disc_price,
+    sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)) AS sum_charge,
+    avg(l_quantity) AS avg_qty,
+    avg(l_extendedprice) AS avg_price,
+    avg(l_discount) AS avg_disc,
+    count(*) AS count_order
+FROM
+    lineitem
+WHERE
+    l_shipdate <= CAST('1998-09-02' AS date)
+GROUP BY
+    l_returnflag,
+    l_linestatus
+ORDER BY
+    l_returnflag,
+    l_linestatus;
+----
+Output l_returnflag#9 VARCHAR NOT NULL, l_linestatus#10 VARCHAR NOT NULL, sum_qty#17 DECIMAL(38,2), sum_base_price#18 DECIMAL(38,2), sum_disc_price#19 DECIMAL(38,4), sum_charge#20 DECIMAL(38,6), avg_qty#21 DOUBLE, avg_price#22 DOUBLE, avg_disc#23 DOUBLE, count_order#24 BIGINT NOT NULL
+  Sort l_returnflag#9, l_linestatus#10
+    Project l_returnflag#9, l_linestatus#10, sum_qty#17, sum_base_price#18, sum_disc_price#19, sum_charge#20, avg_qty#21, avg_price#22, avg_disc#23, count_order#24
+      Aggregate by l_returnflag#9, l_linestatus#10
+          sum#17 = sum(l_quantity#5)
+          sum#18 = sum(l_extendedprice#6)
+          sum#19 = sum((l_extendedprice#6 * (1.00 - cast(l_discount#7 AS DECIMAL(16,2)))))
+          sum#20 = sum(((l_extendedprice#6 * (1.00 - cast(l_discount#7 AS DECIMAL(16,2)))) * (1.00 + cast(l_tax#8 AS DECIMAL(16,2)))))
+          avg#21 = avg(cast(l_quantity#5 AS DOUBLE))
+          avg#22 = avg(cast(l_extendedprice#6 AS DOUBLE))
+          avg#23 = avg(cast(l_discount#7 AS DOUBLE))
+          count_star#24 = count_star()
+        Filter (l_shipdate#11 <= DATE '1998-09-02')
+          Scan lineitem [l_quantity#5, l_extendedprice#6, l_discount#7, l_tax#8, l_returnflag#9, l_linestatus#10, l_shipdate#11]
+
+-- Q2
+SELECT
+    s_acctbal,
+    s_name,
+    n_name,
+    p_partkey,
+    p_mfgr,
+    s_address,
+    s_phone,
+    s_comment
+FROM
+    part,
+    supplier,
+    partsupp,
+    nation,
+    region
+WHERE
+    p_partkey = ps_partkey
+    AND s_suppkey = ps_suppkey
+    AND p_size = 15
+    AND p_type LIKE '%BRASS'
+    AND s_nationkey = n_nationkey
+    AND n_regionkey = r_regionkey
+    AND r_name = 'EUROPE'
+    AND ps_supplycost = (
+        SELECT
+            min(ps_supplycost)
+        FROM
+            partsupp,
+            supplier,
+            nation,
+            region
+        WHERE
+            p_partkey = ps_partkey
+            AND s_suppkey = ps_suppkey
+            AND s_nationkey = n_nationkey
+            AND n_regionkey = r_regionkey
+            AND r_name = 'EUROPE')
+ORDER BY
+    s_acctbal DESC,
+    n_name,
+    s_name,
+    p_partkey
+LIMIT 100;
+----
+Output s_acctbal#15 DECIMAL(15,2) NOT NULL, s_name#11 VARCHAR NOT NULL, n_name#23 VARCHAR NOT NULL, p_partkey#1 BIGINT NOT NULL, p_mfgr#3 VARCHAR NOT NULL, s_address#12 VARCHAR NOT NULL, s_phone#14 VARCHAR NOT NULL, s_comment#16 VARCHAR NOT NULL
+  Limit 100
+    Sort s_acctbal#15 DESC, n_name#23, s_name#11, p_partkey#1
+      Project s_acctbal#15, s_name#11, n_name#23, p_partkey#1, p_mfgr#3, s_address#12, s_phone#14, s_comment#16
+        Filter ((p_partkey#1 = ps_partkey#17) AND (s_suppkey#10 = ps_suppkey#18) AND (p_size#6 = 15) AND like(p_type#5, '%BRASS') AND (s_nationkey#13 = n_nationkey#22) AND (n_regionkey#24 = r_regionkey#26) AND (r_name#27 = 'EUROPE') AND (ps_supplycost#20 = scalar outer #1 (
+              Project min(ps_supplycost)#48
+                Aggregate
+                    min#48 = min(ps_supplycost#32)
+                  Filter ((p_partkey#1 = ps_partkey#29) AND (s_suppkey#34 = ps_suppkey#30) AND (s_nationkey#37 = n_nationkey#41) AND (n_regionkey#43 = r_regionkey#45) AND (r_name#46 = 'EUROPE'))
+                    Join cross
+                      Join cross
+                        Join cross
+                          Scan partsupp [ps_partkey#29, ps_suppkey#30, ps_supplycost#32]
+                          Scan supplier [s_suppkey#34, s_nationkey#37]
+                        Scan nation [n_nationkey#41, n_regionkey#43]
+                      Scan region [r_regionkey#45, r_name#46]
+            )))
+          Join cross
+            Join cross
+              Join cross
+                Join cross
+                  Scan part [p_partkey#1, p_mfgr#3, p_type#5, p_size#6]
+                  Scan supplier [s_suppkey#10, s_name#11, s_address#12, s_nationkey#13, s_phone#14, s_acctbal#15, s_comment#16]
+                Scan partsupp [ps_partkey#17, ps_suppkey#18, ps_supplycost#20]
+              Scan nation [n_nationkey#22, n_name#23, n_regionkey#24]
+            Scan region [r_regionkey#26, r_name#27]
+
+-- Q3
+SELECT
+    l_orderkey,
+    sum(l_extendedprice * (1 - l_discount)) AS revenue,
+    o_orderdate,
+    o_shippriority
+FROM
+    customer,
+    orders,
+    lineitem
+WHERE
+    c_mktsegment = 'BUILDING'
+    AND c_custkey = o_custkey
+    AND l_orderkey = o_orderkey
+    AND o_orderdate < CAST('1995-03-15' AS date)
+    AND l_shipdate > CAST('1995-03-15' AS date)
+GROUP BY
+    l_orderkey,
+    o_orderdate,
+    o_shippriority
+ORDER BY
+    revenue DESC,
+    o_orderdate
+LIMIT 10;
+----
+Output l_orderkey#18 BIGINT NOT NULL, revenue#34 DECIMAL(38,4), o_orderdate#13 DATE NOT NULL, o_shippriority#16 INTEGER NOT NULL
+  Limit 10
+    Sort revenue#34 DESC, o_orderdate#13
+      Project l_orderkey#18, revenue#34, o_orderdate#13, o_shippriority#16
+        Aggregate by l_orderkey#18, o_orderdate#13, o_shippriority#16
+            sum#34 = sum((l_extendedprice#23 * (1.00 - cast(l_discount#24 AS DECIMAL(16,2)))))
+          Filter ((c_mktsegment#7 = 'BUILDING') AND (c_custkey#1 = o_custkey#10) AND (l_orderkey#18 = o_orderkey#9) AND (o_orderdate#13 < DATE '1995-03-15') AND (l_shipdate#28 > DATE '1995-03-15'))
+            Join cross
+              Join cross
+                Scan customer [c_custkey#1, c_mktsegment#7]
+                Scan orders [o_orderkey#9, o_custkey#10, o_orderdate#13, o_shippriority#16]
+              Scan lineitem [l_orderkey#18, l_extendedprice#23, l_discount#24, l_shipdate#28]
+
+-- Q4
+SELECT
+    o_orderpriority,
+    count(*) AS order_count
+FROM
+    orders
+WHERE
+    o_orderdate >= CAST('1993-07-01' AS date)
+    AND o_orderdate < CAST('1993-10-01' AS date)
+    AND EXISTS (
+        SELECT
+            *
+        FROM
+            lineitem
+        WHERE
+            l_orderkey = o_orderkey
+            AND l_commitdate < l_receiptdate)
+GROUP BY
+    o_orderpriority
+ORDER BY
+    o_orderpriority;
+----
+Output o_orderpriority#6 VARCHAR NOT NULL, order_count#26 BIGINT NOT NULL
+  Sort o_orderpriority#6
+    Project o_orderpriority#6, order_count#26
+      Aggregate by o_orderpriority#6
+          count_star#26 = count_star()
+        Filter ((o_orderdate#5 >= DATE '1993-07-01') AND (o_orderdate#5 < DATE '1993-10-01') AND exists outer #1 (
+              Project l_orderkey#10, l_partkey#11, l_suppkey#12, l_linenumber#13, l_quantity#14, l_extendedprice#15, l_discount#16, l_tax#17, l_returnflag#18, l_linestatus#19, l_shipdate#20, l_commitdate#21, l_receiptdate#22, l_shipinstruct#23, l_shipmode#24, l_comment#25
+                Filter ((l_orderkey#10 = o_orderkey#1) AND (l_commitdate#21 < l_receiptdate#22))
+                  Scan lineitem [l_orderkey#10, l_partkey#11, l_suppkey#12, l_linenumber#13, l_quantity#14, l_extendedprice#15, l_discount#16, l_tax#17, l_returnflag#18, l_linestatus#19, l_shipdate#20, l_commitdate#21, l_receiptdate#22, l_shipinstruct#23, l_shipmode#24, l_comment#25]
+            ))
+          Scan orders [o_orderkey#1, o_orderdate#5, o_orderpriority#6]
+
+-- Q5
+SELECT
+    n_name,
+    sum(l_extendedprice * (1 - l_discount)) AS revenue
+FROM
+    customer,
+    orders,
+    lineitem,
+    supplier,
+    nation,
+    region
+WHERE
+    c_custkey = o_custkey
+    AND l_orderkey = o_orderkey
+    AND l_suppkey = s_suppkey
+    AND c_nationkey = s_nationkey
+    AND s_nationkey = n_nationkey
+    AND n_regionkey = r_regionkey
+    AND r_name = 'ASIA'
+    AND o_orderdate >= CAST('1994-01-01' AS date)
+    AND o_orderdate < CAST('1995-01-01' AS date)
+GROUP BY
+    n_name
+ORDER BY
+    revenue DESC;
+----
+Output n_name#42 VARCHAR NOT NULL, revenue#48 DECIMAL(38,4)
+  Sort revenue#48 DESC
+    Project n_name#42, revenue#48
+      Aggregate by n_name#42
+          sum#48 = sum((l_extendedprice#23 * (1.00 - cast(l_discount#24 AS DECIMAL(16,2)))))
+        Filter ((c_custkey#1 = o_custkey#10) AND (l_orderkey#18 = o_orderkey#9) AND (l_suppkey#20 = s_suppkey#34) AND (c_nationkey#4 = s_nationkey#37) AND (s_nationkey#37 = n_nationkey#41) AND (n_regionkey#43 = r_regionkey#45) AND (r_name#46 = 'ASIA') AND (o_orderdate#13 >= DATE '1994-01-01') AND (o_orderdate#13 < DATE '1995-01-01'))
+          Join cross
+            Join cross
+              Join cross
+                Join cross
+                  Join cross
+                    Scan customer [c_custkey#1, c_nationkey#4]
+                    Scan orders [o_orderkey#9, o_custkey#10, o_orderdate#13]
+                  Scan lineitem [l_orderkey#18, l_suppkey#20, l_extendedprice#23, l_discount#24]
+                Scan supplier [s_suppkey#34, s_nationkey#37]
+              Scan nation [n_nationkey#41, n_name#42, n_regionkey#43]
+            Scan region [r_regionkey#45, r_name#46]
+
+-- Q6
+SELECT
+    sum(l_extendedprice * l_discount) AS revenue
+FROM
+    lineitem
+WHERE
+    l_shipdate >= CAST('1994-01-01' AS date)
+    AND l_shipdate < CAST('1995-01-01' AS date)
+    AND l_discount BETWEEN 0.05
+    AND 0.07
+    AND l_quantity < 24;
+----
+Output revenue#17 DECIMAL(38,4)
+  Project revenue#17
+    Aggregate
+        sum#17 = sum((l_extendedprice#6 * l_discount#7))
+      Filter ((l_shipdate#11 >= DATE '1994-01-01') AND (l_shipdate#11 < DATE '1995-01-01') AND ((l_discount#7 >= 0.05) AND (l_discount#7 <= 0.07)) AND (l_quantity#5 < 24.00))
+        Scan lineitem [l_quantity#5, l_extendedprice#6, l_discount#7, l_shipdate#11]
+
+-- Q7
+SELECT
+    supp_nation,
+    cust_nation,
+    l_year,
+    sum(volume) AS revenue
+FROM (
+    SELECT
+        n1.n_name AS supp_nation,
+        n2.n_name AS cust_nation,
+        extract(year FROM l_shipdate) AS l_year,
+        l_extendedprice * (1 - l_discount) AS volume
+    FROM
+        supplier,
+        lineitem,
+        orders,
+        customer,
+        nation n1,
+        nation n2
+    WHERE
+        s_suppkey = l_suppkey
+        AND o_orderkey = l_orderkey
+        AND c_custkey = o_custkey
+        AND s_nationkey = n1.n_nationkey
+        AND c_nationkey = n2.n_nationkey
+        AND ((n1.n_name = 'FRANCE'
+                AND n2.n_name = 'GERMANY')
+            OR (n1.n_name = 'GERMANY'
+                AND n2.n_name = 'FRANCE'))
+        AND l_shipdate BETWEEN CAST('1995-01-01' AS date)
+        AND CAST('1996-12-31' AS date)) AS shipping
+GROUP BY
+    supp_nation,
+    cust_nation,
+    l_year
+ORDER BY
+    supp_nation,
+    cust_nation,
+    l_year;
+----
+Output supp_nation#42 VARCHAR NOT NULL, cust_nation#46 VARCHAR NOT NULL, l_year#49 BIGINT NOT NULL, revenue#51 DECIMAL(38,4)
+  Sort supp_nation#42, cust_nation#46, l_year#49
+    Project supp_nation#42, cust_nation#46, l_year#49, revenue#51
+      Aggregate by supp_nation#42, cust_nation#46, l_year#49
+          sum#51 = sum(volume#50)
+        Project supp_nation#42, cust_nation#46, l_year#49 = year(l_shipdate#18), volume#50 = (l_extendedprice#13 * (1.00 - cast(l_discount#14 AS DECIMAL(16,2))))
+          Filter ((s_suppkey#1 = l_suppkey#10) AND (o_orderkey#24 = l_orderkey#8) AND (c_custkey#33 = o_custkey#25) AND (s_nationkey#4 = n_nationkey#41) AND (c_nationkey#36 = n_nationkey#45) AND (((n_name#42 = 'FRANCE') AND (n_name#46 = 'GERMANY')) OR ((n_name#42 = 'GERMANY') AND (n_name#46 = 'FRANCE'))) AND ((l_shipdate#18 >= DATE '1995-01-01') AND (l_shipdate#18 <= DATE '1996-12-31')))
+            Join cross
+              Join cross
+                Join cross
+                  Join cross
+                    Join cross
+                      Scan supplier [s_suppkey#1, s_nationkey#4]
+                      Scan lineitem [l_orderkey#8, l_suppkey#10, l_extendedprice#13, l_discount#14, l_shipdate#18]
+                    Scan orders [o_orderkey#24, o_custkey#25]
+                  Scan customer [c_custkey#33, c_nationkey#36]
+                Scan nation AS n1 [n_nationkey#41, n_name#42]
+              Scan nation AS n2 [n_nationkey#45, n_name#46]
+
+-- Q8
+SELECT
+    o_year,
+    sum(
+        CASE WHEN nation = 'BRAZIL' THEN
+            volume
+        ELSE
+            0
+        END) / sum(volume) AS mkt_share
+FROM (
+    SELECT
+        extract(year FROM o_orderdate) AS o_year,
+        l_extendedprice * (1 - l_discount) AS volume,
+        n2.n_name AS nation
+    FROM
+        part,
+        supplier,
+        lineitem,
+        orders,
+        customer,
+        nation n1,
+        nation n2,
+        region
+    WHERE
+        p_partkey = l_partkey
+        AND s_suppkey = l_suppkey
+        AND l_orderkey = o_orderkey
+        AND o_custkey = c_custkey
+        AND c_nationkey = n1.n_nationkey
+        AND n1.n_regionkey = r_regionkey
+        AND r_name = 'AMERICA'
+        AND s_nationkey = n2.n_nationkey
+        AND o_orderdate BETWEEN CAST('1995-01-01' AS date)
+        AND CAST('1996-12-31' AS date)
+        AND p_type = 'ECONOMY ANODIZED STEEL') AS all_nations
+GROUP BY
+    o_year
+ORDER BY
+    o_year;
+----
+Output o_year#61 BIGINT NOT NULL, mkt_share#65 DOUBLE
+  Sort o_year#61
+    Project o_year#61, mkt_share#65 = (cast(sum#63 AS DOUBLE) / cast(sum#64 AS DOUBLE))
+      Aggregate by o_year#61
+          sum#63 = sum(CASE WHEN (nation#55 = 'BRAZIL') THEN volume#62 ELSE 0.0000 END)
+          sum#64 = sum(volume#62)
+        Project o_year#61 = year(o_orderdate#37), volume#62 = (l_extendedprice#22 * (1.00 - cast(l_discount#23 AS DECIMAL(16,2)))), nation#55
+          Filter ((p_partkey#1 = l_partkey#18) AND (s_suppkey#10 = l_suppkey#19) AND (l_orderkey#17 = o_orderkey#33) AND (o_custkey#34 = c_custkey#42) AND (c_nationkey#45 = n_nationkey#50) AND (n_regionkey#52 = r_regionkey#58) AND (r_name#59 = 'AMERICA') AND (s_nationkey#13 = n_nationkey#54) AND ((o_orderdate#37 >= DATE '1995-01-01') AND (o_orderdate#37 <= DATE '1996-12-31')) AND (p_type#5 = 'ECONOMY ANODIZED STEEL'))
+            Join cross
+              Join cross
+                Join cross
+                  Join cross
+                    Join cross
+                      Join cross
+                        Join cross
+                          Scan part [p_partkey#1, p_type#5]
+                          Scan supplier [s_suppkey#10, s_nationkey#13]
+                        Scan lineitem [l_orderkey#17, l_partkey#18, l_suppkey#19, l_extendedprice#22, l_discount#23]
+                      Scan orders [o_orderkey#33, o_custkey#34, o_orderdate#37]
+                    Scan customer [c_custkey#42, c_nationkey#45]
+                  Scan nation AS n1 [n_nationkey#50, n_regionkey#52]
+                Scan nation AS n2 [n_nationkey#54, n_name#55]
+              Scan region [r_regionkey#58, r_name#59]
+
+-- Q9
+SELECT
+    nation,
+    o_year,
+    sum(amount) AS sum_profit
+FROM (
+    SELECT
+        n_name AS nation,
+        extract(year FROM o_orderdate) AS o_year,
+        l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity AS amount
+    FROM
+        part,
+        supplier,
+        lineitem,
+        partsupp,
+        orders,
+        nation
+    WHERE
+        s_suppkey = l_suppkey
+        AND ps_suppkey = l_suppkey
+        AND ps_partkey = l_partkey
+        AND p_partkey = l_partkey
+        AND o_orderkey = l_orderkey
+        AND s_nationkey = n_nationkey
+        AND p_name LIKE '%green%') AS profit
+GROUP BY
+    nation,
+    o_year
+ORDER BY
+    nation,
+    o_year DESC;
+----
+Output nation#48 VARCHAR NOT NULL, o_year#51 BIGINT NOT NULL, sum_profit#53 DECIMAL(38,4)
+  Sort nation#48, o_year#51 DESC
+    Project nation#48, o_year#51, sum_profit#53
+      Aggregate by nation#48, o_year#51
+          sum#53 = sum(amount#52)
+        Project nation#48, o_year#51 = year(o_orderdate#42), amount#52 = (cast((l_extendedprice#22 * (1.00 - cast(l_discount#23 AS DECIMAL(16,2)))) AS DECIMAL(32,4)) - cast((ps_supplycost#36 * l_quantity#21) AS DECIMAL(32,4)))
+          Filter ((s_suppkey#10 = l_suppkey#19) AND (ps_suppkey#34 = l_suppkey#19) AND (ps_partkey#33 = l_partkey#18) AND (p_partkey#1 = l_partkey#18) AND (o_orderkey#38 = l_orderkey#17) AND (s_nationkey#13 = n_nationkey#47) AND like(p_name#2, '%green%'))
+            Join cross
+              Join cross
+                Join cross
+                  Join cross
+                    Join cross
+                      Scan part [p_partkey#1, p_name#2]
+                      Scan supplier [s_suppkey#10, s_nationkey#13]
+                    Scan lineitem [l_orderkey#17, l_partkey#18, l_suppkey#19, l_quantity#21, l_extendedprice#22, l_discount#23]
+                  Scan partsupp [ps_partkey#33, ps_suppkey#34, ps_supplycost#36]
+                Scan orders [o_orderkey#38, o_orderdate#42]
+              Scan nation [n_nationkey#47, n_name#48]
+
+-- Q10
+SELECT
+    c_custkey,
+    c_name,
+    sum(l_extendedprice * (1 - l_discount)) AS revenue,
+    c_acctbal,
+    n_name,
+    c_address,
+    c_phone,
+    c_comment
+FROM
+    customer,
+    orders,
+    lineitem,
+    nation
+WHERE
+    c_custkey = o_custkey
+    AND l_orderkey = o_orderkey
+    AND o_orderdate >= CAST('1993-10-01' AS date)
+    AND o_orderdate < CAST('1994-01-01' AS date)
+    AND l_returnflag = 'R'
+    AND c_nationkey = n_nationkey
+GROUP BY
+    c_custkey,
+    c_name,
+    c_acctbal,
+    c_phone,
+    n_name,
+    c_address,
+    c_comment
+ORDER BY
+    revenue DESC
+LIMIT 20;
+----
+Output c_custkey#1 BIGINT NOT NULL, c_name#2 VARCHAR NOT NULL, revenue#38 DECIMAL(38,4), c_acctbal#6 DECIMAL(15,2) NOT NULL, n_name#35 VARCHAR NOT NULL, c_address#3 VARCHAR NOT NULL, c_phone#5 VARCHAR NOT NULL, c_comment#8 VARCHAR NOT NULL
+  Limit 20
+    Sort revenue#38 DESC
+      Project c_custkey#1, c_name#2, revenue#38, c_acctbal#6, n_name#35, c_address#3, c_phone#5, c_comment#8
+        Aggregate by c_custkey#1, c_name#2, c_acctbal#6, c_phone#5, n_name#35, c_address#3, c_comment#8
+            sum#38 = sum((l_extendedprice#23 * (1.00 - cast(l_discount#24 AS DECIMAL(16,2)))))
+          Filter ((c_custkey#1 = o_custkey#10) AND (l_orderkey#18 = o_orderkey#9) AND (o_orderdate#13 >= DATE '1993-10-01') AND (o_orderdate#13 < DATE '1994-01-01') AND (l_returnflag#26 = 'R') AND (c_nationkey#4 = n_nationkey#34))
+            Join cross
+              Join cross
+                Join cross
+                  Scan customer [c_custkey#1, c_name#2, c_address#3, c_nationkey#4, c_phone#5, c_acctbal#6, c_comment#8]
+                  Scan orders [o_orderkey#9, o_custkey#10, o_orderdate#13]
+                Scan lineitem [l_orderkey#18, l_extendedprice#23, l_discount#24, l_returnflag#26]
+              Scan nation [n_nationkey#34, n_name#35]
+
+-- Q11
+SELECT
+    ps_partkey,
+    sum(ps_supplycost * ps_availqty) AS value
+FROM
+    partsupp,
+    supplier,
+    nation
+WHERE
+    ps_suppkey = s_suppkey
+    AND s_nationkey = n_nationkey
+    AND n_name = 'GERMANY'
+GROUP BY
+    ps_partkey
+HAVING
+    sum(ps_supplycost * ps_availqty) > (
+        SELECT
+            sum(ps_supplycost * ps_availqty) * 0.0001000000
+        FROM
+            partsupp,
+            supplier,
+            nation
+        WHERE
+            ps_suppkey = s_suppkey
+            AND s_nationkey = n_nationkey
+            AND n_name = 'GERMANY')
+ORDER BY
+    value DESC;
+----
+Output ps_partkey#1 BIGINT NOT NULL, value#17 DECIMAL(38,2)
+  Sort value#17 DESC
+    Project ps_partkey#1, value#17
+      Filter (cast(sum#17 AS DECIMAL(38,12)) > scalar (
+            Project #36 = (sum#35 * 0.0001000000)
+              Aggregate
+                  sum#35 = sum((ps_supplycost#22 * cast(ps_availqty#21 AS DECIMAL(19,0))))
+                Filter ((ps_suppkey#20 = s_suppkey#24) AND (s_nationkey#27 = n_nationkey#31) AND (n_name#32 = 'GERMANY'))
+                  Join cross
+                    Join cross
+                      Scan partsupp [ps_suppkey#20, ps_availqty#21, ps_supplycost#22]
+                      Scan supplier [s_suppkey#24, s_nationkey#27]
+                    Scan nation [n_nationkey#31, n_name#32]
+          ))
+        Aggregate by ps_partkey#1
+            sum#17 = sum((ps_supplycost#4 * cast(ps_availqty#3 AS DECIMAL(19,0))))
+          Filter ((ps_suppkey#2 = s_suppkey#6) AND (s_nationkey#9 = n_nationkey#13) AND (n_name#14 = 'GERMANY'))
+            Join cross
+              Join cross
+                Scan partsupp [ps_partkey#1, ps_suppkey#2, ps_availqty#3, ps_supplycost#4]
+                Scan supplier [s_suppkey#6, s_nationkey#9]
+              Scan nation [n_nationkey#13, n_name#14]
+
+-- Q12
+SELECT
+    l_shipmode,
+    sum(
+        CASE WHEN o_orderpriority = '1-URGENT'
+            OR o_orderpriority = '2-HIGH' THEN
+            1
+        ELSE
+            0
+        END) AS high_line_count,
+    sum(
+        CASE WHEN o_orderpriority <> '1-URGENT'
+            AND o_orderpriority <> '2-HIGH' THEN
+            1
+        ELSE
+            0
+        END) AS low_line_count
+FROM
+    orders,
+    lineitem
+WHERE
+    o_orderkey = l_orderkey
+    AND l_shipmode IN ('MAIL', 'SHIP')
+    AND l_commitdate < l_receiptdate
+    AND l_shipdate < l_commitdate
+    AND l_receiptdate >= CAST('1994-01-01' AS date)
+    AND l_receiptdate < CAST('1995-01-01' AS date)
+GROUP BY
+    l_shipmode
+ORDER BY
+    l_shipmode;
+----
+Output l_shipmode#24 VARCHAR NOT NULL, high_line_count#26 DECIMAL(38,0), low_line_count#27 DECIMAL(38,0)
+  Sort l_shipmode#24
+    Project l_shipmode#24, high_line_count#26, low_line_count#27
+      Aggregate by l_shipmode#24
+          sum#26 = sum(CASE WHEN ((o_orderpriority#6 = '1-URGENT') OR (o_orderpriority#6 = '2-HIGH')) THEN 1 ELSE 0 END)
+          sum#27 = sum(CASE WHEN ((o_orderpriority#6 <> '1-URGENT') AND (o_orderpriority#6 <> '2-HIGH')) THEN 1 ELSE 0 END)
+        Filter ((o_orderkey#1 = l_orderkey#10) AND l_shipmode#24 IN ('MAIL', 'SHIP') AND (l_commitdate#21 < l_receiptdate#22) AND (l_shipdate#20 < l_commitdate#21) AND (l_receiptdate#22 >= DATE '1994-01-01') AND (l_receiptdate#22 < DATE '1995-01-01'))
+          Join cross
+            Scan orders [o_orderkey#1, o_orderpriority#6]
+            Scan lineitem [l_orderkey#10, l_shipdate#20, l_commitdate#21, l_receiptdate#22, l_shipmode#24]
+
+-- Q13
+SELECT
+    c_count,
+    count(*) AS custdist
+FROM (
+    SELECT
+        c_custkey,
+        count(o_orderkey)
+    FROM
+        customer
+    LEFT OUTER JOIN orders ON c_custkey = o_custkey
+    AND o_comment NOT LIKE '%special%requests%'
+GROUP BY
+    c_custkey) AS c_orders (c_custkey,
+        c_count)
+GROUP BY
+    c_count
+ORDER BY
+    custdist DESC,
+    c_count DESC;
+----
+Output c_count#18 BIGINT NOT NULL, custdist#19 BIGINT NOT NULL
+  Sort custdist#19 DESC, c_count#18 DESC
+    Project c_count#18, custdist#19
+      Aggregate by c_count#18
+          count_star#19 = count_star()
+        Project c_custkey#1, count(o_orderkey)#18
+          Aggregate by c_custkey#1
+              count#18 = count(o_orderkey#9)
+            Join left on ((c_custkey#1 = o_custkey#10) AND NOT like(o_comment#17, '%special%requests%'))
+              Scan customer [c_custkey#1]
+              Scan orders [o_orderkey#9, o_custkey#10, o_comment#17]
+
+-- Q14
+SELECT
+    100.00 * sum(
+        CASE WHEN p_type LIKE 'PROMO%' THEN
+            l_extendedprice * (1 - l_discount)
+        ELSE
+            0
+        END) / sum(l_extendedprice * (1 - l_discount)) AS promo_revenue
+FROM
+    lineitem,
+    part
+WHERE
+    l_partkey = p_partkey
+    AND l_shipdate >= date '1995-09-01'
+    AND l_shipdate < CAST('1995-10-01' AS date);
+----
+Output promo_revenue#28 DOUBLE
+  Project promo_revenue#28 = (cast((100.00 * sum#26) AS DOUBLE) / cast(sum#27 AS DOUBLE))
+    Aggregate
+        sum#26 = sum(CASE WHEN like(p_type#21, 'PROMO%') THEN (l_extendedprice#6 * (1.00 - cast(l_discount#7 AS DECIMAL(16,2)))) ELSE 0.0000 END)
+        sum#27 = sum((l_extendedprice#6 * (1.00 - cast(l_discount#7 AS DECIMAL(16,2)))))
+      Filter ((l_partkey#2 = p_partkey#17) AND (l_shipdate#11 >= DATE '1995-09-01') AND (l_shipdate#11 < DATE '1995-10-01'))
+        Join cross
+          Scan lineitem [l_partkey#2, l_extendedprice#6, l_discount#7, l_shipdate#11]
+          Scan part [p_partkey#17, p_type#21]
+
+-- Q15
+WITH revenue AS (
+    SELECT
+        l_suppkey AS supplier_no,
+        sum(l_extendedprice * (1 - l_discount)) AS total_revenue
+    FROM
+        lineitem
+    WHERE
+        l_shipdate >= CAST('1996-01-01' AS date)
+      AND l_shipdate < CAST('1996-04-01' AS date)
+    GROUP BY
+        supplier_no
+)
+SELECT
+    s_suppkey,
+    s_name,
+    s_address,
+    s_phone,
+    total_revenue
+FROM
+    supplier,
+    revenue
+WHERE
+    s_suppkey = supplier_no
+    AND total_revenue = (
+        SELECT
+            max(total_revenue)
+        FROM revenue)
+ORDER BY
+    s_suppkey;
+----
+Output s_suppkey#18 BIGINT NOT NULL, s_name#19 VARCHAR NOT NULL, s_address#20 VARCHAR NOT NULL, s_phone#22 VARCHAR NOT NULL, total_revenue#26 DECIMAL(38,4)
+  With revenue (cte 0) [supplier_no#3, total_revenue#17]
+      Project supplier_no#3, total_revenue#17
+        Aggregate by l_suppkey#3
+            sum#17 = sum((l_extendedprice#6 * (1.00 - cast(l_discount#7 AS DECIMAL(16,2)))))
+          Filter ((l_shipdate#11 >= DATE '1996-01-01') AND (l_shipdate#11 < DATE '1996-04-01'))
+            Scan lineitem [l_suppkey#3, l_extendedprice#6, l_discount#7, l_shipdate#11]
+    Sort s_suppkey#18
+      Project s_suppkey#18, s_name#19, s_address#20, s_phone#22, total_revenue#26
+        Filter ((s_suppkey#18 = supplier_no#25) AND (total_revenue#26 = scalar (
+              Project max(total_revenue)#29
+                Aggregate
+                    max#29 = max(total_revenue#28)
+                  Read revenue (cte 0) [supplier_no#27, total_revenue#28]
+            )))
+          Join cross
+            Scan supplier [s_suppkey#18, s_name#19, s_address#20, s_phone#22]
+            Read revenue (cte 0) [supplier_no#25, total_revenue#26]
+
+-- Q16
+SELECT
+    p_brand,
+    p_type,
+    p_size,
+    count(DISTINCT ps_suppkey) AS supplier_cnt
+FROM
+    partsupp,
+    part
+WHERE
+    p_partkey = ps_partkey
+    AND p_brand <> 'Brand#45'
+    AND p_type NOT LIKE 'MEDIUM POLISHED%'
+    AND p_size IN (49, 14, 23, 45, 19, 3, 36, 9)
+    AND ps_suppkey NOT IN (
+        SELECT
+            s_suppkey
+        FROM
+            supplier
+        WHERE
+            s_comment LIKE '%Customer%Complaints%')
+GROUP BY
+    p_brand,
+    p_type,
+    p_size
+ORDER BY
+    supplier_cnt DESC,
+    p_brand,
+    p_type,
+    p_size;
+----
+Output p_brand#9 VARCHAR NOT NULL, p_type#10 VARCHAR NOT NULL, p_size#11 INTEGER NOT NULL, supplier_cnt#22 BIGINT NOT NULL
+  Sort supplier_cnt#22 DESC, p_brand#9, p_type#10, p_size#11
+    Project p_brand#9, p_type#10, p_size#11, supplier_cnt#22
+      Aggregate by p_brand#9, p_type#10, p_size#11
+          count#22 = count(DISTINCT ps_suppkey#2)
+        Filter ((p_partkey#6 = ps_partkey#1) AND (p_brand#9 <> 'Brand#45') AND NOT like(p_type#10, 'MEDIUM POLISHED%') AND p_size#11 IN (49, 14, 23, 45, 19, 3, 36, 9) AND NOT (ps_suppkey#2) = any (
+              Project s_suppkey#15
+                Filter like(s_comment#21, '%Customer%Complaints%')
+                  Scan supplier [s_suppkey#15, s_comment#21]
+            ))
+          Join cross
+            Scan partsupp [ps_partkey#1, ps_suppkey#2]
+            Scan part [p_partkey#6, p_brand#9, p_type#10, p_size#11]
+
+-- Q17
+SELECT
+    sum(l_extendedprice) / 7.0 AS avg_yearly
+FROM
+    lineitem,
+    part
+WHERE
+    p_partkey = l_partkey
+    AND p_brand = 'Brand#23'
+    AND p_container = 'MED BOX'
+    AND l_quantity < (
+        SELECT
+            0.2 * avg(l_quantity)
+        FROM
+            lineitem
+        WHERE
+            l_partkey = p_partkey);
+----
+Output avg_yearly#45 DOUBLE
+  Project avg_yearly#45 = (cast(sum#44 AS DOUBLE) / 7.0)
+    Aggregate
+        sum#44 = sum(l_extendedprice#6)
+      Filter ((p_partkey#17 = l_partkey#2) AND (p_brand#20 = 'Brand#23') AND (p_container#23 = 'MED BOX') AND (cast(l_quantity#5 AS DOUBLE) < scalar outer #17 (
+            Project 0.2 * avg(l_quantity)#43 = (0.2 * avg#42)
+              Aggregate
+                  avg#42 = avg(cast(l_quantity#30 AS DOUBLE))
+                Filter (l_partkey#27 = p_partkey#17)
+                  Scan lineitem [l_partkey#27, l_quantity#30]
+          )))
+        Join cross
+          Scan lineitem [l_partkey#2, l_quantity#5, l_extendedprice#6]
+          Scan part [p_partkey#17, p_brand#20, p_container#23]
+
+-- Q18
+SELECT
+    c_name,
+    c_custkey,
+    o_orderkey,
+    o_orderdate,
+    o_totalprice,
+    sum(l_quantity)
+FROM
+    customer,
+    orders,
+    lineitem
+WHERE
+    o_orderkey IN (
+        SELECT
+            l_orderkey
+        FROM
+            lineitem
+        GROUP BY
+            l_orderkey
+        HAVING
+            sum(l_quantity) > 300)
+    AND c_custkey = o_custkey
+    AND o_orderkey = l_orderkey
+GROUP BY
+    c_name,
+    c_custkey,
+    o_orderkey,
+    o_orderdate,
+    o_totalprice
+ORDER BY
+    o_totalprice DESC,
+    o_orderdate
+LIMIT 100;
+----
+Output c_name#2 VARCHAR NOT NULL, c_custkey#1 BIGINT NOT NULL, o_orderkey#9 BIGINT NOT NULL, o_orderdate#13 DATE NOT NULL, o_totalprice#12 DECIMAL(15,2) NOT NULL, sum(l_quantity)#51 DECIMAL(38,2)
+  Limit 100
+    Sort o_totalprice#12 DESC, o_orderdate#13
+      Project c_name#2, c_custkey#1, o_orderkey#9, o_orderdate#13, o_totalprice#12, sum(l_quantity)#51
+        Aggregate by c_name#2, c_custkey#1, o_orderkey#9, o_orderdate#13, o_totalprice#12
+            sum#51 = sum(l_quantity#22)
+          Filter ((o_orderkey#9) = any (
+                Project l_orderkey#34
+                  Filter (sum#50 > 300.00)
+                    Aggregate by l_orderkey#34
+                        sum#50 = sum(l_quantity#38)
+                      Scan lineitem [l_orderkey#34, l_quantity#38]
+              ) AND (c_custkey#1 = o_custkey#10) AND (o_orderkey#9 = l_orderkey#18))
+            Join cross
+              Join cross
+                Scan customer [c_custkey#1, c_name#2]
+                Scan orders [o_orderkey#9, o_custkey#10, o_totalprice#12, o_orderdate#13]
+              Scan lineitem [l_orderkey#18, l_quantity#22]
+
+-- Q19
+SELECT
+    sum(l_extendedprice * (1 - l_discount)) AS revenue
+FROM
+    lineitem,
+    part
+WHERE (p_partkey = l_partkey
+    AND p_brand = 'Brand#12'
+    AND p_container IN ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG')
+    AND l_quantity >= 1
+    AND l_quantity <= 1 + 10
+    AND p_size BETWEEN 1 AND 5
+    AND l_shipmode IN ('AIR', 'AIR REG')
+    AND l_shipinstruct = 'DELIVER IN PERSON')
+    OR (p_partkey = l_partkey
+        AND p_brand = 'Brand#23'
+        AND p_container IN ('MED BAG', 'MED BOX', 'MED PKG', 'MED PACK')
+        AND l_quantity >= 10
+        AND l_quantity <= 10 + 10
+        AND p_size BETWEEN 1 AND 10
+        AND l_shipmode IN ('AIR', 'AIR REG')
+        AND l_shipinstruct = 'DELIVER IN PERSON')
+    OR (p_partkey = l_partkey
+        AND p_brand = 'Brand#34'
+        AND p_container IN ('LG CASE', 'LG BOX', 'LG PACK', 'LG PKG')
+        AND l_quantity >= 20
+        AND l_quantity <= 20 + 10
+        AND p_size BETWEEN 1 AND 15
+        AND l_shipmode IN ('AIR', 'AIR REG')
+        AND l_shipinstruct = 'DELIVER IN PERSON');
+----
+Output revenue#26 DECIMAL(38,4)
+  Project revenue#26
+    Aggregate
+        sum#26 = sum((l_extendedprice#6 * (1.00 - cast(l_discount#7 AS DECIMAL(16,2)))))
+      Filter (((p_partkey#17 = l_partkey#2) AND (p_brand#20 = 'Brand#12') AND p_container#23 IN ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG') AND (l_quantity#5 >= 1.00) AND (l_quantity#5 <= cast((1 + 10) AS DECIMAL(15,2))) AND ((p_size#22 >= 1) AND (p_size#22 <= 5)) AND l_shipmode#15 IN ('AIR', 'AIR REG') AND (l_shipinstruct#14 = 'DELIVER IN PERSON')) OR ((p_partkey#17 = l_partkey#2) AND (p_brand#20 = 'Brand#23') AND p_container#23 IN ('MED BAG', 'MED BOX', 'MED PKG', 'MED PACK') AND (l_quantity#5 >= 10.00) AND (l_quantity#5 <= cast((10 + 10) AS DECIMAL(15,2))) AND ((p_size#22 >= 1) AND (p_size#22 <= 10)) AND l_shipmode#15 IN ('AIR', 'AIR REG') AND (l_shipinstruct#14 = 'DELIVER IN PERSON')) OR ((p_partkey#17 = l_partkey#2) AND (p_brand#20 = 'Brand#34') AND p_container#23 IN ('LG CASE', 'LG BOX', 'LG PACK', 'LG PKG') AND (l_quantity#5 >= 20.00) AND (l_quantity#5 <= cast((20 + 10) AS DECIMAL(15,2))) AND ((p_size#22 >= 1) AND (p_size#22 <= 15)) AND l_shipmode#15 IN ('AIR', 'AIR REG') AND (l_shipinstruct#14 = 'DELIVER IN PERSON')))
+        Join cross
+          Scan lineitem [l_partkey#2, l_quantity#5, l_extendedprice#6, l_discount#7, l_shipinstruct#14, l_shipmode#15]
+          Scan part [p_partkey#17, p_brand#20, p_size#22, p_container#23]
+
+-- Q20
+SELECT
+    s_name,
+    s_address
+FROM
+    supplier,
+    nation
+WHERE
+    s_suppkey IN (
+        SELECT
+            ps_suppkey
+        FROM
+            partsupp
+        WHERE
+            ps_partkey IN (
+                SELECT
+                    p_partkey
+                FROM
+                    part
+                WHERE
+                    p_name LIKE 'forest%')
+                AND ps_availqty > (
+                    SELECT
+                        0.5 * sum(l_quantity)
+                    FROM
+                        lineitem
+                    WHERE
+                        l_partkey = ps_partkey
+                        AND l_suppkey = ps_suppkey
+                        AND l_shipdate >= CAST('1994-01-01' AS date)
+                        AND l_shipdate < CAST('1995-01-01' AS date)))
+            AND s_nationkey = n_nationkey
+            AND n_name = 'CANADA'
+        ORDER BY
+            s_name;
+----
+Output s_name#2 VARCHAR NOT NULL, s_address#3 VARCHAR NOT NULL
+  Sort s_name#2
+    Project s_name#2, s_address#3
+      Filter ((s_suppkey#1) = any (
+            Project ps_suppkey#13
+              Filter ((ps_partkey#12) = any (
+                    Project p_partkey#17
+                      Filter like(p_name#18, 'forest%')
+                        Scan part [p_partkey#17, p_name#18]
+                  ) AND (cast(ps_availqty#14 AS DECIMAL(38,3)) > scalar outer #12 #13 (
+                    Project 0.5 * sum(l_quantity)#43 = (0.5 * sum#42)
+                      Aggregate
+                          sum#42 = sum(l_quantity#30)
+                        Filter ((l_partkey#27 = ps_partkey#12) AND (l_suppkey#28 = ps_suppkey#13) AND (l_shipdate#36 >= DATE '1994-01-01') AND (l_shipdate#36 < DATE '1995-01-01'))
+                          Scan lineitem [l_partkey#27, l_suppkey#28, l_quantity#30, l_shipdate#36]
+                  )))
+                Scan partsupp [ps_partkey#12, ps_suppkey#13, ps_availqty#14]
+          ) AND (s_nationkey#4 = n_nationkey#8) AND (n_name#9 = 'CANADA'))
+        Join cross
+          Scan supplier [s_suppkey#1, s_name#2, s_address#3, s_nationkey#4]
+          Scan nation [n_nationkey#8, n_name#9]
+
+-- Q21
+SELECT
+    s_name,
+    count(*) AS numwait
+FROM
+    supplier,
+    lineitem l1,
+    orders,
+    nation
+WHERE
+    s_suppkey = l1.l_suppkey
+    AND o_orderkey = l1.l_orderkey
+    AND o_orderstatus = 'F'
+    AND l1.l_receiptdate > l1.l_commitdate
+    AND EXISTS (
+        SELECT
+            *
+        FROM
+            lineitem l2
+        WHERE
+            l2.l_orderkey = l1.l_orderkey
+            AND l2.l_suppkey <> l1.l_suppkey)
+    AND NOT EXISTS (
+        SELECT
+            *
+        FROM
+            lineitem l3
+        WHERE
+            l3.l_orderkey = l1.l_orderkey
+            AND l3.l_suppkey <> l1.l_suppkey
+            AND l3.l_receiptdate > l3.l_commitdate)
+    AND s_nationkey = n_nationkey
+    AND n_name = 'SAUDI ARABIA'
+GROUP BY
+    s_name
+ORDER BY
+    numwait DESC,
+    s_name
+LIMIT 100;
+----
+Output s_name#2 VARCHAR NOT NULL, numwait#69 BIGINT NOT NULL
+  Limit 100
+    Sort numwait#69 DESC, s_name#2
+      Project s_name#2, numwait#69
+        Aggregate by s_name#2
+            count_star#69 = count_star()
+          Filter ((s_suppkey#1 = l_suppkey#10) AND (o_orderkey#24 = l_orderkey#8) AND (o_orderstatus#26 = 'F') AND (l_receiptdate#20 > l_commitdate#19) AND exists outer #8 #10 (
+                Project l_orderkey#37, l_partkey#38, l_suppkey#39, l_linenumber#40, l_quantity#41, l_extendedprice#42, l_discount#43, l_tax#44, l_returnflag#45, l_linestatus#46, l_shipdate#47, l_commitdate#48, l_receiptdate#49, l_shipinstruct#50, l_shipmode#51, l_comment#52
+                  Filter ((l_orderkey#37 = l_orderkey#8) AND (l_suppkey#39 <> l_suppkey#10))
+                    Scan lineitem AS l2 [l_orderkey#37, l_partkey#38, l_suppkey#39, l_linenumber#40, l_quantity#41, l_extendedprice#42, l_discount#43, l_tax#44, l_returnflag#45, l_linestatus#46, l_shipdate#47, l_commitdate#48, l_receiptdate#49, l_shipinstruct#50, l_shipmode#51, l_comment#52]
+              ) AND NOT exists outer #8 #10 (
+                Project l_orderkey#53, l_partkey#54, l_suppkey#55, l_linenumber#56, l_quantity#57, l_extendedprice#58, l_discount#59, l_tax#60, l_returnflag#61, l_linestatus#62, l_shipdate#63, l_commitdate#64, l_receiptdate#65, l_shipinstruct#66, l_shipmode#67, l_comment#68
+                  Filter ((l_orderkey#53 = l_orderkey#8) AND (l_suppkey#55 <> l_suppkey#10) AND (l_receiptdate#65 > l_commitdate#64))
+                    Scan lineitem AS l3 [l_orderkey#53, l_partkey#54, l_suppkey#55, l_linenumber#56, l_quantity#57, l_extendedprice#58, l_discount#59, l_tax#60, l_returnflag#61, l_linestatus#62, l_shipdate#63, l_commitdate#64, l_receiptdate#65, l_shipinstruct#66, l_shipmode#67, l_comment#68]
+              ) AND (s_nationkey#4 = n_nationkey#33) AND (n_name#34 = 'SAUDI ARABIA'))
+            Join cross
+              Join cross
+                Join cross
+                  Scan supplier [s_suppkey#1, s_name#2, s_nationkey#4]
+                  Scan lineitem AS l1 [l_orderkey#8, l_suppkey#10, l_commitdate#19, l_receiptdate#20]
+                Scan orders [o_orderkey#24, o_orderstatus#26]
+              Scan nation [n_nationkey#33, n_name#34]
+
+-- Q22
+SELECT
+    cntrycode,
+    count(*) AS numcust,
+    sum(c_acctbal) AS totacctbal
+FROM (
+    SELECT
+        substring(c_phone FROM 1 FOR 2) AS cntrycode,
+        c_acctbal
+    FROM
+        customer
+    WHERE
+        substring(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17')
+        AND c_acctbal > (
+            SELECT
+                avg(c_acctbal)
+            FROM
+                customer
+            WHERE
+                c_acctbal > 0.00
+                AND substring(c_phone FROM 1 FOR 2) IN ('13', '31', '23', '29', '30', '18', '17'))
+            AND NOT EXISTS (
+                SELECT
+                    *
+                FROM
+                    orders
+                WHERE
+                    o_custkey = c_custkey)) AS custsale
+GROUP BY
+    cntrycode
+ORDER BY
+    cntrycode;
+----
+Output cntrycode#27 VARCHAR NOT NULL, numcust#28 BIGINT NOT NULL, totacctbal#29 DECIMAL(38,2)
+  Sort cntrycode#27
+    Project cntrycode#27, numcust#28, totacctbal#29
+      Aggregate by cntrycode#27
+          count_star#28 = count_star()
+          sum#29 = sum(c_acctbal#6)
+        Project cntrycode#27 = substring(c_phone#5, 1, 2), c_acctbal#6
+          Filter (substring(c_phone#5, 1, 2) IN ('13', '31', '23', '29', '30', '18', '17') AND (cast(c_acctbal#6 AS DOUBLE) > scalar (
+                Project avg(c_acctbal)#17
+                  Aggregate
+                      avg#17 = avg(cast(c_acctbal#14 AS DOUBLE))
+                    Filter ((c_acctbal#14 > 0.00) AND substring(c_phone#13, 1, 2) IN ('13', '31', '23', '29', '30', '18', '17'))
+                      Scan customer [c_phone#13, c_acctbal#14]
+              )) AND NOT exists outer #1 (
+                Project o_orderkey#18, o_custkey#19, o_orderstatus#20, o_totalprice#21, o_orderdate#22, o_orderpriority#23, o_clerk#24, o_shippriority#25, o_comment#26
+                  Filter (o_custkey#19 = c_custkey#1)
+                    Scan orders [o_orderkey#18, o_custkey#19, o_orderstatus#20, o_totalprice#21, o_orderdate#22, o_orderpriority#23, o_clerk#24, o_shippriority#25, o_comment#26]
+              ))
+            Scan customer [c_custkey#1, c_phone#5, c_acctbal#6]

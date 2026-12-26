@@ -37,6 +37,7 @@ These parts work today, as Zig libraries:
 - Read a folder of Markdown files as a table, with their front matter as columns.
 - Keep files on a local disk or in S3 storage, tested with MinIO.
 - Parse SQL, and point at the mistakes in it.
+- Plan a query: find its tables and columns, and the type of every result.
 - Hand data to other tools in the [Arrow](https://arrow.apache.org/) layout.
 
 ## Architecture
@@ -69,7 +70,7 @@ flowchart TB
     clients --> server --> engine --> lake --> storage
 
     classDef planned stroke-dasharray: 5 5
-    class console,shell,sdk,bi,api,catalog,jobs,planner,executor,tables planned
+    class console,shell,sdk,bi,api,catalog,jobs,executor,tables planned
 ```
 
 The server, the engine and the tables layer are one binary, written in Zig.

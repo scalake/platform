@@ -1,0 +1,413 @@
+select nope from lineitem
+----
+line 1, column 8: there is no column nope
+  select nope from lineitem
+         ^^^^
+
+select l_quantitty from lineitem
+----
+line 1, column 8: there is no column l_quantitty. Did you mean l_quantity?
+  select l_quantitty from lineitem
+         ^^^^^^^^^^^
+
+select x.l_quantity from lineitem
+----
+line 1, column 8: there is no table x in FROM
+  select x.l_quantity from lineitem
+         ^
+
+select lineitm.l_quantity from lineitem
+----
+line 1, column 8: there is no table lineitm in FROM. Did you mean lineitem?
+  select lineitm.l_quantity from lineitem
+         ^^^^^^^
+
+select * from lineitems
+----
+line 1, column 15: there is no table lineitems. Did you mean lineitem?
+  select * from lineitems
+                ^^^^^^^^^
+
+select * from a.b.lineitem
+----
+line 1, column 15: there is no table a.b.lineitem. Did you mean lineitem?
+  select * from a.b.lineitem
+                ^^^^^^^^^^^^
+
+select n_name from nation a, nation b
+----
+line 1, column 8: n_name is in more than one table. Write a.n_name or b.n_name
+  select n_name from nation a, nation b
+         ^^^^^^
+
+select * from nation, nation
+----
+line 1, column 23: the table nation is there twice. Give one of them another name with AS
+  select * from nation, nation
+                        ^^^^^^
+
+select * from nation join region using (n_name)
+----
+line 1, column 41: there is no column n_name on the right side
+  select * from nation join region using (n_name)
+                                          ^^^^^^
+
+select * from nation natural join lineitem
+----
+line 1, column 15: NATURAL JOIN needs a column that both tables have
+  select * from nation natural join lineitem
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+select n_name.x from nation
+----
+line 1, column 8: VARCHAR has no fields, so there is no x in it
+  select n_name.x from nation
+         ^^^^^^^^
+
+select {'a': 1}.b
+----
+line 1, column 17: there is no field b. Did you mean a?
+  select {'a': 1}.b
+                  ^
+
+select o_orderkey + o_comment from orders
+----
+line 1, column 8: BIGINT + VARCHAR is not possible. Text needs a CAST first
+  select o_orderkey + o_comment from orders
+         ^^^^^^^^^^^^^^^^^^^^^^
+
+select o_orderdate + 1.5 from orders
+----
+line 1, column 8: DATE + DECIMAL(2,1) is not possible
+  select o_orderdate + 1.5 from orders
+         ^^^^^^^^^^^^^^^^^
+
+select * from orders where o_orderkey = o_comment
+----
+line 1, column 28: BIGINT = VARCHAR is not possible. Text needs a CAST first
+  select * from orders where o_orderkey = o_comment
+                             ^^^^^^^^^^^^^^^^^^^^^^
+
+select * from orders where o_orderdate > 5
+----
+line 1, column 28: DATE > INTEGER is not possible
+  select * from orders where o_orderdate > 5
+                             ^^^^^^^^^^^^^^^
+
+select * from orders where o_orderdate > 'yesterday'
+----
+line 1, column 42: this is no DATE
+  select * from orders where o_orderdate > 'yesterday'
+                                           ^^^^^^^^^^^
+
+select * from orders where o_orderkey
+----
+line 1, column 28: WHERE needs a condition, but this is BIGINT
+  select * from orders where o_orderkey
+                             ^^^^^^^^^^
+
+select not 1
+----
+line 1, column 12: NOT needs a condition, but this is INTEGER
+  select not 1
+             ^
+
+select case when 1 then 2 end
+----
+line 1, column 18: WHEN needs a condition, but this is INTEGER
+  select case when 1 then 2 end
+                   ^
+
+select case when true then 1 else date '2024-01-01' end
+----
+line 1, column 35: the results of CASE need one type, but INTEGER and DATE have none in common
+  select case when true then 1 else date '2024-01-01' end
+                                    ^^^^^^^^^^^^^^^^^
+
+select [1, date '2024-01-01']
+----
+line 1, column 12: the values of a list need one type, but INTEGER and DATE have none in common
+  select [1, date '2024-01-01']
+             ^^^^^^^^^^^^^^^^^
+
+select o_orderkey in (1, true) from orders
+----
+line 1, column 26: the values of IN need one type, but BIGINT and BOOLEAN have none in common
+  select o_orderkey in (1, true) from orders
+                           ^^^^
+
+select -o_comment from orders
+----
+line 1, column 8: - needs a number, but this is VARCHAR
+  select -o_comment from orders
+         ^^^^^^^^^^
+
+select cast(o_orderdate as integer) from orders
+----
+line 1, column 13: DATE cannot become INTEGER
+  select cast(o_orderdate as integer) from orders
+              ^^^^^^^^^^^
+
+select cast('abc' as integer)
+----
+line 1, column 13: this is no INTEGER
+  select cast('abc' as integer)
+              ^^^^^
+
+select cast(300 as tinyint)
+----
+line 1, column 13: this value is too large for TINYINT
+  select cast(300 as tinyint)
+              ^^^
+
+select cast(1 as nothing)
+----
+line 1, column 18: there is no type nothing
+  select cast(1 as nothing)
+                   ^^^^^^^
+
+select lenght('a')
+----
+line 1, column 8: there is no function lenght. Did you mean length?
+  select lenght('a')
+         ^^^^^^
+
+select substring(1, 'a')
+----
+line 1, column 8: substring takes (VARCHAR, BIGINT[, BIGINT]), not (INTEGER, VARCHAR)
+  select substring(1, 'a')
+         ^^^^^^^^^^^^^^^^^
+
+select substring('a')
+----
+line 1, column 8: substring takes (VARCHAR, BIGINT[, BIGINT]), not (VARCHAR)
+  select substring('a')
+         ^^^^^^^^^^^^^^
+
+select lower(distinct 'a')
+----
+line 1, column 8: lower is no aggregate: DISTINCT, ORDER BY, FILTER and OVER cannot stand here
+  select lower(distinct 'a')
+         ^^^^^^^^^^^^^^^^^^^
+
+select sum(o_comment) from orders
+----
+line 1, column 8: sum takes (NUMBER) or (INTERVAL), not (VARCHAR)
+  select sum(o_comment) from orders
+         ^^^^^^^^^^^^^^
+
+select sum(sum(o_orderkey)) from orders
+----
+line 1, column 12: sum cannot stand within another aggregate
+  select sum(sum(o_orderkey)) from orders
+             ^^^^^^^^^^^^^^^
+
+select sum(o_orderkey) + o_custkey from orders
+----
+line 1, column 26: o_custkey has a value for each row, but the aggregates give one row for all. Add GROUP BY o_custkey, or put it in an aggregate
+  select sum(o_orderkey) + o_custkey from orders
+                           ^^^^^^^^^
+
+select o_custkey, o_orderkey from orders group by o_custkey
+----
+line 1, column 19: o_orderkey is not in GROUP BY. Add it there, or put it in an aggregate like ANY_VALUE(o_orderkey)
+  select o_custkey, o_orderkey from orders group by o_custkey
+                    ^^^^^^^^^^
+
+select * from orders where sum(o_orderkey) > 1
+----
+line 1, column 28: sum cannot stand in WHERE. HAVING is for conditions on groups
+  select * from orders where sum(o_orderkey) > 1
+                             ^^^^^^^^^^^^^^^
+
+select o_custkey from orders group by sum(o_orderkey)
+----
+line 1, column 39: sum cannot stand in GROUP BY
+  select o_custkey from orders group by sum(o_orderkey)
+                                        ^^^^^^^^^^^^^^^
+
+select o_custkey x from orders where x = 1
+----
+line 1, column 38: x is a name of the result, which WHERE cannot use yet. Repeat its expression
+  select o_custkey x from orders where x = 1
+                                       ^
+
+select 1 from orders having row_number() over () = 1
+----
+line 1, column 29: a window function cannot stand in HAVING. QUALIFY is for conditions on them
+  select 1 from orders having row_number() over () = 1
+                              ^^^^^^^^^^^^^^^^^^^^
+
+select row_number() from orders
+----
+line 1, column 8: row_number needs OVER (...)
+  select row_number() from orders
+         ^^^^^^^^^^^^
+
+select sum(row_number() over ()) from orders
+----
+line 1, column 12: row_number cannot stand within another aggregate
+  select sum(row_number() over ()) from orders
+             ^^^^^^^^^^^^^^^^^^^^
+
+select rank() over w from orders
+----
+line 1, column 20: there is no window w
+  select rank() over w from orders
+                     ^
+
+select sum(o_orderkey) over (rows between 1 following and 1 preceding) from orders
+----
+line 1, column 8: this window ends before it starts
+  select sum(o_orderkey) over (rows between 1 following and 1 precedi
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+select sum(o_orderkey) over (order by o_comment range between 1 preceding and current row) from orders
+----
+line 1, column 63: INTEGER is no distance between values of VARCHAR
+  lect sum(o_orderkey) over (order by o_comment range between 1 preceding and current row) from orders
+                                                              ^
+
+select o_orderkey from orders qualify o_orderkey = 1
+----
+line 1, column 39: QUALIFY needs a window function. HAVING and WHERE are for the rest
+  select o_orderkey from orders qualify o_orderkey = 1
+                                        ^^^^^^^^^^^^^^
+
+select o_orderkey from orders order by 2
+----
+line 1, column 40: there is no column 2, the result has 1
+  select o_orderkey from orders order by 2
+                                         ^
+
+select distinct o_orderkey from orders order by o_custkey
+----
+line 1, column 49: with DISTINCT, ORDER BY can only use what is selected
+  select distinct o_orderkey from orders order by o_custkey
+                                                  ^^^^^^^^^
+
+select o_orderkey from orders limit 1.5
+----
+line 1, column 37: LIMIT needs a whole number
+  select o_orderkey from orders limit 1.5
+                                      ^^^
+
+select o_orderkey from orders limit -1
+----
+line 1, column 37: LIMIT cannot be negative
+  select o_orderkey from orders limit -1
+                                      ^^
+
+select 1 union select 1, 2
+----
+line 1, column 1: the queries have 1 and 2 columns, but need the same number
+  select 1 union select 1, 2
+  ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+select 1 union select date '2024-01-01'
+----
+line 1, column 1: the queries' columns 1 need one type, but INTEGER and DATE have none in common
+  select 1 union select date '2024-01-01'
+  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+values (1), (1, 2)
+----
+line 1, column 14: this row has 2 values, the first one has 1
+  values (1), (1, 2)
+               ^^^^
+
+select (select 1, 2)
+----
+line 1, column 8: a query in place of a value needs one column, this one has 2
+  select (select 1, 2)
+         ^^^^^^^^^^^^^
+
+select 1 in (select 1, 2)
+----
+line 1, column 14: this query needs 1 column to compare with, it has 2
+  select 1 in (select 1, 2)
+               ^^^^^^^^^^^
+
+select o_comment in (select n_nationkey from nation) from orders
+----
+line 1, column 8: VARCHAR = INTEGER is not possible. Text needs a CAST first
+  select o_comment in (select n_nationkey from nation) from orders
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+with a as (select 1), a as (select 2) select * from a
+----
+line 1, column 23: the name a is used twice in WITH
+  with a as (select 1), a as (select 2) select * from a
+                        ^
+
+with recursive a as (select 1 x union all select x from a) select * from a
+----
+line 1, column 57: a recursive query is not supported yet
+  with recursive a as (select 1 x union all select x from a) select * from a
+                                                          ^
+
+select * from (select 1) t(a, b)
+----
+line 1, column 31: there are 2 names for 1 column
+  select * from (select 1) t(a, b)
+                                ^
+
+select * exclude (nope) from nation
+----
+line 1, column 19: there is no column nope in *
+  select * exclude (nope) from nation
+                    ^^^^
+
+select *
+----
+line 1, column 8: * needs a FROM
+  select *
+         ^
+
+select count(distinct *) from nation
+----
+line 1, column 8: COUNT(DISTINCT *) is not supported
+  select count(distinct *) from nation
+         ^^^^^^^^^^^^^^^^^
+
+select ?
+----
+line 1, column 8: parameters are not supported yet
+  select ?
+         ^
+
+select extract(moon from date '2024-01-01')
+----
+line 1, column 8: there is no part moon of a date
+  select extract(moon from date '2024-01-01')
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+select * from generate_series(1, 2)
+----
+line 1, column 15: there is no table function generate_series
+  select * from generate_series(1, 2)
+                ^^^^^^^^^^^^^^^^^^^^^
+
+select * from 'a.parquet'
+----
+line 1, column 15: reading files is not supported yet
+  select * from 'a.parquet'
+                ^^^^^^^^^^^
+
+select grouping(n_name) from nation group by n_regionkey
+----
+line 1, column 17: GROUPING takes expressions of GROUP BY, this is none
+  select grouping(n_name) from nation group by n_regionkey
+                  ^^^^^^
+
+select interval 'abc' day
+----
+line 1, column 17: a number is needed before the unit
+  select interval 'abc' day
+                  ^^^^^
+
+select 0.0000000000000000000000000000000000001 * 0.01
+----
+line 1, column 8: this product has more than 38 digits after the point. Cast one side to DOUBLE or to fewer digits
+  select 0.0000000000000000000000000000000000001 * 0.01
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

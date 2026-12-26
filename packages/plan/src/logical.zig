@@ -1,0 +1,135 @@
+//! Logical plans: what a query computes, with every name resolved and every
+//! cast written out.
+
+const types = @import("types");
+const sql = @import("sql");
+const functions = @import("functions.zig");
+pub const DataType = types.DataType;
+
+/// Unique in a plan. A column keeps it through all nodes that hand it on.
+pub const Id = u32;
+
+pub const Column = struct {
+    id: Id,
+    name: []const u8,
+    type: DataType,
+    nullable: bool = true,
+};
+
+pub const Expr = struct {
+    type: DataType,
+    nullable: bool = true,
+    span: sql.Span,
+    /// A literal without a type of its own: it takes the one that is needed
+    is_literal: bool = false,
+    kind: Kind,
+
+    pub const Kind = union(enum) {
+        constant: types.Value,
+        column: Column,
+        cast: struct { operand: *const Expr, is_try: bool },
+        call: struct { function: *const functions.Function, arguments: []const Expr },
+        @"and": []const Expr,
+        @"or": []const Expr,
+        not: *const Expr,
+        is_null: *const Expr,
+        /// `=` and `<>` that take null for a value
+        distinct: struct { left: *const Expr, right: *const Expr, negated: bool },
+        in: struct { operand: *const Expr, items: []const Expr },
+        case: struct { branches: []const Branch, otherwise: *const Expr },
+        @"struct": []const Expr,
+        list: []const Expr,
+        map: []const Pair,
+        field: struct { operand: *const Expr, index: usize },
+        subquery: Subquery,
+    };
+    pub const Branch = struct { when: Expr, then: Expr };
+    pub const Pair = struct { key: Expr, value: Expr };
+
+    pub const Subquery = struct {
+        plan: *const Node,
+        /// Columns of the plan that are compared or returned
+        columns: []const Column,
+        /// Columns of the queries around it
+        outer: []const Id,
+        kind: union(enum) {
+            scalar,
+            exists,
+            /// `operands op ANY (plan)`, IN is `=`
+            any: struct { op: *const functions.Function, operands: []const Expr },
+            all: struct { op: *const functions.Function, operands: []const Expr },
+        },
+    };
+
+    pub fn isNull(e: Expr) bool {
+        return e.kind == .constant and e.kind.constant == .null;
+    }
+};
+
+pub const Order = struct { expr: Expr, descending: bool, nulls_first: bool };
+
+/// An expression with the column it makes
+pub const Named = struct { column: Column, expr: Expr };
+
+pub const Aggregate = struct {
+    column: Column,
+    function: *const functions.Function,
+    arguments: []const Expr,
+    distinct: bool = false,
+    order_by: []const Order = &.{},
+    filter: ?Expr = null,
+};
+
+pub const WindowCall = struct {
+    column: Column,
+    function: *const functions.Function,
+    arguments: []const Expr,
+    distinct: bool = false,
+    ignore_nulls: bool = false,
+    filter: ?Expr = null,
+    partition_by: []const Expr,
+    order_by: []const Order,
+    frame: Frame,
+
+    pub const Frame = struct {
+        unit: enum { rows, range, groups },
+        start: Bound,
+        end: Bound,
+        exclude: enum { none, current, group, ties } = .none,
+    };
+    pub const Bound = union(enum) { unbounded_preceding, preceding: Expr, current, following: Expr, unbounded_following };
+};
+
+pub const Node = union(enum) {
+    /// One row without columns
+    one,
+    scan: Scan,
+    values: struct { columns: []const Column, rows: []const []const Expr },
+    filter: struct { input: *const Node, predicate: Expr },
+    project: struct { input: *const Node, items: []const Named },
+    aggregate: struct {
+        input: *const Node,
+        keys: []const Named,
+        /// Each lists the keys that are grouped by. The others are null there.
+        sets: []const []const usize,
+        calls: []const Aggregate,
+    },
+    window: struct { input: *const Node, calls: []const WindowCall },
+    join: struct { left: *const Node, right: *const Node, kind: JoinKind, condition: ?Expr },
+    sort: struct { input: *const Node, by: []const Order },
+    limit: struct { input: *const Node, limit: ?u64, offset: u64 },
+    /// One row for each value of `on`, or of `columns` if there are none
+    distinct: struct { input: *const Node, on: []const Expr, columns: []const Column },
+    set: struct { op: enum { @"union", intersect, except }, all: bool, columns: []const Column, inputs: []const Input },
+    /// Computes `plan` once for all `cte` nodes with this index in `input`
+    with: struct { index: usize, name: []const u8, plan: *const Node, columns: []const Column, input: *const Node },
+    cte: struct { index: usize, name: []const u8, columns: []const Column },
+
+    /// The columns of a branch, in the order of the result
+    pub const Input = struct { node: *const Node, columns: []const Column };
+    pub const JoinKind = enum { inner, left, right, full, cross, semi, anti };
+    /// Only what the query uses
+    pub const Scan = struct { table: []const u8, alias: ?[]const u8, columns: []const Column };
+};
+
+pub const Plan = struct { root: *const Node, columns: []const Column };

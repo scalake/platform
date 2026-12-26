@@ -1,0 +1,33 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: zig
+layer: library
+tags: [zig]
+dependsOn: [types, sql]
+
+project:
+  title: Scalake plan
+  description: Resolves names and types, and plans queries.
+
+fileGroups:
+  dependencies:
+    - /packages/{types,sql}/src/**/*
+    - /packages/{types,sql}/build.zig
+    - /packages/{types,sql}/build.zig.zon
+
+tasks:
+  test:
+    inputs:
+      - group://dependencies
+
+  # DuckDB is a test tool and never ships.
+  interop:
+    description: Compare the names and types of our results with DuckDB. Needs uv
+    script: >-
+      zig build interop &&
+      uv run --no-project --with duckdb==2.0.1 python tests/interop.py
+    toolchains: system
+    inputs:
+      - group://zig
+      - group://dependencies
+      - /.prototools
