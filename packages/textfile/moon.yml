@@ -1,0 +1,33 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: zig
+layer: library
+tags: [zig]
+dependsOn: [types, columnar, storage]
+
+project:
+  title: Scalake text files
+  description: Reads and writes CSV and JSON files.
+
+fileGroups:
+  dependencies:
+    - /packages/{types,columnar,storage}/src/**/*
+    - /packages/{types,columnar,storage}/build.zig
+    - /packages/{types,columnar,storage}/build.zig.zon
+
+tasks:
+  test:
+    inputs:
+      - group://dependencies
+
+  # Python and JSONTestSuite are test tools and never ship.
+  interop:
+    description: Compare with Python's csv and json modules, on JSONTestSuite and random files. Needs uv
+    script: >-
+      zig build interop fuzz-install &&
+      uv run --no-project --with pyarrow==27.0.0 python tests/interop.py
+    toolchains: system
+    inputs:
+      - group://zig
+      - group://dependencies
+      - /.prototools

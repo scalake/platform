@@ -1,0 +1,12 @@
+.{
+    .name = .textfile,
+    .version = "0.0.1",
+    .fingerprint = 0xd24e03ee6d570124,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .types = .{ .path = "../types" },
+        .columnar = .{ .path = "../columnar" },
+        .storage = .{ .path = "../storage" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}
