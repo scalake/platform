@@ -13,6 +13,7 @@
 <p align="center">
   <a href="https://scalake.github.io/platform/">Website</a> ·
   <a href="#features">Features</a> ·
+  <a href="#web-console">Web console</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#build-from-source">Build from source</a> ·
   <a href="#license">License</a>
@@ -43,6 +44,51 @@ These parts work today, as Zig libraries:
 - Join tables: INNER, LEFT, RIGHT, FULL, CROSS, SEMI and ANTI.
 - Query Parquet, CSV, JSON and Markdown files with SQL, in a folder or in S3. Sorting, subqueries and UNION are not built yet.
 - Hand data to other tools in the [Arrow](https://arrow.apache.org/) layout.
+
+## Web console
+
+This is a preview. There is no server behind it yet, so everything it shows is
+made-up sample data. Run it with `moon run console:dev`.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/dashboards-dark.webp">
+  <img src=".github/screenshots/dashboards-light.webp" alt="A dashboard with revenue, orders and returns, and charts by country">
+</picture>
+
+<table>
+  <tr>
+    <td width="50%">
+      <b>SQL editor</b><br/>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/sql-dark.webp">
+        <img src=".github/screenshots/sql-light.webp" alt="The SQL editor with a query and a chart of its rows">
+      </picture>
+    </td>
+    <td width="50%">
+      <b>Pipelines</b><br/>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/pipelines-dark.webp">
+        <img src=".github/screenshots/pipelines-light.webp" alt="The tables of a pipeline as a graph, and how long its updates took">
+      </picture>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <b>Compute</b><br/>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/compute-dark.webp">
+        <img src=".github/screenshots/compute-light.webp" alt="The load, memory and disk of three machines">
+      </picture>
+    </td>
+    <td width="50%">
+      <b>Query history</b><br/>
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/history-dark.webp">
+        <img src=".github/screenshots/history-light.webp" alt="Queries in each hour, and where their time went">
+      </picture>
+    </td>
+  </tr>
+</table>
 
 ## Architecture
 
