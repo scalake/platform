@@ -25,9 +25,11 @@ tasks:
     description: Compare with pyarrow and DuckDB, on the apache/parquet-testing files, random tables and TPC-H. Needs uv
     script: >-
       zig build interop fuzz-install &&
-      uv run --no-project --with pyarrow==27.0.0 --with duckdb==2.0.1 python tests/all.py
+      uv run --no-project --with pyarrow==27.0.0 --with duckdb==2.0.1 python tests/all.py $INTEROP_PARTS
     toolchains: system
     inputs:
+      # A run of some parts is not a run of all
+      - $INTEROP_PARTS
       - group://zig
       - group://dependencies
       - /.prototools

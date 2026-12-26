@@ -1,6 +1,7 @@
 """Runs queries on files and compares the rows with DuckDB's.
 
-Parts, all by default: random, tpch, s3, cancel."""
+Parts, all by default: random, tpch, s3, cancel. random-1 and random-2 are the
+halves of random, for two machines."""
 
 import ctypes
 import json
@@ -300,14 +301,15 @@ def join(threads):
     assert not failures, failures
 
 
-def random_part():
+def random_part(half):
     from multiprocessing import Pool
 
     different_files()
     first = int(os.environ.get("SEED", "0"))
+    seeds = {None: range(24), 1: range(12), 2: range(12, 24)}[half]
     counts = Counter()
-    with Pool(4) as pool:
-        for c in pool.imap_unordered(random_queries, range(first, first + 24)):
+    with Pool(min(8, os.cpu_count())) as pool:
+        for c in pool.imap_unordered(random_queries, [first + s for s in seeds]):
             counts += c
     print("random queries:", json.dumps(dict(counts)), flush=True)
     assert all(counts[f"{kind} the same"] > 500 for kind in WANTED), counts
@@ -315,8 +317,10 @@ def random_part():
 
 def main():
     parts = sys.argv[1:] or ["random", "tpch", "s3", "cancel"]
-    if "random" in parts:
-        random_part()
+    assert set(parts) <= {"random", "random-1", "random-2", "tpch", "s3", "cancel"}, parts
+    for name, half in {"random": None, "random-1": 1, "random-2": 2}.items():
+        if name in parts:
+            random_part(half)
     if set(parts) & {"tpch", "s3", "cancel"}:
         with tempfile.TemporaryDirectory() as folder:
             lineitem(folder)
