@@ -126,12 +126,12 @@ pub const Context = struct {
     }
 
     /// Whether an operator that holds this many bytes should write them to disk.
-    /// Half of the limit stays free for what others need, and for sorting. Few
-    /// bytes are not worth it.
-    pub fn isCrowded(ctx: *const Context, held: usize) bool {
+    /// Few bytes are not worth it. `share`: the query may use one part in so many
+    /// before; the rest is for what the operator needs to go on, and for others.
+    pub fn isCrowded(ctx: *const Context, held: usize, share: usize) bool {
         if (ctx.spill == null) return false;
         const all = ctx.whole orelse ctx;
-        return all.memory_used.load(.monotonic) > all.memory_limit / 2 and held > all.memory_limit / 64;
+        return all.memory_used.load(.monotonic) > all.memory_limit / share and held > all.memory_limit / 64;
     }
 
     /// Says why there is no memory, if it was the limit
@@ -649,7 +649,8 @@ fn splitGroups(b: *crews.Builder, a: @FieldType(Node, "aggregate")) Error!crews.
     const workers = blk: {
         errdefer input.close();
         const workers = try arena.alloc(group.Group, count);
-        for (workers, input.operators, 0..) |*w, o, i| w.* = try .init(input.contexts[i], arena, o, a);
+        const column_types = try typesOf(arena, a.input, input.operators[0].ids);
+        for (workers, input.operators, 0..) |*w, o, i| w.* = try .init(input.contexts[i], arena, o, o.ids, column_types, a);
         break :blk workers;
     };
     if (count == 1) {
@@ -739,14 +740,14 @@ fn buildOne(ctx: *Context, arena: Allocator, node: *const Node, keep: ?usize) Er
             const self = try arena.create(group.Group);
             const input = try build(ctx, arena, a.input);
             errdefer input.close();
-            self.* = try .init(ctx, arena, input, a);
+            self.* = try .init(ctx, arena, input, input.ids, try typesOf(arena, a.input, input.ids), a);
             return .of(group.Group, self, ids);
         },
         .distinct => |d| {
             const self = try arena.create(group.Distinct);
             const input = try build(ctx, arena, d.input);
             errdefer input.close();
-            self.* = try .init(ctx, arena, input, d);
+            self.* = try .init(ctx, arena, input, try typesOf(arena, d.input, input.ids), d);
             return .of(group.Distinct, self, input.ids);
         },
         .join => |j| {
@@ -779,16 +780,16 @@ fn buildOne(ctx: *Context, arena: Allocator, node: *const Node, keep: ?usize) Er
                 for (at, from.columns) |*a, column| a.* = std.mem.indexOfScalar(Id, input.operator.ids, column.id).?;
             }
             const ids = try idsOf(arena, s.columns);
+            const column_types = try arena.alloc(types.DataType, s.columns.len);
+            for (column_types, s.columns) |*t, column| t.* = column.type;
             if (s.op == .@"union") {
                 const self = try arena.create(sets.Union);
                 self.* = .{ .base = .init(ctx), .inputs = inputs };
                 if (s.all) return .of(sets.Union, self, ids);
                 const distinct = try arena.create(group.Distinct);
-                distinct.* = try .init(ctx, arena, .of(sets.Union, self, ids), .{ .input = node, .on = &.{}, .columns = s.columns });
+                distinct.* = try .init(ctx, arena, .of(sets.Union, self, ids), column_types, .{ .input = node, .on = &.{}, .columns = s.columns });
                 return .of(group.Distinct, distinct, ids);
             }
-            const column_types = try arena.alloc(types.DataType, s.columns.len);
-            for (column_types, s.columns) |*t, column| t.* = column.type;
             const self = try arena.create(sets.Compare);
             self.* = .{ .base = .init(ctx), .inputs = inputs, .types = column_types, .is_except = s.op == .except, .all = s.all, .table = .{ .gpa = ctx.allocator() } };
             return .of(sets.Compare, self, ids);
@@ -1443,4 +1444,69 @@ test "a sort that does not fit goes to disk, in the same order" {
         }
     }
     try std.testing.expect(at > 50);
+}
+
+test "groups that do not fit go to disk" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/spill", .{tmp.sub_path});
+    defer gpa.free(path);
+    const cases = [_][]const u8{
+        "select range % 7000 + 100000 * count(*) from range(9000) group by range % 7000",
+        "select distinct (range * 7) % 16000 from range(20000)",
+        "select length(k) + 10 * cast(sum(n) as bigint) from (select 'a longer text ' || (range % 5000) as k, range as n from range(9000)) group by k",
+        // Need all rows of a group, in order
+        "select list(range)[2] + count(distinct range % 5) from range(12000) group by range % 6000",
+        "select 10 * count(*) + grouping(a, b) from (select range % 3000 as a, range % 4 as b from range(12000)) group by grouping sets ((a), (a, b), (b), ())",
+    };
+    for (cases) |text| {
+        var answers: [3]std.ArrayList(i64) = undefined;
+        for (&answers, [_]usize{ 1, 1, 4 }, 0..) |*answer, threads, i| {
+            var ctx: Context = .init(gpa);
+            defer ctx.deinit();
+            ctx.batch_rows = 128;
+            ctx.threads = threads;
+            ctx.io = threaded.io();
+            var spill: spills.Spill = .{ .io = threaded.io(), .path = path };
+            ctx.spill = &spill;
+            if (i > 0) ctx.memory_limit = threads * 512 << 10;
+            errdefer std.debug.print("{s} with {d}: {s}\n", .{ text, threads, if (ctx.fault) |f| f.message else "" });
+            var numbers: Numbers = .{ .batches = 0, .size = 0, .arena = .init(gpa) };
+            answer.* = try runTest(&numbers, &ctx, text);
+            std.mem.sort(i64, answer.items, {}, std.sort.asc(i64));
+            if (threads == 1) try std.testing.expectEqual(i > 0, spill.written.load(.monotonic) > 0);
+            try std.testing.expectEqual(0, spill.used.load(.monotonic));
+            try std.testing.expectEqual(0, ctx.memory_used.load(.monotonic));
+        }
+        defer for (&answers) |*answer| answer.deinit(gpa);
+        try std.testing.expectEqualSlices(i64, answers[0].items, answers[1].items);
+        try std.testing.expectEqualSlices(i64, answers[0].items, answers[2].items);
+    }
+    // Reads and writes fail, on one thread and on several
+    var at: usize = 0;
+    while (at < 400) : (at += 1 + at / 2) for (cases[0..2]) |text| for ([_]usize{ 1, 4 }) |threads| {
+        var ctx: Context = .init(gpa);
+        defer ctx.deinit();
+        ctx.batch_rows = 1024;
+        ctx.threads = threads;
+        ctx.io = threaded.io();
+        ctx.memory_limit = threads * 512 << 10;
+        var spill: spills.Spill = .{ .io = threaded.io(), .path = path, .fail_at = at };
+        ctx.spill = &spill;
+        var numbers: Numbers = .{ .batches = 0, .size = 0, .arena = .init(gpa) };
+        const result = runTest(&numbers, &ctx, text);
+        try std.testing.expectEqual(0, spill.used.load(.monotonic));
+        try std.testing.expectEqual(0, ctx.memory_used.load(.monotonic));
+        if (result) |found| {
+            var rows = found;
+            rows.deinit(gpa);
+            try std.testing.expect(spill.calls.load(.monotonic) <= at);
+        } else |err| {
+            try std.testing.expectEqual(error.Failed, err);
+            try std.testing.expect(std.mem.endsWith(u8, ctx.fault.?.message, "the disk failed"));
+        }
+    };
 }

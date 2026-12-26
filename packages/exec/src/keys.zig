@@ -289,6 +289,11 @@ pub const Table = struct {
         return t.count - 1;
     }
 
+    /// Bytes that `deinit` gives back
+    pub fn held(t: *const Table) usize {
+        return t.bytes.capacity + t.ends.capacity * 8 + t.slots.len * 8;
+    }
+
     /// Once nothing is looked up any more
     pub fn forgetSlots(t: *Table) void {
         t.gpa.free(t.slots);
@@ -349,6 +354,11 @@ pub fn lookupIn(tables: []const Table, wanted: Encoded, numbers: []u32, found_in
         }
         at += some.len;
     }
+}
+
+/// Another one of `count` parts at each depth, whatever parts it was in before
+pub fn partOf(key: []const u8, depth: u32, count: usize) u8 {
+    return @intCast(std.hash.Wyhash.hash(depth + 1, key) & (count - 1));
 }
 
 pub fn hash(bytes: []const u8) u64 {

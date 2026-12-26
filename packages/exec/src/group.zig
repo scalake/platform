@@ -8,6 +8,7 @@ const Crew = @import("crew.zig").Crew;
 const aggregates = @import("aggregates.zig");
 const keys = @import("keys.zig");
 const operators = @import("operators.zig");
+const spill = @import("spill.zig");
 const Allocator = std.mem.Allocator;
 const Array = columnar.Array;
 const Base = operators.Base;
@@ -16,6 +17,7 @@ const Context = operators.Context;
 const DataType = types.DataType;
 const Error = operators.Error;
 const Expr = plan.logical.Expr;
+const Id = plan.logical.Id;
 const Operator = operators.Operator;
 const Value = types.Value;
 
@@ -64,6 +66,28 @@ pub const Call = struct {
             .rows => |*r| r.rows.deinit(gpa),
             .grouping => {},
         }
+    }
+
+    /// Forgets all groups, and gives their memory back
+    fn renew(c: *Call, ctx: *Context) void {
+        const gpa = ctx.allocator();
+        if (c.how != .grouping) c.deinit(gpa);
+        if (c.call.distinct) c.seen = .{ .gpa = gpa };
+        switch (c.how) {
+            .state => |*s| s.* = .of(c.call),
+            .rows => |*r| r.rows = .{ .arena = .init(gpa), .argument_count = r.rows.argument_count, .order_by = r.rows.order_by },
+            .grouping => {},
+        }
+    }
+
+    /// About how many bytes it holds for so many groups
+    fn held(c: *const Call, count: usize) usize {
+        const seen = if (c.seen) |s| s.held() else 0;
+        return seen + switch (c.how) {
+            .state => count * 24,
+            .rows => |r| r.rows.arena.queryCapacity() + r.rows.entries.capacity * @sizeOf(aggregates.Rows.Entry),
+            .grouping => 0,
+        };
     }
 
     /// Room for so many groups
@@ -121,10 +145,16 @@ pub const Call = struct {
     }
 };
 
+/// If memory is short, the groups that are there stay. Rows of others go to
+/// disk, divided by their key, and each part is grouped later by itself. So an
+/// aggregate needs no way to write down what it remembers.
 pub const Group = struct {
     base: Base,
     /// Null if the groups come from others
     input: ?Operator,
+    /// The columns of the rows
+    ids: []const Id,
+    column_types: []const DataType,
     node: Node,
     key_types: []const DataType,
     calls: []Call,
@@ -136,10 +166,21 @@ pub const Group = struct {
     count: usize = 0,
     /// The next group to hand out. Null until all rows came.
     at: ?usize = null,
+    /// Where rows of new groups go. Null while all have room.
+    parts: ?spill.Parts = null,
+    /// More rows for the groups that are there
+    more: ?spill.File = null,
+    /// Rows of other groups, for later
+    rest: std.ArrayList(Rest) = .empty,
+    /// How often the rows were divided
+    depth: u32 = 0,
 
+    const Rest = struct { file: spill.File, depth: u32 };
     const Node = @FieldType(plan.logical.Node, "aggregate");
+    /// So many files at a time
+    const part_count = 16;
 
-    pub fn init(ctx: *Context, arena: Allocator, input: ?Operator, node: Node) Error!Group {
+    pub fn init(ctx: *Context, arena: Allocator, input: ?Operator, ids: []const Id, column_types: []const DataType, node: Node) Error!Group {
         const key_types = try arena.alloc(DataType, node.keys.len);
         const originals = try arena.alloc(?aggregates.State, node.keys.len);
         for (key_types, originals, node.keys) |*t, *original, key| {
@@ -163,7 +204,7 @@ pub const Group = struct {
                 c.* = .{ .call = call, .types = &.{}, .how = .{ .grouping = masks } };
             } else c.* = try .init(ctx, arena, call);
         }
-        return .{ .base = .init(ctx), .input = input, .node = node, .key_types = key_types, .calls = calls, .originals = originals, .table = .{ .gpa = ctx.allocator() } };
+        return .{ .base = .init(ctx), .input = input, .ids = ids, .column_types = column_types, .node = node, .key_types = key_types, .calls = calls, .originals = originals, .table = .{ .gpa = ctx.allocator() } };
     }
 
     pub fn close(op: *Group) void {
@@ -171,7 +212,40 @@ pub const Group = struct {
         for (op.originals) |*original| if (original.*) |*o| o.deinit(gpa);
         for (op.calls) |*c| c.deinit(gpa);
         op.table.deinit();
+        if (op.parts) |*parts| parts.close();
+        if (op.more) |*file| file.close(gpa);
+        for (op.rest.items) |*r| r.file.close(gpa);
+        op.rest.deinit(gpa);
         if (op.input) |input| input.close();
+    }
+
+    /// Whether the memory goes to groups, and not for a single one
+    fn isCrowded(op: *const Group) bool {
+        if (op.isTotal()) return false;
+        var held = op.table.held();
+        var grows = op.node.sets.len > 1;
+        for (op.calls) |*c| {
+            held += c.held(op.count);
+            grows = grows or c.seen != null or c.how == .rows;
+        }
+        // Groups that stay may still need more, a row may add one for each set, and
+        // those of several threads are held twice for a moment.
+        return op.base.ctx.isCrowded(held, if (grows or op.base.ctx.is_part) 4 else 2);
+    }
+
+    /// Forgets all groups, and gives their memory back
+    fn renew(op: *Group) void {
+        const gpa = op.base.ctx.allocator();
+        for (op.originals) |*original| if (original.*) |*o| {
+            const t = o.pick.held.type;
+            o.deinit(gpa);
+            o.* = .{ .pick = .{ .how = .first, .held = .{ .type = t }, .by = null } };
+        };
+        for (op.calls) |*c| c.renew(op.base.ctx);
+        op.table.deinit();
+        op.table = .{ .gpa = gpa };
+        op.count = 0;
+        op.at = null;
     }
 
     /// All rows are one group, and that is there without any
@@ -180,12 +254,25 @@ pub const Group = struct {
     }
 
     pub fn next(op: *Group) Error!?Chunk {
-        if (op.at == null) {
-            try op.collect();
-            try op.addEmpty();
-            try op.end();
+        while (true) {
+            if (op.at == null) {
+                if (op.input != null and op.depth == 0) {
+                    try op.collect();
+                    try op.addEmpty();
+                }
+                if (op.more) |*file| {
+                    try op.collectFile(file);
+                    file.close(op.base.ctx.allocator());
+                    op.more = null;
+                }
+                try op.end();
+            }
+            if (try op.hand()) |chunk| return chunk;
+            const next_one = op.rest.pop() orelse return null;
+            op.renew();
+            op.more = next_one.file;
+            op.depth = next_one.depth;
         }
-        return op.hand();
     }
 
     /// Takes all rows in
@@ -193,12 +280,70 @@ pub const Group = struct {
         while (try op.input.?.next()) |chunk| {
             try op.base.ctx.check();
             _ = op.base.arena.reset(op.base.ctx.retained());
-            if (chunk.length > 0) try op.add(chunk);
+            if (chunk.length > 0) try op.addSets(chunk, 0, op.node.sets.len);
         }
+    }
+
+    fn collectFile(op: *Group, file: *const spill.File) Error!void {
+        const ctx = op.base.ctx;
+        var arena_state: std.heap.ArenaAllocator = .init(ctx.allocator());
+        defer arena_state.deinit();
+        for (file.chunks.items, 0..) |place, i| {
+            try ctx.check();
+            _ = arena_state.reset(ctx.retained());
+            _ = op.base.arena.reset(ctx.retained());
+            const chunk = try file.read(ctx, arena_state.allocator(), i, op.column_types);
+            // It was written for one of the sets
+            try op.addSets(chunk, place.tag, place.tag + 1);
+        }
+    }
+
+    /// Adds the rows to their groups in these of the sets, or puts them aside.
+    fn addSets(op: *Group, chunk: Chunk, first: usize, end_set: usize) Error!void {
+        const ctx = op.base.ctx;
+        if (op.parts) |*parts| {
+            for (first..end_set) |s| {
+                const encoded = try op.keysOf(chunk, s);
+                const arena = op.base.arena.allocator();
+                const numbers = try arena.alloc(u32, chunk.length);
+                op.table.lookup(encoded, numbers);
+                var known: std.ArrayList(u32) = .empty;
+                var others: std.ArrayList(u32) = .empty;
+                var part_of: std.ArrayList(u8) = .empty;
+                for (numbers, 0..) |number, i| if (number == keys.Table.missing) {
+                    try others.append(arena, @intCast(i));
+                    try part_of.append(arena, keys.partOf(encoded.get(i), op.depth, part_count));
+                } else try known.append(arena, if (chunk.rows) |r| r[i] else @intCast(i));
+                try parts.write(ctx, arena, op.column_types, chunk, others.items, part_of.items, @intCast(s));
+                if (known.items.len > 0) try op.add(.{ .columns = chunk.columns, .rows = known.items, .length = known.items.len }, s, s + 1);
+            }
+        } else {
+            try op.add(chunk, first, end_set);
+            if (op.isCrowded()) op.parts = try .init(ctx, part_count);
+        }
+    }
+
+    /// The keys of the rows for one of the sets
+    fn keysOf(op: *Group, chunk: Chunk, set: usize) Error!keys.Encoded {
+        const arena = op.base.arena.allocator();
+        var ev = op.base.evaluator();
+        var input = try op.base.input(op.ids, chunk);
+        const used = try arena.alloc(?Array, op.node.keys.len);
+        @memset(used, null);
+        for (op.node.sets[set]) |k| used[k] = ev.evaluate(op.node.keys[k].expr, &input) catch |err| return op.base.failed(&ev, err);
+        return keys.encodeAll(arena, try op.prefix(arena, set, chunk.length), used, op.key_types, chunk.length);
     }
 
     /// No more rows come.
     fn end(op: *Group) Error!void {
+        if (op.parts) |*parts| {
+            try op.rest.ensureUnusedCapacity(op.base.ctx.allocator(), parts.files.len);
+            for (parts.files, 0..) |*file, i| if (file.chunks.items.len > 0) {
+                op.rest.appendAssumeCapacity(.{ .file = parts.take(i), .depth = op.depth + 1 });
+            };
+            parts.close();
+            op.parts = null;
+        }
         for (op.calls) |*c| try c.end(op.base.ctx.allocator(), op.count);
         op.table.forgetSlots();
         op.at = 0;
@@ -248,33 +393,35 @@ pub const Group = struct {
         };
     }
 
-    fn add(op: *Group, chunk: Chunk) Error!void {
+    /// `first` to `end_set`: the sets
+    fn add(op: *Group, chunk: Chunk, first: usize, end_set: usize) Error!void {
         const ctx = op.base.ctx;
         const arena = op.base.arena.allocator();
         const n = chunk.length;
         var ev = op.base.evaluator();
-        var input = try op.base.input(op.input.?.ids, chunk);
+        var input = try op.base.input(op.ids, chunk);
         const columns = try arena.alloc(Array, op.node.keys.len);
         for (columns, op.node.keys) |*column, key| {
             column.* = ev.evaluate(key.expr, &input) catch |err| return op.base.failed(&ev, err);
         }
         // The groups of the rows, for one set after the other
-        const groups = try arena.alloc(u32, n * op.node.sets.len);
+        const some_sets = op.node.sets[first..end_set];
+        const groups = try arena.alloc(u32, n * some_sets.len);
         if (op.isTotal()) {
             @memset(groups, 0);
             op.count = 1;
-        } else for (op.node.sets, 0..) |set, s| {
+        } else for (some_sets, 0..) |set, s| {
             const used = try arena.alloc(?Array, columns.len);
             @memset(used, null);
             for (set) |k| used[k] = columns[k];
-            const encoded = try keys.encodeAll(arena, try op.prefix(arena, s, n), used, op.key_types, n);
+            const encoded = try keys.encodeAll(arena, try op.prefix(arena, first + s, n), used, op.key_types, n);
             op.table.findAll(encoded, groups[s * n ..][0..n]) catch |err| return tooMany(ctx, err);
             op.count = op.table.count;
         }
         const gpa = ctx.allocator();
         for (op.originals, columns, 0..) |*original, column, k| if (original.*) |*o| {
             try o.grow(gpa, op.count);
-            for (op.node.sets, 0..) |set, s| if (std.mem.indexOfScalar(usize, set, k) != null) {
+            for (some_sets, 0..) |set, s| if (std.mem.indexOfScalar(usize, set, k) != null) {
                 try o.update(.{ .ctx = ctx, .scratch = arena, .groups = groups[s * n ..][0..n], .rows = null, .args = &.{column}, .span = op.node.keys[k].expr.span });
             };
         };
@@ -295,7 +442,7 @@ pub const Group = struct {
                 const e = if (i < c.call.arguments.len) c.call.arguments[i] else c.call.order_by[i - c.call.arguments.len].expr;
                 arg.* = ev.evaluate(e, &some) catch |err| return op.base.failed(&ev, err);
             }
-            for (0..op.node.sets.len) |s| {
+            for (0..some_sets.len) |s| {
                 var u: aggregates.Update = .{
                     .ctx = ctx,
                     .scratch = arena,
@@ -416,6 +563,11 @@ pub const Groups = struct {
     /// Some groups are in `parts`
     is_large: std.atomic.Value(bool) = .init(false),
     crew: *Crew = undefined,
+    /// If memory is short: the rows that come then, in as many files as `parts`
+    files: ?spill.Parts = null,
+    /// Set after `files`
+    is_full: std.atomic.Value(bool) = .init(false),
+    lock: std.Io.Mutex = .init,
 
     /// The groups, those of the first part first
     const List = struct {
@@ -439,7 +591,7 @@ pub const Groups = struct {
     pub fn init(ctx: *Context, arena: Allocator, workers: []Group, contexts: []const *Context, input_orders: []const *const u64) Error!Groups {
         // More than threads, as some have more to do
         const parts = try arena.alloc(Group, @min(128, std.math.ceilPowerOfTwoAssert(usize, workers.len * 4)));
-        for (parts) |*part| part.* = try .init(ctx, arena, null, workers[0].node);
+        for (parts) |*part| part.* = try .init(ctx, arena, null, workers[0].ids, workers[0].column_types, workers[0].node);
         const locks = try arena.alloc(std.Io.Mutex, parts.len);
         @memset(locks, .init);
         const lists = try arena.alloc(List, workers.len);
@@ -453,6 +605,7 @@ pub const Groups = struct {
             g.base.arena.deinit();
         };
         for (s.lists) |*l| l.deinit(s.ctx.allocator());
+        if (s.files) |*files| files.close();
     }
 
     pub fn prepare(s: *Groups, crew: *Crew) Error!void {
@@ -487,9 +640,44 @@ pub const Groups = struct {
         const g = &s.workers[i];
         while (try g.input.?.next()) |chunk| {
             try g.base.ctx.check();
-            _ = g.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
-            if (chunk.length > 0) try g.add(chunk);
+            _ = g.base.arena.reset(g.base.ctx.retained());
+            if (chunk.length == 0) continue;
+            if (s.is_full.load(.acquire)) {
+                if (g.count > 0) try s.handOver(i);
+                if (g.table.slots.len > 0) g.renew();
+                try s.putAside(g, chunk);
+                continue;
+            }
+            try g.add(chunk, 0, g.node.sets.len);
             if (g.count > many) try s.handOver(i);
+            const is_crowded = if (s.is_large.load(.monotonic) and !g.isTotal()) g.base.ctx.isCrowded(std.math.maxInt(usize), 4) else g.isCrowded();
+            if (is_crowded) try s.fill(g.base.ctx);
+        }
+    }
+
+    /// From now on, rows go to disk.
+    fn fill(s: *Groups, ctx: *Context) Error!void {
+        const io = s.ctx.io.?;
+        s.lock.lockUncancelable(io);
+        defer s.lock.unlock(io);
+        if (s.is_full.load(.monotonic)) return;
+        // Whoever fails says so in its own context.
+        var files: spill.Parts = try .init(ctx, s.parts.len);
+        files.ctx = s.ctx;
+        s.files = files;
+        s.is_large.store(true, .monotonic);
+        s.is_full.store(true, .release);
+    }
+
+    fn putAside(s: *Groups, g: *Group, chunk: Chunk) Error!void {
+        const arena = g.base.arena.allocator();
+        const all = try arena.alloc(u32, chunk.length);
+        for (all, 0..) |*row, i| row.* = @intCast(i);
+        const part_of = try arena.alloc(u8, chunk.length);
+        for (0..g.node.sets.len) |set| {
+            const encoded = try g.keysOf(chunk, set);
+            for (part_of, 0..) |*p, i| p.* = @intCast(keys.tableOf(keys.hash(encoded.get(i)), s.parts.len));
+            try s.files.?.write(g.base.ctx, arena, g.column_types, chunk, all, part_of, @intCast(set));
         }
     }
 
@@ -514,6 +702,8 @@ pub const Groups = struct {
             defer s.locks[p].unlock(io);
             s.parts[p].base.ctx = g.base.ctx;
             try s.parts[p].mergeSome(g, l.of(p));
+            // All parts together would keep a lot
+            _ = s.parts[p].base.arena.reset(.free_all);
         };
         l.deinit(s.ctx.allocator());
         g.clear();
@@ -564,7 +754,11 @@ pub const Groups = struct {
             const part = &s.result[p];
             part.base.ctx = s.crew.contexts[thread];
             for (s.workers, s.lists) |*w, l| try part.mergeSome(w, l.of(p));
-            try part.end();
+            _ = part.base.arena.reset(.free_all);
+            // The rest is read when the part is handed out, one for each thread
+            if (s.files) |*files| {
+                if (files.files[p].chunks.items.len > 0) part.more = files.take(p);
+            } else try part.end();
         }
     }
 };
@@ -579,12 +773,15 @@ pub const GroupsReader = struct {
     pub fn next(op: *GroupsReader) Error!?Chunk {
         while (true) {
             if (op.current) |g| {
-                _ = g.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
-                if (try g.hand()) |found| {
+                _ = g.base.arena.reset(op.base.ctx.retained());
+                if (try g.next()) |found| {
                     var chunk = found;
                     chunk.order = op.order;
                     return chunk;
                 }
+                // Room for the next one
+                g.renew();
+                op.current = null;
             }
             const p = op.groups.taken.fetchAdd(1, .monotonic);
             if (p >= op.groups.result.len) return null;
@@ -597,29 +794,77 @@ pub const GroupsReader = struct {
     pub fn close(_: *GroupsReader) void {}
 };
 
-/// The first row of each value. Nothing waits for the end.
+/// The first row of each value. Nothing waits for the end. If memory is short,
+/// rows with values that were not there yet go to disk, divided by their value.
 pub const Distinct = struct {
     base: Base,
     input: Operator,
     node: Node,
     types: []const DataType,
+    column_types: []const DataType,
     table: keys.Table,
+    parts: ?spill.Parts = null,
+    rest: std.ArrayList(Group.Rest) = .empty,
+    /// The file that is being read, and its next chunk
+    file: ?Group.Rest = null,
+    at: usize = 0,
+    /// Of the chunk from the file
+    held: std.heap.ArenaAllocator,
 
     const Node = @FieldType(plan.logical.Node, "distinct");
 
-    pub fn init(ctx: *Context, arena: Allocator, input: Operator, node: Node) Error!Distinct {
+    pub fn init(ctx: *Context, arena: Allocator, input: Operator, column_types: []const DataType, node: Node) Error!Distinct {
         const out = try arena.alloc(DataType, if (node.on.len > 0) node.on.len else node.columns.len);
         for (out, 0..) |*t, i| t.* = if (node.on.len > 0) node.on[i].type else node.columns[i].type;
-        return .{ .base = .init(ctx), .input = input, .node = node, .types = out, .table = .{ .gpa = ctx.allocator() } };
+        return .{ .base = .init(ctx), .input = input, .node = node, .types = out, .column_types = column_types, .table = .{ .gpa = ctx.allocator() }, .held = .init(ctx.allocator()) };
     }
 
     pub fn close(op: *Distinct) void {
+        const gpa = op.base.ctx.allocator();
         op.table.deinit();
+        if (op.parts) |*parts| parts.close();
+        for (op.rest.items) |*r| r.file.close(gpa);
+        op.rest.deinit(gpa);
+        if (op.file) |*f| f.file.close(gpa);
+        op.held.deinit();
         op.input.close();
     }
 
+    /// The next rows, from the input or a file
+    fn pull(op: *Distinct) Error!?Chunk {
+        const ctx = op.base.ctx;
+        const gpa = ctx.allocator();
+        while (true) {
+            if (op.file) |*f| {
+                if (op.at < f.file.chunks.items.len) {
+                    _ = op.held.reset(ctx.retained());
+                    op.at += 1;
+                    return try f.file.read(ctx, op.held.allocator(), op.at - 1, op.column_types);
+                }
+            } else if (op.at == 0) {
+                if (try op.input.next()) |chunk| return chunk;
+                op.at = 1;
+            }
+            const depth = if (op.file) |f| f.depth else 0;
+            if (op.parts) |*parts| {
+                try op.rest.ensureUnusedCapacity(gpa, parts.files.len);
+                for (parts.files, 0..) |*file, i| if (file.chunks.items.len > 0) {
+                    op.rest.appendAssumeCapacity(.{ .file = parts.take(i), .depth = depth + 1 });
+                };
+                parts.close();
+                op.parts = null;
+            }
+            const next_one = op.rest.pop() orelse return null;
+            if (op.file) |*f| f.file.close(gpa);
+            op.file = next_one;
+            op.at = 0;
+            op.table.deinit();
+            op.table = .{ .gpa = gpa };
+        }
+    }
+
     pub fn next(op: *Distinct) Error!?Chunk {
-        while (try op.input.next()) |chunk| {
+        while (try op.pull()) |chunk| {
             try op.base.ctx.check();
             _ = op.base.arena.reset(op.base.ctx.retained());
             const arena = op.base.arena.allocator();
@@ -631,12 +876,26 @@ pub const Distinct = struct {
             }
             const numbers = try arena.alloc(u32, chunk.length);
             var before = op.table.count;
-            op.table.findAll(try keys.encodeAll(arena, null, columns, op.types, chunk.length), numbers) catch |err| return tooMany(op.base.ctx, err);
+            const encoded = try keys.encodeAll(arena, null, columns, op.types, chunk.length);
+            if (op.parts) |*parts| {
+                op.table.lookup(encoded, numbers);
+                var others: std.ArrayList(u32) = .empty;
+                var part_of: std.ArrayList(u8) = .empty;
+                for (numbers, 0..) |number, i| if (number == keys.Table.missing) {
+                    try others.append(arena, @intCast(i));
+                    try part_of.append(arena, keys.partOf(encoded.get(i), if (op.file) |f| f.depth else 0, Group.part_count));
+                };
+                try parts.write(op.base.ctx, arena, op.column_types, chunk, others.items, part_of.items, 0);
+                continue;
+            }
+            op.table.findAll(encoded, numbers) catch |err| return tooMany(op.base.ctx, err);
             var rows: std.ArrayList(u32) = .empty;
             for (numbers, 0..) |number, i| if (number == before) {
                 try rows.append(arena, if (chunk.rows) |r| r[i] else @intCast(i));
                 before += 1;
             };
+            // The rows of DISTINCT ON come in an order that must stay.
+            if (op.node.on.len == 0 and op.base.ctx.isCrowded(op.table.held(), 2)) op.parts = try .init(op.base.ctx, Group.part_count);
             if (rows.items.len > 0) return .{ .columns = chunk.columns, .rows = rows.items, .length = rows.items.len, .order = chunk.order };
         }
         return null;

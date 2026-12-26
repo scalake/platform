@@ -56,6 +56,8 @@ pub const File = struct {
         /// How much of it are the numbers in front
         head: usize,
         length: usize,
+        /// For whoever writes
+        tag: u32,
     };
 
     pub fn create(ctx: *Context, spill: *Spill) Error!File {
@@ -85,7 +87,7 @@ pub const File = struct {
 
     /// The columns must come fresh from `columnar.copy` or a builder: all of
     /// their buffers are written. `scratch` holds the bytes meanwhile.
-    pub fn write(f: *File, ctx: *Context, scratch: Allocator, columns: []const Array, length: usize) Error!void {
+    pub fn write(f: *File, ctx: *Context, scratch: Allocator, columns: []const Array, length: usize, tag: u32) Error!void {
         const s = f.spill;
         var out: Out = .{ .arena = scratch };
         for (columns) |a| try out.add(a);
@@ -106,7 +108,7 @@ pub const File = struct {
         errdefer _ = s.used.fetchSub(bytes.len, .monotonic);
         s.fails() catch |err| return failed(ctx, s, "write to", err);
         f.file.writePositionalAll(s.io, bytes, f.size) catch |err| return failed(ctx, s, "write to", err);
-        f.chunks.appendAssumeCapacity(.{ .offset = f.size, .bytes = bytes.len, .head = head, .length = length });
+        f.chunks.appendAssumeCapacity(.{ .offset = f.size, .bytes = bytes.len, .head = head, .length = length, .tag = tag });
         f.size += bytes.len;
         _ = s.written.fetchAdd(bytes.len, .monotonic);
     }
@@ -123,6 +125,76 @@ pub const File = struct {
         const columns = try arena.alloc(Array, column_types.len);
         for (columns, column_types) |*a, t| a.* = try in.array(t);
         return .{ .columns = columns, .length = place.length };
+    }
+};
+
+/// Rows divided by the hash of a key, each part in a file of its own
+pub const Parts = struct {
+    ctx: *Context,
+    files: []File,
+    /// For more than one thread
+    locks: []Io.Mutex,
+
+    pub fn init(ctx: *Context, count: usize) Error!Parts {
+        const gpa = ctx.allocator();
+        const files = try gpa.alloc(File, count);
+        errdefer gpa.free(files);
+        const locks = try gpa.alloc(Io.Mutex, count);
+        errdefer gpa.free(locks);
+        @memset(locks, .init);
+        var made: usize = 0;
+        errdefer for (files[0..made]) |*f| f.close(gpa);
+        for (files) |*f| {
+            f.* = try .create(ctx, ctx.spill.?);
+            made += 1;
+        }
+        return .{ .ctx = ctx, .files = files, .locks = locks };
+    }
+
+    /// Files that were taken are gone from `files`.
+    pub fn close(p: *Parts) void {
+        const gpa = p.ctx.allocator();
+        for (p.files) |*f| if (f.size != taken) f.close(gpa);
+        p.free();
+    }
+    fn free(p: *Parts) void {
+        p.ctx.allocator().free(p.files);
+        p.ctx.allocator().free(p.locks);
+    }
+
+    const taken = std.math.maxInt(u64);
+
+    /// Whoever takes it closes it.
+    pub fn take(p: *Parts, i: usize) File {
+        defer p.files[i].size = taken;
+        return p.files[i];
+    }
+
+    /// Writes rows `rows` of the chunk, each to the file that `part_of` names.
+    pub fn write(p: *Parts, ctx: *Context, scratch: Allocator, column_types: []const DataType, chunk: operators.Chunk, rows: []const u32, part_of: []const u8, tag: u32) Error!void {
+        const starts = try scratch.alloc(usize, p.files.len + 1);
+        @memset(starts, 0);
+        for (part_of) |part| starts[part + 1] += 1;
+        for (starts[1..], starts[0..p.files.len]) |*b, a| b.* += a;
+        const at = try scratch.dupe(usize, starts[0..p.files.len]);
+        const picks = try scratch.alloc(columnar.Pick, rows.len);
+        for (rows, part_of) |row, part| {
+            picks[at[part]] = .{ .row = if (chunk.rows) |r| r[row] else row };
+            at[part] += 1;
+        }
+        for (p.files, p.locks, starts[0..p.files.len], starts[1..]) |*file, *lock, from, to| {
+            if (from == to) continue;
+            const columns = try scratch.alloc(Array, column_types.len);
+            for (columns, chunk.columns, column_types) |*out, column, t| {
+                out.* = columnar.copy(scratch, t, &.{column}, picks[from..to]) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ValueTooLong => return ctx.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),
+                };
+            }
+            lock.lockUncancelable(file.spill.io);
+            defer lock.unlock(file.spill.io);
+            try file.write(ctx, scratch, columns, to - from, tag);
+        }
     }
 };
 
@@ -258,7 +330,7 @@ test "what is written is what is read, and nothing stays" {
                 for (picks, 0..) |*p, k| p.* = .{ .row = @intCast(k) };
                 a.* = try columnar.copy(arena, c[0], &.{built}, picks);
             }
-            try file.write(&ctx, arena, columns, i * 3);
+            try file.write(&ctx, arena, columns, i * 3, 0);
         }
         for (0..60) |_| {
             const i = r.uintLessThan(usize, written.len);
@@ -280,7 +352,7 @@ test "what is written is what is read, and nothing stays" {
     defer file.close(ctx.allocator());
     var b: columnar.ValueBuilder = try .init(arena, .int64);
     for (0..100) |i| try b.append(.{ .int = i });
-    try std.testing.expectError(error.Failed, file.write(&ctx, arena, &.{try b.finish()}, 100));
+    try std.testing.expectError(error.Failed, file.write(&ctx, arena, &.{try b.finish()}, 100, 0));
     try std.testing.expect(std.mem.startsWith(u8, ctx.fault.?.message, "the query needs more than the 100B that it may write to "));
     try std.testing.expectEqual(0, spill.used.load(.monotonic));
 }

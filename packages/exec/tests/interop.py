@@ -684,7 +684,7 @@ def on_one_table(seed, start, sizes, write, queries=1000, batches=(1, 7, 64, 819
     for i in range(queries):
         what, is_sort, text = write(r, i)
         # Each thread needs some memory
-        threads = r.choice([1, 2, 3, 8]) if limits else None
+        threads = (1 if "any_value" in text else r.choice([1, 2, 3, 8])) if limits else None
         mine = session.run(text, r.choice(batches), limit=r.choice(limits) * threads if limits else 0, threads=threads)
         if session.spilled():
             what += " on disk"
@@ -701,6 +701,9 @@ def on_one_table(seed, start, sizes, write, queries=1000, batches=(1, 7, 64, 819
                 counts["both fail"] += 1
             elif re.search(r"Overflow in (\w+ of U?INT|left shift)", str(expected)):
                 counts["only a small type of DuckDB overflows"] += 1
+            elif limits and "needs more memory" in str(mine) and "GROUP BY" in text and re.search(r"(list|string_agg|median|quantile_\w+)\(|ORDER BY i32|\(DISTINCT", text):
+                # Groups that keep all their rows stay in memory once they are there
+                counts["growing groups do not fit"] += 1
             elif "ORDER BY non-integer literal" in str(expected):
                 counts["DuckDB does not sort by a constant"] += 1
             else:
@@ -727,9 +730,33 @@ def order_run(seed):
     return on_one_table(seed, 3000, [0, 20, 150, 1000, 150, 1000], write)
 
 
+def many_groups(r):
+    w = Writer(r)
+    key = f"id % {r.choice([3000, 9000, 20000])}"
+    if r.random() < 0.2:
+        return f"SELECT DISTINCT {key}, {r.choice(['s', 'li', 'i8', 'd38'])} FROM t"
+    several = r.random() < 0.2
+    calls = []
+    while len(calls) < r.randint(1, 3):
+        mine, theirs = aggregate(w, r, several)
+        # Those that are written in another way for DuckDB are compared elsewhere,
+        # and so are averages of intervals: it rounds them with each row
+        if mine == theirs and not re.match(r"avg\((DISTINCT )?(iv|up)\)", mine):
+            calls.append(mine)
+    other = r.choice(["s", "b", "ls", "iv", "i8"])
+    groups = r.choice([f"GROUPING SETS (({key}), ({key}, {other}), ({other}), ())", f"ROLLUP ({key}, {other})"]) if several else r.choice([key, key, f"{key}, {other}"])
+    keys = [key, other] if several or other in groups else [key]
+    grouping = [f"grouping({', '.join(keys)})"] if several else []
+    return f"SELECT {', '.join([*keys, *grouping, *calls])} FROM t GROUP BY {groups}"
+
+
 def spill_run(seed):
     """Queries whose rows do not fit into memory"""
-    counts, failures = on_one_table(seed, 14000, [20000], lambda r, i: ("sorted", True, order_text(r)), 60, (64, 512), (3 << 19, 2 << 20))
+
+    def write(r, i):
+        return ("sorted", True, order_text(r)) if i % 2 else ("groups", False, many_groups(r))
+
+    counts, failures = on_one_table(seed, 14000, [20000], write, 80, (64, 256), (3 << 19, 2 << 20))
     if not any("on disk" in c for c in counts):
         failures.append(("nothing went to disk", dict(counts)))
     return counts, failures

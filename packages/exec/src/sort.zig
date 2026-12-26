@@ -73,7 +73,7 @@ pub const Sort = struct {
                 if (chunk.length > 0) try op.add(chunk);
                 // Seldom enough that sorting them costs little for each row
                 if (op.keep) |keep| if (op.sorter.entries.items.len >= 2 *| @max(keep, ctx.batch_rows)) try op.shrink(keep);
-                if (ctx.isCrowded(op.held())) try op.write();
+                if (ctx.isCrowded(op.held(), 2)) try op.write();
             }
             if (op.runs) |*runs| {
                 try op.write();
@@ -150,7 +150,7 @@ pub const Sort = struct {
             var by: columnar.ValueBuilder = try .init(arena, .binary);
             for (some) |e| try op.fits(by.append(.{ .bytes = s.keyOf(e) }));
             out[op.columns.len] = try by.finish();
-            try runs.file.write(ctx, arena, out, some.len);
+            try runs.file.write(ctx, arena, out, some.len, 0);
             from += some.len;
         }
         try runs.end();
@@ -301,7 +301,7 @@ const Runs = struct {
                     _ = arena_state.reset(r.ctx.retained());
                     const arena = arena_state.allocator();
                     const chunk = try r.nextBy(arena, r.ctx.batch_rows, columnar.copy) orelse break;
-                    try fewer.file.write(r.ctx, arena, chunk.columns, chunk.length);
+                    try fewer.file.write(r.ctx, arena, chunk.columns, chunk.length, 0);
                 }
                 r.forget();
                 try fewer.end();
