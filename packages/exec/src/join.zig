@@ -32,6 +32,10 @@ pub const Join = struct {
     /// The columns of the residual: where they are among those of both sides
     residual_ids: []const Id,
     residual_at: []const usize,
+    /// The columns that come out, as places among those of both sides
+    out: []const usize,
+    /// Right columns that are needed after their keys were looked at
+    is_kept: []const bool,
     left_types: []const DataType,
     right_types: []const DataType,
 
@@ -95,8 +99,15 @@ pub const Join = struct {
             a.* = std.mem.indexOfScalar(Id, left.ids, id) orelse left.ids.len + (std.mem.indexOfScalar(Id, right.ids, id) orelse
                 return ctx.fail(residual.?.span, "a join with a column of the query around it is not supported yet", .{}));
         }
+        const all = try std.mem.concat(arena, Id, &.{ left.ids, right.ids });
+        const out = try arena.alloc(usize, if (node.kind == .semi or node.kind == .anti) 0 else if (node.needed) |n| n.len else all.len);
+        for (out, 0..) |*o, i| o.* = if (node.needed) |n| std.mem.indexOfScalar(Id, all, n[i].id).? else i;
+        const is_kept = try arena.alloc(bool, right.ids.len);
+        for (is_kept, left.ids.len..) |*k, i| k.* = std.mem.indexOfScalar(usize, out, i) != null or std.mem.indexOfScalar(usize, at, i) != null;
         return .{
             .base = .init(ctx),
+            .out = out,
+            .is_kept = is_kept,
             .left = left,
             .right = right,
             .kind = node.kind,
@@ -190,12 +201,13 @@ pub const Join = struct {
     /// The columns of both sides at these rows. Without a left chunk all of the left is null.
     fn give(op: *Join, left: ?[]const Array, a: []const Pick, b: []const Pick) Error!Chunk {
         var ev = op.base.evaluator();
-        const out = try op.base.arena.allocator().alloc(Array, op.left.ids.len + op.right.ids.len);
-        for (out[0..op.left.ids.len], op.left_types, 0..) |*o, t, i| {
-            o.* = ev.gather(t, if (left) |l| l[i .. i + 1] else &.{}, a) catch |err| return op.base.failed(&ev, err);
-        }
-        for (out[op.left.ids.len..], op.right_types, op.columns) |*o, t, parts| {
-            o.* = ev.gather(t, parts.items, b) catch |err| return op.base.failed(&ev, err);
+        const n = op.left.ids.len;
+        const out = try op.base.arena.allocator().alloc(Array, op.out.len);
+        for (out, op.out) |*o, at| {
+            o.* = (if (at < n)
+                ev.gather(op.left_types[at], if (left) |l| l[at .. at + 1] else &.{}, a)
+            else
+                ev.gather(op.right_types[at - n], op.columns[at - n].items, b)) catch |err| return op.base.failed(&ev, err);
         }
         return .{ .columns = out, .length = a.len };
     }
@@ -325,7 +337,8 @@ pub const Join = struct {
             const arena = op.base.arena.allocator();
             const picks = try arena.alloc(Pick, chunk.length);
             for (picks, 0..) |*pick, i| pick.* = .{ .row = leftRow(chunk, i) };
-            for (op.columns, chunk.columns) |*parts, column| {
+            for (op.columns, chunk.columns, op.is_kept) |*parts, column, is_kept| {
+                if (!is_kept) continue;
                 try parts.append(kept, columnar.copy(kept, column.type, &.{column}, picks) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.ValueTooLong => return ctx.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),

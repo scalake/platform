@@ -5,6 +5,7 @@ const types = @import("types");
 const columnar = @import("columnar");
 const sql = @import("sql");
 const plan = @import("plan");
+const optimize = @import("optimize.zig");
 const eval = @import("eval.zig");
 const arrange = @import("arrange.zig");
 const group = @import("group.zig");
@@ -35,6 +36,8 @@ pub const Context = struct {
     cancel: ?*const std.atomic.Value(bool) = null,
     /// Rows that came from tables so far. Another thread may look at it.
     rows_read: std.atomic.Value(u64) = .init(0),
+    /// Without it a plan runs as it was written. For tests, as that can take ages.
+    optimize: bool = true,
     fault: ?sql.Error = null,
     messages: std.heap.ArenaAllocator,
     /// Bytes that the query may hold at a time
@@ -229,7 +232,8 @@ pub const Query = struct {
         const order = try arena.alloc(usize, p.columns.len);
         ctx.shared = .empty;
         defer ctx.shared = .empty;
-        const root = try build(ctx, arena, try unnest.unnest(ctx, arena, p));
+        const flat = if (ctx.optimize) try optimize.optimize(ctx, arena, p) else try unnest.unnest(ctx, arena, p);
+        const root = try build(ctx, arena, flat.root);
         for (order, p.columns) |*at, column| at.* = std.mem.indexOfScalar(Id, root.ids, column.id).?;
         return .{ .arena = arena_state, .ctx = ctx, .root = root, .order = order };
     }
@@ -300,13 +304,12 @@ fn typesOf(arena: Allocator, node: *const Node, ids: []const Id) Allocator.Error
     return out;
 }
 
-pub fn build(ctx: *Context, arena: Allocator, given: *const Node) Error!Operator {
-    return buildFirst(ctx, arena, given, null);
+pub fn build(ctx: *Context, arena: Allocator, node: *const Node) Error!Operator {
+    return buildFirst(ctx, arena, node, null);
 }
 
 /// `keep`: only so many of the first rows are needed. A sort can use that.
-fn buildFirst(ctx: *Context, arena: Allocator, given: *const Node, keep: ?usize) Error!Operator {
-    const node = try arrange.arrange(arena, given) orelse given;
+fn buildFirst(ctx: *Context, arena: Allocator, node: *const Node, keep: ?usize) Error!Operator {
     switch (node.*) {
         .one => {
             const self = try arena.create(Values);
@@ -371,7 +374,11 @@ fn buildFirst(ctx: *Context, arena: Allocator, given: *const Node, keep: ?usize)
             const right = try build(ctx, arena, j.right);
             errdefer right.close();
             self.* = try .init(ctx, arena, left, right, j, try typesOf(arena, j.left, left.ids), try typesOf(arena, j.right, right.ids));
-            const ids = if (self.kind == .semi or self.kind == .anti) left.ids else try std.mem.concat(arena, Id, &.{ left.ids, right.ids });
+            const ids = if (self.kind == .semi or self.kind == .anti) left.ids else blk: {
+                const ids = try arena.alloc(Id, self.out.len);
+                for (ids, self.out) |*id, at| id.* = if (at < left.ids.len) left.ids[at] else right.ids[at - left.ids.len];
+                break :blk ids;
+            };
             return .of(join.Join, self, ids);
         },
         .sort => |s| {

@@ -102,7 +102,7 @@ pub const Session = struct {
         };
         if (explains) {
             var text: Writer.Allocating = .init(arena);
-            plan.explain(&text.writer, p) catch return error.OutOfMemory;
+            plan.explain(&text.writer, try exec.optimize(ctx, arena, p)) catch return error.OutOfMemory;
             progress.stop();
             return width.writeSafe(s.out, text.written(), .lines);
         }

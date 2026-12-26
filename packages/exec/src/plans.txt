@@ -1,0 +1,168 @@
+-- conditions go through projections, sorting and grouping keys
+select k, n from (select a as k, count(*) as n from t group by a) q where k = 1 and n > 2
+Output k#1 INTEGER NOT NULL, n#4 BIGINT NOT NULL
+  Project k#1, n#4
+    Project k#1, n#4
+      Filter (count_star#4 > 2)
+        Aggregate by a#1
+            count_star#4 = count_star()
+          Filter (a#1 = 1)
+            Scan t [a#1]
+
+-- a condition above drops the rows without a partner
+select t.a from t left join u on t.a = u.a where u.d > date '2020-01-01'
+Output a#1 INTEGER NOT NULL
+  Project a#1
+    Join inner on (a#1 = a#4)
+      Scan t [a#1]
+      Filter (d#5 > DATE '2020-01-01')
+        Scan u [a#4, d#5]
+
+-- full becomes left
+select u.d from t full join u on t.a = u.a where t.b = 'x'
+Output d#5 DATE
+  Project d#5
+    Join left on (a#1 = a#4)
+      Filter (b#2 = 'x')
+        Scan t [a#1, b#2]
+      Scan u [a#4, d#5]
+
+-- IS NULL keeps them
+select t.a from t left join u on t.a = u.a where u.a is null
+Output a#1 INTEGER NOT NULL
+  Project a#1
+    Filter is_null(a#4)
+      Join left on (a#1 = a#4)
+        Scan t [a#1]
+        Scan u [a#4]
+
+-- one side of ON goes down
+select t.a from t left join u on t.a = u.a and u.a < 5 and t.a > 1
+Output a#1 INTEGER NOT NULL
+  Project a#1
+    Join left on ((a#1 = a#4) AND (a#1 > 1))
+      Scan t [a#1]
+      Filter (a#4 < 5)
+        Scan u [a#4]
+
+-- into both sides of a union
+select a from (select a, b from t union all select a, 'u' from u) q where b = 'u'
+Output a#7 INTEGER
+  Project a#7
+    Union all [a#7]
+      Input [a#1]
+        Project a#1
+          Filter (b#2 = 'u')
+            Scan t [a#1, b#2]
+      Input [a#4]
+        Project a#4
+          Scan u [a#4]
+
+-- a window keeps the conditions that are not about whole partitions
+select * from (select a, b, row_number() over (partition by a order by b) r from t) q where a = 1 and b = 'x'
+Output a#1 INTEGER NOT NULL, b#2 VARCHAR, r#4 BIGINT NOT NULL
+  Project a#1, b#2, r#4
+    Project a#1, b#2, r#4
+      Filter (b#2 = 'x')
+        Window
+            row_number#4 = row_number() PARTITION BY a#1 ORDER BY b#2 range start to current
+          Filter (a#1 = 1)
+            Scan t [a#1, b#2]
+
+-- what may fail stays
+select n from (select 10 // a as n, b from t) q where n > 1 and b = 'x'
+Output n#4 INTEGER NOT NULL
+  Project n#4
+    Filter (n#4 > 1)
+      Project n#4 = (10 // a#1)
+        Filter (b#2 = 'x')
+          Scan t [a#1, b#2]
+
+-- unused aggregates and windows
+select a from (select a, sum(c) s from t group by a) q
+Output a#1 INTEGER NOT NULL
+  Project a#1
+    Project a#1
+      Aggregate by a#1
+        Scan t [a#1]
+
+select a from (select a, rank() over (order by c) r from t) q
+Output a#1 INTEGER NOT NULL
+  Project a#1
+    Project a#1
+      Scan t [a#1]
+
+-- at most one partner, and nobody reads it
+select t.b from t left join (select a, max(d) m from u group by a) q on q.a = t.a
+Output b#2 VARCHAR
+  Project b#2
+    Scan t [b#2]
+
+-- maybe more than one
+select t.b from t left join u on u.a = t.a
+Output b#2 VARCHAR
+  Project b#2
+    Join left on (a#4 = a#1)
+      Scan t [a#1, b#2]
+      Scan u [a#4]
+
+-- constants
+select a + (2 * 3) from t where 1 = 1 and (b = 'x' or 1 = 2) and upper('y') = 'Y'
+Output a + (2 * 3)#4 INTEGER NOT NULL
+  Project a + (2 * 3)#4 = (a#1 + 6)
+    Filter (b#2 = 'x')
+      Scan t [a#1, b#2]
+
+select a from t where a > 1 and 1 = 2
+Output a#1 INTEGER NOT NULL
+  Project a#1
+    Values [a#1]
+
+-- it fails when a row needs it
+select 1 // 0 from t
+Output 1 // 0#4 INTEGER NOT NULL
+  Project 1 // 0#4 = (1 // 0)
+    Scan t []
+
+-- WITH that is read once, and twice
+with w as (select a, b from t) select a from w where b = 'x'
+Output a#4 INTEGER NOT NULL
+  Project a#4
+    Project a#4 = a#1
+      Project a#1
+        Filter (b#2 = 'x')
+          Scan t [a#1, b#2]
+
+with w as (select a, b from t) select x.a from w x join w y on x.a = y.a where x.b = 'x'
+Output a#4 INTEGER NOT NULL
+  With w (cte 0) [a#1, b#2]
+      Project a#1, b#2
+        Scan t [a#1, b#2]
+    Project a#4
+      Join inner on (a#4 = a#6)
+        Filter (b#5 = 'x')
+          Read w (cte 0) [a#4, b#5]
+        Read w (cte 0) [a#6, b#7]
+
+-- the same expression twice
+select upper(b) || 'x', upper(b) || 'y' from t
+Output upper(b) || 'x'#4 VARCHAR, upper(b) || 'y'#5 VARCHAR
+  Project upper(b) || 'x'#4 = (shared#6 || 'x'), upper(b) || 'y'#5 = (shared#6 || 'y')
+    Project shared#6 = upper(b#2)
+      Scan t [b#2]
+
+select sum(c * 2), sum(c * 2 + 1) from t
+Output sum(c * 2)#4 DECIMAL(38,2), sum((c * 2) + 1)#5 DECIMAL(38,2)
+  Project sum(c * 2)#4, sum((c * 2) + 1)#5
+    Aggregate
+        sum#4 = sum(shared#6)
+        sum#5 = sum((cast(shared#6 AS DECIMAL(11,2)) + 1.00))
+      Project shared#6 = (c#3 * 2)
+        Scan t [c#3]
+
+-- not computed for every row, so not by itself
+select case when a > 1 then upper(b) end, case when a < 1 then upper(b) end from t
+Output CASE WHEN a > 1 THEN upper(b) END#4 VARCHAR, CASE WHEN a < 1 THEN upper(b) END#5 VARCHAR
+  Project CASE WHEN a > 1 THEN upper(b) END#4 = CASE WHEN (a#1 > 1) THEN upper(b#2) ELSE NULL END, CASE WHEN a < 1 THEN upper(b) END#5 = CASE WHEN (a#1 < 1) THEN upper(b#2) ELSE NULL END
+    Scan t [a#1, b#2]
+

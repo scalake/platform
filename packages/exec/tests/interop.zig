@@ -35,13 +35,14 @@ export fn load(s: *Session, name: [*:0]const u8, schema: *c.ArrowSchema, array: 
 }
 
 /// Null, or why there is no result. The text lives until the next call.
-export fn run(s: *Session, source: [*:0]const u8, batch_rows: usize, schema: *c.ArrowSchema, array: *c.ArrowArray) ?[*:0]const u8 {
+export fn run(s: *Session, source: [*:0]const u8, batch_rows: usize, optimize: bool, schema: *c.ArrowSchema, array: *c.ArrowArray) ?[*:0]const u8 {
     _ = s.arena.reset(.retain_capacity);
     const arena = s.arena.allocator();
     var ctx: exec.Context = .init(gpa);
     defer ctx.deinit();
     ctx.zone = s.zone;
     ctx.batch_rows = batch_rows;
+    ctx.optimize = optimize;
     runInner(s, arena, &ctx, std.mem.span(source), schema, array) catch |err| {
         const why = if (err == error.Failed or err == error.Refused) ctx.fault.?.message else @errorName(err);
         if (err == error.Failed and std.mem.endsWith(u8, why, "is not supported yet")) return "not yet";

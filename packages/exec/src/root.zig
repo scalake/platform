@@ -1,6 +1,7 @@
 //! Runs plans on columns.
 
 pub const eval = @import("eval.zig");
+pub const optimize = @import("optimize.zig").optimize;
 pub const range = @import("range.zig");
 pub const operators = @import("operators.zig");
 pub const Evaluator = eval.Evaluator;
@@ -18,5 +19,6 @@ test {
     _ = @import("kernels.zig");
     _ = @import("like.zig");
     _ = @import("regex.zig");
+    _ = @import("optimize.zig");
     _ = @import("tests.zig");
 }

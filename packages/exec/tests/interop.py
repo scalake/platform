@@ -39,10 +39,10 @@ class Session:
             batch._export_to_c(ctypes.addressof(array), ctypes.addressof(schema))
             assert lib.load(self.handle, name.encode(), schema, array), name
 
-    def run(self, text, batch_rows=8192):
+    def run(self, text, batch_rows=8192, optimize=True):
         """A batch, or the message."""
         schema, array = ctypes.create_string_buffer(72), ctypes.create_string_buffer(80)
-        if error := lib.run(self.handle, text.encode(), ctypes.c_size_t(batch_rows), schema, array):
+        if error := lib.run(self.handle, text.encode(), ctypes.c_size_t(batch_rows), ctypes.c_bool(optimize), schema, array):
             return error.decode()
         return pa.RecordBatch._import_from_c(ctypes.addressof(array), ctypes.addressof(schema))
 
@@ -984,13 +984,12 @@ def using_text(r):
     return f"SELECT {names}, a.id, b.id, a.i8, b.i8 FROM t0 AS a {kind} t1 AS b USING ({names})"
 
 
-def joins_run(seed):
-    r = random.Random(2000 + seed)
+def four_tables(r, sizes):
     connection = duckdb.connect()
     connection.execute("SET threads = 1")
     tables, script = {}, ""
     for i in range(4):
-        t = random_table(r, r.choice([0, 1, 5, 20, 40]))
+        t = random_table(r, r.choice(sizes))
         t = t.append_column(ROW, pa.array(range(len(t)), pa.int32()))
         # Smaller numbers have more partners
         for c in ("i8", "i32"):
@@ -1001,7 +1000,13 @@ def joins_run(seed):
         connection.register("rows", t.cast(pa.schema([(f.name, pa.string() if f.type == pa.string_view() else pa.list_(pa.string()) if f.name == "ls" else f.type) for f in t.schema])))
         connection.execute(f"INSERT INTO t{i} SELECT * FROM rows")
         tables[f"t{i}"] = t
-    session = Session(script, tables)
+    connection.execute("CREATE TABLE t AS FROM t3")
+    return connection, Session(f"{script}CREATE TABLE t ({kinds});", {**tables, "t": t})
+
+
+def joins_run(seed):
+    r = random.Random(2000 + seed)
+    connection, session = four_tables(r, [0, 1, 5, 20, 40])
     counts, failures = Counter(), []
     for _ in range(QUERIES // 2):
         text = using_text(r) if r.random() < 0.1 else join_text(r)
@@ -1031,6 +1036,181 @@ def joins_run(seed):
     return counts, failures
 
 
+# Plans before and after the optimizer
+
+BASE = {"i8": "n", "i32": "n", "id": "n", "s": "s", "s2": "s", "b": "b", "b2": "b", "d9": "m", "f64": "f", "d": "d"}
+
+
+class Relation:
+    """Writes queries within queries. Columns have a name and a kind."""
+
+    def __init__(self, r):
+        self.r, self.count, self.ctes = r, 0, []
+
+    def name(self, letter="c"):
+        self.count += 1
+        return f"{letter}{self.count}"
+
+    def value(self, columns, depth=1):
+        """An expression, and its kind"""
+        r = self.r
+        c, kind = r.choice(columns)
+        if depth == 0 or r.random() < 0.4:
+            return (c, kind) if r.random() < 0.9 else r.choice([("1", "n"), ("NULL::BIGINT", "n"), ("'a'", "s"), ("true", "b"), ("2 + 3", "n"), ("1 // 0", "n"), ("lower('B')", "s")])
+        x, y = (self.value(columns, depth - 1) for _ in range(2))
+        if x[1] == "n":
+            n = y[0] if y[1] == "n" else "3"
+            return r.choice([(f"({x[0]} % 100 + {n} % 7)", "n"), (f"({x[0]} % 9 * 2)", "n"), (f"coalesce({x[0]}, {n})", "n"), (f"CASE WHEN {x[0]} > 1 THEN {n} ELSE 0 END", "n"), (f"(100 // {x[0]})", "n"), (f"CASE WHEN {x[0]} <> 0 THEN 7 // {x[0]} END", "n")])
+        if x[1] == "s":
+            return r.choice([(f"upper({x[0]})", "s"), (f"length({x[0]})", "n"), (f"({x[0]} || 'x')", "s"), (f"coalesce({x[0]}, 'none')", "s"), (f"TRY_CAST({x[0]} AS DATE)", "d")])
+        return r.choice([(f"({x[0]} IS NULL)", "b"), (f"CAST({x[0]} AS VARCHAR)", "s"), x])
+
+    def condition(self, columns, depth=1):
+        r = self.r
+        if depth > 0 and r.random() < 0.25:
+            a, b = self.condition(columns, depth - 1), self.condition(columns, depth - 1)
+            return r.choice([f"({a} AND {b})", f"({a} OR {b})", f"NOT ({a})", f"(({a} AND {b}) OR ({a} AND {self.condition(columns, 0)}))"])
+        x, kind = self.value(columns, r.choice([0, 0, 1]))
+        others = [c for c, k in columns if k == kind]
+        if others and r.random() < 0.3:
+            return f"{x} {r.choice(['=', '<', '>=', '<>', 'IS NOT DISTINCT FROM', 'IS DISTINCT FROM'])} {r.choice(others)}"
+        if kind == "n":
+            return f"{x} {r.choice(['= 1', '= 2', '> 1', '< 3', '<> 0', 'IN (1, 2, NULL)', 'IS NULL', 'IS NOT NULL', '= 1 + 1', '> NULL', 'BETWEEN 0 AND 4'])}"
+        if kind == "s":
+            return f"{x} {r.choice(['> ' + chr(39) + 'b' + chr(39), 'IS NOT NULL', 'LIKE ' + chr(39) + '%a%' + chr(39), '= lower(' + chr(39) + 'A' + chr(39) + ')'])}"
+        if kind == "b":
+            return r.choice([x, f"NOT {x}", f"{x} IS NULL", f"({x} OR 1 = 1)", f"({x} AND 1 = 2)"])
+        return f"{x} IS {r.choice(['', 'NOT '])}NULL"
+
+    def where(self, columns, chance=0.5):
+        return f" WHERE {self.condition(columns, 2)}" if self.r.random() < chance else ""
+
+    def table(self):
+        r = self.r
+        me = self.name("t")
+        return f"t{r.randrange(4)} AS {me}", [(f"{me}.{c}", k) for c, k in BASE.items()]
+
+    def source(self, depth):
+        """Something for FROM, and its columns"""
+        r = self.r
+        if depth == 0 or r.random() < 0.15:
+            return self.table()
+        if r.random() < 0.45:
+            (a, x), (b, y) = self.source(depth - 1), self.source(r.choice([0, depth - 1]))
+            kind = r.choice(["CROSS JOIN", "JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "SEMI JOIN", "ANTI JOIN"])
+            pairs = [(p, q) for p, k in x for q, l in y if k == l and k != "f"]
+            on = [f"{p} {r.choice(['=', '=', '=', 'IS NOT DISTINCT FROM'])} {q}" for p, q in r.sample(pairs, min(len(pairs), r.choice([1, 1, 2])))] or ["true"]
+            if r.random() < 0.3:
+                on.append(self.condition(x + y))
+            return f"({a} {kind} {b}{'' if kind == 'CROSS JOIN' else ' ON ' + ' AND '.join(on)})", x if kind in ("SEMI JOIN", "ANTI JOIN") else x + y
+        text, columns = self.query(depth - 1)
+        me = self.name("q")
+        if r.random() < 0.2:
+            self.ctes.append(f"{me}w AS {r.choice(['', '', 'MATERIALIZED '])}({text})")
+            text = f"{me}w"
+            if r.random() < 0.4:
+                on = " AND ".join(f"{me}.{c} IS NOT DISTINCT FROM {me}b.{c}" for c, _ in columns[:2])
+                return f"({text} AS {me} {r.choice(['JOIN', 'LEFT JOIN'])} {text} AS {me}b ON {on})", [(f"{m}.{c}", k) for m in (me, me + "b") for c, k in columns]
+            return f"{text} AS {me}", [(f"{me}.{c}", k) for c, k in columns]
+        return f"({text}) AS {me}", [(f"{me}.{c}", k) for c, k in columns]
+
+    def items(self, values):
+        names = [(self.name(), k) for _, k in values]
+        return ", ".join(f"{x} AS {n}" for (x, _), (n, _) in zip(values, names)), names
+
+    def query(self, depth):
+        r = self.r
+        source, columns = self.source(depth)
+        shape = r.random()
+        few = lambda: [self.value(columns) for _ in range(r.randint(1, 4))]
+        if shape < 0.35:
+            items, names = self.items(few())
+            return f"SELECT {items} FROM {source}{self.where(columns)}", names
+        if shape < 0.6:
+            keys = r.sample(plain := [c for c in columns if c[1] != "f"], min(len(plain), r.choice([0, 1, 1, 2]))) if r.random() < 0.8 else [v for v in [self.value(columns)] if "." in v[0]]
+            n = lambda: next((x for x, k in (self.value(columns) for _ in range(20)) if k == "n"), "1")
+            v = lambda: r.choice(columns)
+            calls = []
+            for _ in range(r.randint(1, 4)):
+                c, k = v()
+                calls.append(r.choice([("count(*)", "n"), (f"count({c})", "n"), (f"sum({n()})::BIGINT", "n"), (f"min({c})", k), (f"max({c})", k), (f"count(DISTINCT {c})", "n"), (f"sum({n()}) FILTER (WHERE {self.condition(columns, 0)})::BIGINT", "n")]))
+            items, names = self.items(keys + calls)
+            by = ", ".join(k for k, _ in keys)
+            if by:
+                by = " GROUP BY " + r.choice([by, by, by, f"ROLLUP ({by})", f"GROUPING SETS (({by}), ({keys[0][0]}))"])
+            having = f" HAVING {r.choice(['count(*) > 1', *(f'{k} IS NOT NULL' for k, _ in keys)])}" if by and r.random() < 0.3 else ""
+            return f"SELECT {items} FROM {source}{self.where(columns)}{by}{having}", names
+        if shape < 0.72:
+            items, names = self.items(few())
+            return f"SELECT DISTINCT {items} FROM {source}{self.where(columns)}", names
+        if shape < 0.87:
+            values = few()
+            items, names = self.items(values)
+            parts = [f"SELECT {items} FROM {source}{self.where(columns)}"]
+            other, theirs = self.source(depth - 1 if depth > 0 else 0)
+            same_kind = [r.choice([c for c, k in theirs if k == kind] or ["NULL"]) for _, kind in values]
+            parts.append(f"SELECT {', '.join(same_kind)} FROM {other}{self.where(theirs)}")
+            return f" {r.choice(['UNION ALL', 'UNION ALL', 'UNION', 'INTERSECT', 'EXCEPT', 'EXCEPT ALL'])} ".join(parts), names
+        by, over = r.choice([c for c in columns if c[1] != "f"] or [("1", "n")]), r.choice(columns)
+        items, names = self.items([by, *few(), (f"count({over[0]}) OVER (PARTITION BY {by[0]})", "n"), (f"min({over[0]}) OVER (PARTITION BY {by[0]}, {over[0]} IS NULL)", over[1])])
+        return f"SELECT {items} FROM {source}{self.where(columns)}", names
+
+    def text(self):
+        r = self.r
+        text, columns = self.query(r.choice([1, 2, 2, 3]))
+        # Often not all columns are read, and there is a condition above
+        kept = r.sample(columns, r.randint(1, len(columns)))
+        text = f"SELECT {r.choice([', '.join(c for c, _ in kept)] * 3 + ['count(*)'])} FROM ({text}) AS top{self.where(columns, 0.7)}"
+        return (f"WITH {', '.join(self.ctes)} " if self.ctes else "") + text
+
+
+def rows_of(batch):
+    return sorted(zip(*[c.to_pylist() for c in batch.columns]), key=sort_key)
+
+
+def alike(a, b):
+    return len(a) == len(b) and all(all(map(near, x, y)) for x, y in zip(a, b))
+
+
+def optimizer_run(seed):
+    r = random.Random(8000 + seed)
+    connection, session = four_tables(r, [0, 1, 4, 9, 9, 14])
+    # Without the optimizer a mistake is found that DuckDB has as well
+    connection.execute("PRAGMA disable_optimizer")
+    counts, failures = Counter(), []
+    for i in range(QUERIES):
+        text = [lambda: join_text(r), lambda: subquery_text(r, i)[2], lambda: window_text(r, i)[2]][i % 10]() if i % 10 < 3 else Relation(r).text()
+        size = r.choice([1, 7, 64, 8192])
+        after, before = session.run(text, size), session.run(text, size, optimize=False)
+        if isinstance(before, str):
+            if isinstance(after, str) and before.split(":")[0] != "run":
+                counts["refused"] += 1
+                failures.append((text, before))
+            else:
+                counts["both fail" if isinstance(after, str) else "only the original fails"] += 1
+            continue
+        if isinstance(after, str):
+            counts["only the new plan fails"] += 1
+            failures.append((text, after))
+            continue
+        a, b = rows_of(after), rows_of(before)
+        if not alike(a, b):
+            counts["different"] += 1
+            failures.append((text, f"{len(a)} rows, before {len(b)}: {[x for x in a if x not in b][:2]} instead of {[x for x in b if x not in a][:2]}"))
+            continue
+        counts["the same" if a else "the same, no rows"] += 1
+        try:
+            result = connection.sql(text).to_arrow_table()
+            theirs = sorted(zip(*[c.to_pylist() for c in result.columns]), key=sort_key)
+        except (duckdb.Error, OverflowError, ValueError) as e:
+            counts["DuckDB fails"] += 1
+            continue
+        counts["as DuckDB" if alike(a, theirs) else "not as DuckDB"] += 1
+        if not alike(a, theirs):
+            failures.append((text, f"both ways {len(a)} rows, DuckDB has {len(theirs)}: {[x for x in a if x not in theirs][:2]} instead of {[x for x in theirs if x not in a][:2]}"))
+    return counts, failures
+
+
 def near(mine, theirs):
     """The order in which floats are added is not said."""
     if isinstance(mine, float) and isinstance(theirs, (float, Decimal)) and math.isfinite(mine):
@@ -1048,7 +1228,7 @@ SEED = int(os.environ.get("SEED", 0))
 
 
 def main():
-    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2", "selects", "subqueries", "windows", "regex"]
+    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2", "selects", "subqueries", "windows", "regex", "optimizer"]
     failed = check_values() if "values" in parts else 0
     with Pool() as pool:
         for name in parts:
@@ -1057,7 +1237,7 @@ def main():
             if name in SUITES:
                 results = pool.imap_unordered(logic_file, corpus(name))
             else:
-                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "windows": windows_run, "regex": regex_run}[name], range(SEED, SEED + 12))
+                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "windows": windows_run, "regex": regex_run, "optimizer": optimizer_run}[name], range(SEED, SEED + 12))
             counts, shown = Counter(), 0
             for count, failures in results:
                 counts += count

@@ -10,6 +10,8 @@ const types = @import("types");
 const plan = @import("plan");
 const arrange = @import("arrange.zig");
 const eval = @import("eval.zig");
+const rewrite = @import("rewrite.zig");
+const columnExpr = rewrite.columnExpr;
 const Context = @import("operators.zig").Context;
 const Error = @import("operators.zig").Error;
 const Allocator = std.mem.Allocator;
@@ -20,16 +22,13 @@ const Id = logical.Id;
 const Node = logical.Node;
 const Subquery = Expr.Subquery;
 
-pub fn unnest(ctx: *Context, arena: Allocator, p: plan.Plan) Error!*const Node {
+pub fn unnest(ctx: *Context, arena: Allocator, p: plan.Plan) Error!plan.Plan {
     var u: Unnest = .{ .ctx = ctx, .arena = arena, .next_id = p.next_id, .next_cte = p.next_cte };
-    return u.flat(p.root);
+    const root = try u.flat(p.root);
+    return .{ .root = root, .columns = p.columns, .next_id = u.next_id, .next_cte = u.next_cte };
 }
 
 const nowhere: @FieldType(Expr, "span") = .{ .start = 0, .end = 0 };
-
-fn columnExpr(c: Column) Expr {
-    return .{ .type = c.type, .nullable = c.nullable, .span = nowhere, .kind = .{ .column = c } };
-}
 
 fn boolean(value: ?bool) Expr {
     return .{ .type = .boolean, .nullable = value == null, .span = nowhere, .kind = .{ .constant = if (value) |v| .{ .boolean = v } else .null } };
@@ -51,64 +50,18 @@ const Walker = struct {
     sides: []*const Node = &.{},
     done: std.ArrayList(struct { from: Expr, to: Expr }) = .empty,
 
-    fn list(w: *Walker, items: []const Expr) Error![]const Expr {
-        const out = try w.u.arena.alloc(Expr, items.len);
-        for (out, items) |*o, i| o.* = try w.expr(i);
-        return out;
-    }
-    fn one(w: *Walker, e: *const Expr) Error!*const Expr {
-        return w.u.new(try w.expr(e.*));
-    }
-    fn maybe(w: *Walker, e: ?Expr) Error!?Expr {
-        return if (e) |x| try w.expr(x) else null;
-    }
-    fn orders(w: *Walker, items: []const logical.Order) Error![]const logical.Order {
-        const out = try w.u.arena.dupe(logical.Order, items);
-        for (out) |*o| o.expr = try w.expr(o.expr);
-        return out;
-    }
-    fn named(w: *Walker, items: []const logical.Named) Error![]const logical.Named {
-        const out = try w.u.arena.dupe(logical.Named, items);
-        for (out) |*o| o.expr = try w.expr(o.expr);
-        return out;
+    fn mapper(w: *Walker) rewrite.Mapper(*Walker) {
+        return .{ .arena = w.u.arena, .context = w };
     }
 
-    fn expr(w: *Walker, e: Expr) Error!Expr {
-        var out = e;
+    pub fn expr(w: *Walker, e: Expr) Error!Expr {
+        var out = try w.mapper().parts(e);
         switch (out.kind) {
-            .constant => {},
             .column => |*c| if (std.mem.indexOfScalar(Id, w.ids, c.id)) |i| {
                 w.found = true;
                 if (w.with.len > 0) c.* = w.with[i];
             },
-            .cast => |*c| c.operand = try w.one(c.operand),
-            .call => |*c| c.arguments = try w.list(c.arguments),
-            .@"and", .@"or", .@"struct", .list => |*items| items.* = try w.list(items.*),
-            .not, .is_null => |*x| x.* = try w.one(x.*),
-            .distinct => |*d| {
-                d.left = try w.one(d.left);
-                d.right = try w.one(d.right);
-            },
-            .in => |*i| {
-                i.operand = try w.one(i.operand);
-                i.items = try w.list(i.items);
-            },
-            .case => |*c| {
-                const branches = try w.u.arena.alloc(Expr.Branch, c.branches.len);
-                for (branches, c.branches) |*b, from| b.* = .{ .when = try w.expr(from.when), .then = try w.expr(from.then) };
-                c.* = .{ .branches = branches, .otherwise = try w.one(c.otherwise) };
-            },
-            .map => |*m| {
-                const pairs = try w.u.arena.alloc(Expr.Pair, m.len);
-                for (pairs, m.*) |*p, from| p.* = .{ .key = try w.expr(from.key), .value = try w.expr(from.value) };
-                m.* = pairs;
-            },
-            .field => |*f| f.operand = try w.one(f.operand),
             .subquery => |*s| {
-                switch (s.kind) {
-                    .scalar, .exists => {},
-                    inline .any, .all => |*x| x.operands = try w.list(x.operands),
-                }
                 if (w.sides.len == 0) {
                     s.plan = try w.deep(s.plan);
                     return out;
@@ -119,57 +72,14 @@ const Walker = struct {
                 try w.done.append(w.u.arena, .{ .from = out, .to = to });
                 return to;
             },
+            else => {},
         }
         return out;
     }
 
     /// The expressions of this node, but not of those below it
     fn own(w: *Walker, n: *const Node) Error!Node {
-        const arena = w.u.arena;
-        var out = n.*;
-        switch (out) {
-            .one, .scan, .cte, .limit, .set, .with, .recursive => {},
-            .values => |*v| {
-                const rows = try arena.alloc([]const Expr, v.rows.len);
-                for (rows, v.rows) |*row, from| row.* = try w.list(from);
-                v.rows = rows;
-            },
-            .filter => |*f| f.predicate = try w.expr(f.predicate),
-            .project => |*p| p.items = try w.named(p.items),
-            .aggregate => |*a| {
-                a.keys = try w.named(a.keys);
-                const calls = try arena.dupe(logical.Aggregate, a.calls);
-                for (calls) |*c| {
-                    c.arguments = try w.list(c.arguments);
-                    c.order_by = try w.orders(c.order_by);
-                    c.filter = try w.maybe(c.filter);
-                }
-                a.calls = calls;
-            },
-            .window => |*x| {
-                const calls = try arena.dupe(logical.WindowCall, x.calls);
-                for (calls) |*c| {
-                    c.arguments = try w.list(c.arguments);
-                    c.filter = try w.maybe(c.filter);
-                    c.partition_by = try w.list(c.partition_by);
-                    c.order_by = try w.orders(c.order_by);
-                    for ([_]*logical.WindowCall.Bound{ &c.frame.start, &c.frame.end }) |b| switch (b.*) {
-                        .preceding, .following => |*e| e.* = try w.expr(e.*),
-                        else => {},
-                    };
-                    if (c.frame.range) |*range| {
-                        range.key = try w.expr(range.key);
-                        range.start = try w.maybe(range.start);
-                        range.end = try w.maybe(range.end);
-                    }
-                }
-                x.calls = calls;
-            },
-            .join => |*j| j.condition = try w.maybe(j.condition),
-            .sort => |*s| s.by = try w.orders(s.by),
-            .distinct => |*d| d.on = try w.list(d.on),
-        }
-        return out;
+        return w.mapper().own(n);
     }
 
     /// All expressions, also those of subqueries
@@ -209,12 +119,10 @@ const Unnest = struct {
         return u.next_cte;
     }
     fn conjunction(u: *Unnest, items: []const Expr) Allocator.Error!?Expr {
-        if (items.len == 0) return null;
-        if (items.len == 1) return items[0];
-        return .{ .type = .boolean, .span = items[0].span, .kind = .{ .@"and" = try u.arena.dupe(Expr, items) } };
+        return rewrite.conjunction(u.arena, items);
     }
     fn filter(u: *Unnest, input: *const Node, items: []const Expr) Allocator.Error!*const Node {
-        return u.node(.{ .filter = .{ .input = input, .predicate = try u.conjunction(items) orelse return input } });
+        return rewrite.filter(u.arena, input, items);
     }
     fn not(u: *Unnest, e: Expr) Allocator.Error!Expr {
         return .{ .type = .boolean, .nullable = e.nullable, .span = e.span, .kind = .{ .not = try u.new(e) } };
@@ -237,27 +145,7 @@ const Unnest = struct {
     }
 
     fn below(u: *Unnest, n: *Node, context: anytype, f: fn (@TypeOf(context), *const Node) Error!*const Node) Error!void {
-        switch (n.*) {
-            .one, .scan, .values, .cte => {},
-            inline .filter, .project, .aggregate, .window, .sort, .limit, .distinct => |*x| x.input = try f(context, x.input),
-            .join => |*j| {
-                j.left = try f(context, j.left);
-                j.right = try f(context, j.right);
-            },
-            .set => |*s| {
-                const inputs = try u.arena.dupe(Node.Input, s.inputs);
-                for (inputs) |*i| i.node = try f(context, i.node);
-                s.inputs = inputs;
-            },
-            .with => |*x| {
-                x.plan = try f(context, x.plan);
-                x.input = try f(context, x.input);
-            },
-            .recursive => |*r| {
-                r.first.node = try f(context, r.first.node);
-                r.step.node = try f(context, r.step.node);
-            },
-        }
+        return rewrite.below(u.arena, n, context, f);
     }
 
     // Finding subqueries
@@ -307,7 +195,7 @@ const Unnest = struct {
             .join => |*j| {
                 var sides = [_]*const Node{ j.left, j.right };
                 var w: Walker = .{ .u = u, .sides = &sides };
-                j.condition = try w.maybe(j.condition);
+                j.condition = try w.mapper().maybe(j.condition);
                 j.left = sides[0];
                 j.right = sides[1];
             },
@@ -694,7 +582,7 @@ const Unnest = struct {
                 const input = try u.push(p.input, o);
                 var w: Walker = .{ .u = u, .ids = o.ids, .with = input.by };
                 var items: std.ArrayList(logical.Named) = .empty;
-                try items.appendSlice(u.arena, try w.named(p.items));
+                try items.appendSlice(u.arena, try w.mapper().named(p.items));
                 for (input.by) |c| try items.append(u.arena, .{ .column = c, .expr = columnExpr(c) });
                 return .{ .node = try u.node(.{ .project = .{ .input = input.node, .items = items.items } }), .by = input.by };
             },
@@ -702,7 +590,7 @@ const Unnest = struct {
                 const input = try u.push(d.input, o);
                 var w: Walker = .{ .u = u, .ids = o.ids, .with = input.by };
                 var on: std.ArrayList(Expr) = .empty;
-                try on.appendSlice(u.arena, try w.list(d.on));
+                try on.appendSlice(u.arena, try w.mapper().list(d.on));
                 if (d.on.len > 0) for (input.by) |c| try on.append(u.arena, columnExpr(c));
                 const columns = try std.mem.concat(u.arena, Column, &.{ d.columns, input.by });
                 return .{ .node = try u.node(.{ .distinct = .{ .input = input.node, .on = on.items, .columns = columns } }), .by = input.by };

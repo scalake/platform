@@ -1,0 +1,36 @@
+-- conditions go through projections, sorting and grouping keys
+select k, n from (select a as k, count(*) as n from t group by a) q where k = 1 and n > 2
+-- a condition above drops the rows without a partner
+select t.a from t left join u on t.a = u.a where u.d > date '2020-01-01'
+-- full becomes left
+select u.d from t full join u on t.a = u.a where t.b = 'x'
+-- IS NULL keeps them
+select t.a from t left join u on t.a = u.a where u.a is null
+-- one side of ON goes down
+select t.a from t left join u on t.a = u.a and u.a < 5 and t.a > 1
+-- into both sides of a union
+select a from (select a, b from t union all select a, 'u' from u) q where b = 'u'
+-- a window keeps the conditions that are not about whole partitions
+select * from (select a, b, row_number() over (partition by a order by b) r from t) q where a = 1 and b = 'x'
+-- what may fail stays
+select n from (select 10 // a as n, b from t) q where n > 1 and b = 'x'
+-- unused aggregates and windows
+select a from (select a, sum(c) s from t group by a) q
+select a from (select a, rank() over (order by c) r from t) q
+-- at most one partner, and nobody reads it
+select t.b from t left join (select a, max(d) m from u group by a) q on q.a = t.a
+-- maybe more than one
+select t.b from t left join u on u.a = t.a
+-- constants
+select a + (2 * 3) from t where 1 = 1 and (b = 'x' or 1 = 2) and upper('y') = 'Y'
+select a from t where a > 1 and 1 = 2
+-- it fails when a row needs it
+select 1 // 0 from t
+-- WITH that is read once, and twice
+with w as (select a, b from t) select a from w where b = 'x'
+with w as (select a, b from t) select x.a from w x join w y on x.a = y.a where x.b = 'x'
+-- the same expression twice
+select upper(b) || 'x', upper(b) || 'y' from t
+select sum(c * 2), sum(c * 2 + 1) from t
+-- not computed for every row, so not by itself
+select case when a > 1 then upper(b) end, case when a < 1 then upper(b) end from t

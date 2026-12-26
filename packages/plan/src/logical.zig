@@ -120,7 +120,14 @@ pub const Node = union(enum) {
         calls: []const Aggregate,
     },
     window: struct { input: *const Node, calls: []const WindowCall },
-    join: struct { left: *const Node, right: *const Node, kind: JoinKind, condition: ?Expr },
+    join: struct {
+        left: *const Node,
+        right: *const Node,
+        kind: JoinKind,
+        condition: ?Expr,
+        /// The columns of both sides that are read above. Null for all.
+        needed: ?[]const Column = null,
+    },
     sort: struct { input: *const Node, by: []const Order },
     limit: struct { input: *const Node, limit: ?u64, offset: u64 },
     /// One row for each value of `on`, or of `columns` if there are none

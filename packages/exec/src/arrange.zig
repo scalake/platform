@@ -3,6 +3,7 @@
 const std = @import("std");
 const plan = @import("plan");
 const eval = @import("eval.zig");
+const rewrite = @import("rewrite.zig");
 const Allocator = std.mem.Allocator;
 const Expr = plan.logical.Expr;
 const Column = plan.logical.Column;
@@ -11,7 +12,7 @@ const Id = plan.logical.Id;
 const Node = plan.logical.Node;
 
 const Relation = struct { node: *const Node, ids: []const Id, used: bool = false };
-const Condition = struct { expr: Expr, ids: []const Id, used: bool = false };
+pub const Condition = struct { expr: Expr, ids: []const Id, used: bool = false };
 
 /// The same rows from joins that ask each condition as early as they can.
 /// Conditions that may fail stay above all joins, as fewer rows get there.
@@ -24,7 +25,7 @@ pub fn arrange(arena: Allocator, node: *const Node) Allocator.Error!?*const Node
     try flatten(arena, node, &relations, &safe, &late);
 
     // Conditions on one relation go below
-    for (relations.items) |*r| r.node = try filtered(arena, r.node, try takeAll(arena, safe.items, r.ids));
+    for (relations.items) |*r| r.node = try rewrite.filter(arena, r.node, try takeAll(arena, safe.items, r.ids));
 
     // Relations that equalities connect, and only then the rest
     var out: ?Relation = null;
@@ -39,10 +40,10 @@ pub fn arrange(arena: Allocator, node: *const Node) Allocator.Error!?*const Node
     }
     // Those without a column
     for (safe.items) |c| if (!c.used) try late.append(arena, c.expr);
-    return try filtered(arena, out.?.node, late.items);
+    return try rewrite.filter(arena, out.?.node, late.items);
 }
 
-fn isInner(node: *const Node) bool {
+pub fn isInner(node: *const Node) bool {
     return switch (node.*) {
         .join => |j| j.kind == .inner or j.kind == .cross,
         .filter => |f| isInner(f.input),
@@ -67,7 +68,9 @@ fn flatten(arena: Allocator, node: *const Node, relations: *std.ArrayList(Relati
     if (condition) |c| try split(arena, c, safe, late);
 }
 
-fn split(arena: Allocator, e: Expr, safe: *std.ArrayList(Condition), late: *std.ArrayList(Expr)) Allocator.Error!void {
+/// The parts of an AND
+pub fn split(arena: Allocator, e: Expr, safe: *std.ArrayList(Condition), late: *std.ArrayList(Expr)) Allocator.Error!void {
+    for (safe.items) |c| if (plan.sameExpr(c.expr, e)) return;
     if (e.kind == .@"and") {
         for (e.kind.@"and") |x| try split(arena, x, safe, late);
         return;
@@ -91,7 +94,7 @@ fn branch(e: *const Expr) []const Expr {
     return if (e.kind == .@"and") e.kind.@"and" else e[0..1];
 }
 
-fn within(ids: []const Id, all: []const Id) bool {
+pub fn within(ids: []const Id, all: []const Id) bool {
     return for (ids) |id| {
         if (std.mem.indexOfScalar(Id, all, id) == null) break false;
     } else true;
@@ -154,24 +157,11 @@ fn joined(arena: Allocator, a: Relation, b: Relation, conditions: []Condition) A
     const ids = try std.mem.concat(arena, Id, &.{ a.ids, b.ids });
     const on = try takeAll(arena, conditions, ids);
     const node = try arena.create(Node);
-    node.* = .{ .join = .{ .left = a.node, .right = b.node, .kind = .inner, .condition = try conjunction(arena, on) } };
+    node.* = .{ .join = .{ .left = a.node, .right = b.node, .kind = .inner, .condition = try rewrite.conjunction(arena, on) } };
     return .{ .node = node, .ids = ids };
 }
 
-fn filtered(arena: Allocator, node: *const Node, conditions: []const Expr) Allocator.Error!*const Node {
-    const predicate = try conjunction(arena, conditions) orelse return node;
-    const out = try arena.create(Node);
-    out.* = .{ .filter = .{ .input = node, .predicate = predicate } };
-    return out;
-}
-
-fn conjunction(arena: Allocator, conditions: []const Expr) Allocator.Error!?Expr {
-    if (conditions.len == 0) return null;
-    if (conditions.len == 1) return conditions[0];
-    return .{ .type = .boolean, .span = conditions[0].span, .kind = .{ .@"and" = try arena.dupe(Expr, conditions) } };
-}
-
-fn idsOf(arena: Allocator, node: *const Node) Allocator.Error![]const Id {
+pub fn idsOf(arena: Allocator, node: *const Node) Allocator.Error![]const Id {
     const from = try columns(arena, node);
     const out = try arena.alloc(Id, from.len);
     for (out, from) |*id, column| id.* = column.id;
@@ -200,6 +190,7 @@ fn addColumns(arena: Allocator, node: *const Node, out: *std.ArrayList(Column)) 
             for (w.calls) |c| try out.append(arena, c.column);
         },
         .join => |j| {
+            if (j.needed) |needed| return out.appendSlice(arena, needed);
             try addColumns(arena, j.left, out);
             if (j.kind != .semi and j.kind != .anti) try addColumns(arena, j.right, out);
         },
