@@ -13,15 +13,19 @@ const Node = plan.logical.Node;
 
 const Relation = struct { node: *const Node, ids: []const Id, used: bool = false };
 pub const Condition = struct { expr: Expr, ids: []const Id, used: bool = false };
+/// One that may fail. `join` tells the joins apart whose ON has it, null is a filter.
+const Late = struct { expr: Expr, join: ?usize, used: bool = false };
 
 /// The same rows from joins that ask each condition as early as they can.
-/// Conditions that may fail stay above all joins, as fewer rows get there.
+/// Conditions that may fail stay above all joins, as fewer rows get there. Only
+/// an equality that would be asked of all rows anyway is a key nevertheless:
+/// without one, a join compares every row with every other.
 /// Null if `node` is no inner join.
 pub fn arrange(arena: Allocator, node: *const Node) Allocator.Error!?*const Node {
     if (!isInner(node)) return null;
     var relations: std.ArrayList(Relation) = .empty;
     var safe: std.ArrayList(Condition) = .empty;
-    var late: std.ArrayList(Expr) = .empty;
+    var late: std.ArrayList(Late) = .empty;
     try flatten(arena, node, &relations, &safe, &late);
 
     // Conditions on one relation go below
@@ -34,13 +38,15 @@ pub fn arrange(arena: Allocator, node: *const Node) Allocator.Error!?*const Node
         var group = start.*;
         while (connected(relations.items, safe.items, group.ids)) |next| {
             next.used = true;
-            group = try joined(arena, group, next.*, safe.items);
+            group = try joined(arena, group, next.*, safe.items, &.{}, false);
         }
-        out = if (out) |o| try joined(arena, o, group, safe.items) else group;
+        out = if (out) |o| try joined(arena, o, group, safe.items, late.items, first(relations.items) == null) else group;
     }
+    var above: std.ArrayList(Expr) = .empty;
+    for (late.items) |l| if (!l.used) try above.append(arena, l.expr);
     // Those without a column
-    for (safe.items) |c| if (!c.used) try late.append(arena, c.expr);
-    return try rewrite.filter(arena, out.?.node, late.items);
+    for (safe.items) |c| if (!c.used) try above.append(arena, c.expr);
+    return try rewrite.filter(arena, out.?.node, above.items);
 }
 
 pub fn isInner(node: *const Node) bool {
@@ -51,7 +57,7 @@ pub fn isInner(node: *const Node) bool {
     };
 }
 
-fn flatten(arena: Allocator, node: *const Node, relations: *std.ArrayList(Relation), safe: *std.ArrayList(Condition), late: *std.ArrayList(Expr)) Allocator.Error!void {
+fn flatten(arena: Allocator, node: *const Node, relations: *std.ArrayList(Relation), safe: *std.ArrayList(Condition), late: *std.ArrayList(Late)) Allocator.Error!void {
     if (!isInner(node)) return relations.append(arena, .{ .node = node, .ids = try idsOf(arena, node) });
     const condition: ?Expr = switch (node.*) {
         .join => |j| blk: {
@@ -65,7 +71,20 @@ fn flatten(arena: Allocator, node: *const Node, relations: *std.ArrayList(Relati
         },
         else => unreachable,
     };
-    if (condition) |c| try split(arena, c, safe, late);
+    var mine: std.ArrayList(Expr) = .empty;
+    if (condition) |c| try split(arena, c, safe, &mine);
+    if (node.* == .filter) {
+        for (mine.items) |e| try late.append(arena, .{ .expr = e, .join = null });
+    } else if (mine.items.len > 0) {
+        // A join looks at its keys first
+        const left = try idsOf(arena, node.join.left);
+        const right = try idsOf(arena, node.join.right);
+        const number = late.items.len;
+        for ([_]bool{ true, false }) |wants_keys| for (mine.items) |e| {
+            const is_key = if (equality(e)) |s| isKey(s, left, right) else false;
+            if (is_key == wants_keys) try late.append(arena, .{ .expr = e, .join = number });
+        };
+    }
 }
 
 /// The parts of an AND
@@ -106,6 +125,26 @@ fn takeAll(arena: Allocator, conditions: []Condition, ids: []const Id) Allocator
         c.used = true;
         try out.append(arena, c.expr);
     };
+    return out.items;
+}
+
+/// The keys among the conditions that may fail. They are asked of all rows of both
+/// sides, so only those are taken for which nothing drops rows before: all that
+/// come earlier are keys already. Of a filter it is one, and only if nothing
+/// else is left to join.
+fn takeKeys(arena: Allocator, late: []Late, a: []const Id, b: []const Id, of_filter: bool) Allocator.Error![]const Expr {
+    var out: std.ArrayList(Expr) = .empty;
+    var from: ?usize = null;
+    for (late) |*l| {
+        if (l.used) continue;
+        const sides = equality(l.expr) orelse break;
+        if (!isKey(sides, a, b)) break;
+        if (out.items.len > 0 and (l.join == null or l.join != from)) break;
+        if (l.join == null and !of_filter) break;
+        from = l.join;
+        l.used = true;
+        try out.append(arena, l.expr);
+    }
     return out.items;
 }
 
@@ -153,9 +192,10 @@ pub fn about(e: Expr, ids: []const Id) bool {
     return found.items.len > 0 and within(found.items, ids);
 }
 
-fn joined(arena: Allocator, a: Relation, b: Relation, conditions: []Condition) Allocator.Error!Relation {
+fn joined(arena: Allocator, a: Relation, b: Relation, conditions: []Condition, late: []Late, is_last: bool) Allocator.Error!Relation {
     const ids = try std.mem.concat(arena, Id, &.{ a.ids, b.ids });
-    const on = try takeAll(arena, conditions, ids);
+    const safe = try takeAll(arena, conditions, ids);
+    const on = try std.mem.concat(arena, Expr, &.{ safe, try takeKeys(arena, late, a.ids, b.ids, safe.len == 0 and is_last) });
     const node = try arena.create(Node);
     node.* = .{ .join = .{ .left = a.node, .right = b.node, .kind = .inner, .condition = try rewrite.conjunction(arena, on) } };
     return .{ .node = node, .ids = ids };

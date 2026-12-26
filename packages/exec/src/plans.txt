@@ -166,3 +166,27 @@ Output CASE WHEN a > 1 THEN upper(b) END#4 VARCHAR, CASE WHEN a < 1 THEN upper(b
   Project CASE WHEN a > 1 THEN upper(b) END#4 = CASE WHEN (a#1 > 1) THEN upper(b#2) ELSE NULL END, CASE WHEN a < 1 THEN upper(b) END#5 = CASE WHEN (a#1 < 1) THEN upper(b#2) ELSE NULL END
     Scan t [a#1, b#2]
 
+-- a key that may fail stays one, as all rows were asked before
+select t.b from t join u on t.a * 3 = u.a * 3 and t.a < u.a
+Output b#2 VARCHAR
+  Project b#2
+    Join inner on ((a#1 < a#4) AND ((a#1 * 3) = (a#4 * 3)))
+      Scan t [a#1, b#2]
+      Scan u [a#4]
+
+select t.b from t, u where t.a + 1 = u.a + 1
+Output b#2 VARCHAR
+  Project b#2
+    Join inner on ((a#1 + 1) = (a#4 + 1))
+      Scan t [a#1, b#2]
+      Scan u [a#4]
+
+-- but not if fewer rows would be asked
+select t.b from t, u where t.a < u.a and t.a + 1 = u.a + 1
+Output b#2 VARCHAR
+  Project b#2
+    Filter ((a#1 + 1) = (a#4 + 1))
+      Join inner on (a#1 < a#4)
+        Scan t [a#1, b#2]
+        Scan u [a#4]
+

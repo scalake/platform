@@ -34,3 +34,8 @@ select upper(b) || 'x', upper(b) || 'y' from t
 select sum(c * 2), sum(c * 2 + 1) from t
 -- not computed for every row, so not by itself
 select case when a > 1 then upper(b) end, case when a < 1 then upper(b) end from t
+-- a key that may fail stays one, as all rows were asked before
+select t.b from t join u on t.a * 3 = u.a * 3 and t.a < u.a
+select t.b from t, u where t.a + 1 = u.a + 1
+-- but not if fewer rows would be asked
+select t.b from t, u where t.a < u.a and t.a + 1 = u.a + 1
