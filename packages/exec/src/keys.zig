@@ -234,6 +234,34 @@ pub const Table = struct {
         }
     }
 
+    pub const missing = std.math.maxInt(u32);
+
+    /// The numbers of the keys, `missing` for those that are not there
+    pub fn lookup(t: *const Table, wanted: Encoded, numbers: []u32) void {
+        if (t.count == 0) return @memset(numbers, missing);
+        std.debug.assert(t.stride == wanted.stride);
+        const mask = t.slots.len - 1;
+        const ahead = 64;
+        var hashes: [ahead]u64 = undefined;
+        var at: usize = 0;
+        while (at < numbers.len) {
+            const some = numbers[at..][0..@min(ahead, numbers.len - at)];
+            for (hashes[0..some.len], at..) |*h, i| {
+                h.* = hash(wanted.get(i));
+                @prefetch(&t.slots[@intCast(h.* & mask)], .{});
+            }
+            for (some, hashes[0..some.len], at..) |*number, h, k| {
+                var i: usize = @intCast(h & mask);
+                number.* = while (t.slots[i] != 0) : (i = (i + 1) & mask) {
+                    if (t.slots[i] >> 32 != h >> 32) continue;
+                    const found: u32 = @intCast((t.slots[i] & 0xffff_ffff) - 1);
+                    if (std.mem.eql(u8, t.key(found), wanted.get(k))) break found;
+                } else missing;
+            }
+            at += some.len;
+        }
+    }
+
     /// There must be a free slot.
     fn find(t: *Table, wanted: []const u8, h: u64) (Allocator.Error || error{TooManyGroups})!u32 {
         const mask = t.slots.len - 1;

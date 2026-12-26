@@ -49,20 +49,30 @@ class Session:
 # sqllogictest
 
 
-def corpus():
-    """Only the part that is about expressions."""
-    if not CORPUS.exists():
+# Queries of random/select and random/aggregates count if they have more than one table
+SUITES = {
+    "sqllogictest": ["random/expr/"],
+    "joins-1": ["select4.test", "select5.test", "random/groupby/", "random/select/"],
+    "joins-2": ["random/aggregates/"],
+}
+
+
+def corpus(part):
+    folder = CORPUS / part
+    if not folder.exists():
         url = f"https://codeload.github.com/gregrahn/sqllogictest/tar.gz/{COMMIT}"
         with urllib.request.urlopen(url) as response:
             data = response.read()
-        partial = CORPUS.with_suffix(".partial")
+        partial = folder.with_suffix(".partial")
         partial.mkdir(parents=True, exist_ok=True)
         with tarfile.open(fileobj=io.BytesIO(data)) as tar:
             for member in tar:
-                if "/test/random/expr/" in member.name and member.isfile():
-                    (partial / Path(member.name).name).write_bytes(tar.extractfile(member).read())
-        partial.rename(CORPUS)
-    return sorted(CORPUS.glob("*.test"))
+                name = member.name.partition("/test/")[2]
+                if member.isfile() and name.endswith(".test") and any(name.startswith(s) for s in SUITES[part]):
+                    (partial / name.replace("/", "-")).write_bytes(tar.extractfile(member).read())
+        partial.rename(folder)
+    # The longest first, so that none is alone at the end
+    return sorted(folder.glob("*.test"), key=lambda p: -p.stat().st_size)
 
 
 def shown(value, kind):
@@ -93,13 +103,41 @@ def other_rules(text, rows, result, session, judge):
         wide = session.run(wide)
         if not isinstance(wide, str) and judge([c.to_pylist() for c in wide.columns]):
             return "right once integers have 64 bits"
+    if isinstance(result, str) and "is not in GROUP BY" in result:
+        db = duckdb.connect()
+        for name, (columns, _) in rows.items():
+            db.execute(f"CREATE TABLE {name} ({', '.join(f'{c} {k}' for c, k in columns)})")
+        try:
+            db.execute(text)
+        except duckdb.BinderException as e:
+            if "GROUP BY clause" in str(e):
+                return "a column outside of GROUP BY, which DuckDB refuses too"
     if not isinstance(result, str) and "//" in text and ("AS REAL" in text or "AVG" in text):
         db = duckdb.connect()
-        for name, values in rows.items():
-            db.execute(f"CREATE TABLE {name} ({', '.join(f'col{i} INTEGER' for i in range(len(values[0])))})")
+        for name, (columns, values) in rows.items():
+            db.execute(f"CREATE TABLE {name} ({', '.join(f'{c} {k}' for c, k in columns)})")
             db.executemany(f"INSERT INTO {name} VALUES ({', '.join('?' * len(values[0]))})", values)
         if judge(list(zip(*db.execute(text).fetchall()))):
             return "right if // keeps the fraction of a REAL, as in DuckDB"
+
+
+MORE_TABLES = re.compile(r"\bJOIN\b|\bFROM\s[^()]*?,", re.I)
+
+
+def insert(rows, text):
+    name, names, values = re.fullmatch(r"INSERT INTO (\w+)\s*(?:\(([\w, ]+)\))?\s*VALUES\s*\((.*)\)", text).groups()
+    columns, data = rows[name]
+    found = [None if v == "NULL" else v[1:-1] if v[0] == "'" else int(v) for v in re.findall(r"'[^']*'|[^,\s]+", values)]
+    order = [n.strip() for n in names.split(",")] if names else [c for c, _ in columns]
+    given = dict(zip(order, found, strict=True))
+    data.append([given.get(c) for c, _ in columns])
+
+
+def create(rows, text):
+    name, inner = re.fullmatch(r"CREATE TABLE (\w+)\s*\((.*)\)", text, re.S).groups()
+    columns = [(c.split()[0], "VARCHAR" if "CHAR" in c else "INTEGER") for c in inner.split(",")]
+    rows[name] = (columns, [])
+    return f"CREATE TABLE {name} ({', '.join(f'{c} {k}' for c, k in columns)});"
 
 
 def logic_file(path):
@@ -117,23 +155,26 @@ def logic_file(path):
         if head[0] == "hash-threshold":
             threshold = int(head[1])
         elif head[0] == "statement":
-            text = lines[1]
-            if text.startswith("CREATE"):
-                script.append(text + ";")
-                rows[text.split("(")[0].split()[-1]] = []
-            else:
-                name, values = re.fullmatch(r"INSERT INTO (\w+) VALUES\((.*)\)", text).groups()
-                rows[name].append([int(v) for v in values.split(",")])
+            text = "\n".join(lines[1:])
+            if text.startswith("CREATE TABLE"):
+                script.append(create(rows, text))
+            elif not text.startswith("CREATE INDEX"):
+                insert(rows, text)
         else:
             if session is None:
-                tables = {n: pa.table({f"col{i}": pa.array(c, pa.int32()) for i, c in enumerate(zip(*r))}) for n, r in rows.items()}
+                tables = {
+                    n: pa.table({c: pa.array([r[i] for r in data], pa.string_view() if k == "VARCHAR" else pa.int32()) for i, (c, k) in enumerate(columns)})
+                    for n, (columns, data) in rows.items()
+                }
                 session = Session("\n".join(script), tables)
             split = lines.index("----")
             # They divide whole numbers with /
             text = "\n".join(lines[1:split]).replace("/", "//")
+            if path.name.startswith(("random-select", "random-aggregates")) and not MORE_TABLES.search(text):
+                continue
             result = session.run(text)
             if result == "not yet":
-                counts["need joins or subqueries"] += 1
+                counts["UNION, EXCEPT or INTERSECT" if re.search(r"\b(UNION|EXCEPT|INTERSECT)\b", text) else "not supported"] += 1
                 continue
             # SQLite has NULL there
             if isinstance(result, str) and result.startswith("run: division by zero"):
@@ -557,6 +598,97 @@ def aggregates_run(seed):
     return counts, failures
 
 
+# Random joins
+
+
+def join_text(r):
+    """Up to four small tables with few values, so that there are partners and nulls."""
+    names = "abcd"[: r.choice([2, 2, 2, 3, 3, 4])]
+    column = lambda among: f"{r.choice(among)}.{r.choice(['i8', 'i32', 'd9', 's', 'b', 'd', 'f64', 'iv', 'li'])}"
+
+    def condition(left, right):
+        kind = r.choice(["i8", "i8", "i32", "s", "s", "d9", "b", "d", "f64", "iv", "li", "ls"])
+        x, y = f"{r.choice(left)}.{kind}", f"{right}.{kind}"
+        number = lambda: r.choice(["i8", "i32", "d9", "f64"])
+        return r.choice([
+            lambda: f"{x} = {y}", lambda: f"{x} = {y}", lambda: f"{y} = {x}", lambda: f"{x} IS NOT DISTINCT FROM {y}", lambda: f"{x} < {y}", lambda: f"{x} <> {y}",
+            lambda: f"{r.choice(left)}.{number()} = {right}.{number()}", lambda: f"{r.choice(left)}.i8 + 1 = {right}.i32", lambda: f"{right}.b", lambda: f"{r.choice(left)}.i8 > 1",
+            lambda: f"length({r.choice(left)}.s) = {right}.i8", lambda: f"({x} = {y} OR {right}.b2)", lambda: f"{r.choice(left)}.i8 % 3 = {right}.i8 % 3", lambda: "false",
+            lambda: f"{r.choice(left)}.i8 + {right}.i8 = 3", lambda: f"{r.choice(left)}.i32 = 2",
+        ])()
+
+    text, seen, near_by, where = f"t0 AS {names[0]}", [names[0]], [names[0]], []
+    for i, n in enumerate(names[1:], 1):
+        kind = r.choice([",", "CROSS JOIN", "JOIN", "JOIN", "LEFT JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "SEMI JOIN", "ANTI JOIN"])
+        # A comma binds less than JOIN, so ON does not see what stands before it
+        on = " AND ".join(condition(seen if kind == "," else near_by, n) for _ in range(r.choice([1, 1, 2, 3])))
+        if kind == ",":
+            where.append(on)
+            near_by = []
+        text = f"{text}{kind} t{i} AS {n}" if kind == "," else f"{text} {kind} t{i} AS {n}" + ("" if kind == "CROSS JOIN" else f" ON {on}")
+        if kind in ("SEMI JOIN", "ANTI JOIN"):
+            continue
+        seen.append(n)
+        near_by.append(n)
+    if r.random() < 0.3:
+        where.append(condition(seen, r.choice(seen)))
+    where = f" WHERE {' AND '.join(where)}" if where else ""
+    return f"SELECT {', '.join([f'{n}.id' for n in seen] + [column(seen)])} FROM {text}{where}"
+
+
+def using_text(r):
+    kind = r.choice(["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"])
+    names = ", ".join(r.sample(["i8", "s", "b"], r.randint(1, 2)))
+    return f"SELECT {names}, a.id, b.id, a.i8, b.i8 FROM t0 AS a {kind} t1 AS b USING ({names})"
+
+
+def joins_run(seed):
+    r = random.Random(2000 + seed)
+    connection = duckdb.connect()
+    connection.execute("SET threads = 1")
+    tables, script = {}, ""
+    for i in range(4):
+        t = random_table(r, r.choice([0, 1, 5, 20, 40]))
+        t = t.append_column(ROW, pa.array(range(len(t)), pa.int32()))
+        # Smaller numbers have more partners
+        for c in ("i8", "i32"):
+            t = t.set_column(t.schema.get_field_index(c), c, pa.array([None if r.random() < 0.15 else r.randrange(-2, 8) for _ in range(len(t))], ARROW[COLUMNS[c]]))
+        kinds = ", ".join(f"{c} {k}" for c, k in {**COLUMNS, ROW: "INTEGER"}.items())
+        script += f"CREATE TABLE t{i} ({kinds});\n"
+        connection.execute(f"CREATE TABLE t{i} ({kinds})")
+        connection.register("rows", t.cast(pa.schema([(f.name, pa.string() if f.type == pa.string_view() else pa.list_(pa.string()) if f.name == "ls" else f.type) for f in t.schema])))
+        connection.execute(f"INSERT INTO t{i} SELECT * FROM rows")
+        tables[f"t{i}"] = t
+    session = Session(script, tables)
+    counts, failures = Counter(), []
+    for _ in range(QUERIES // 2):
+        text = using_text(r) if r.random() < 0.1 else join_text(r)
+        mine = session.run(text, r.choice([1, 7, 64, 8192]))
+        try:
+            result = connection.sql(text).to_arrow_table()
+            expected = list(zip(*[c.to_pylist() for c in result.columns]))
+        except duckdb.Error as e:
+            expected = str(e).split("\n")[0]
+        if isinstance(mine, str) or isinstance(expected, str):
+            both = isinstance(mine, str) and isinstance(expected, str)
+            if not both and str(expected).startswith("Not implemented Error"):
+                counts["DuckDB cannot"] += 1
+                continue
+            counts["both fail" if both else "one fails"] += 1
+            if not both:
+                failures.append((text, f"we: {mine if isinstance(mine, str) else 'rows'}, DuckDB: {expected if isinstance(expected, str) else 'rows'}"))
+            continue
+        found = list(zip(*[c.to_pylist() for c in mine.columns]))
+        found.sort(key=sort_key)
+        expected.sort(key=sort_key)
+        if len(found) == len(expected) and all(all(map(near, a, b)) for a, b in zip(found, expected)):
+            counts["same" if found else "same, no rows"] += 1
+        else:
+            counts["different"] += 1
+            failures.append((text, f"{len(found)} rows, DuckDB has {len(expected)}: {[a for a in found if a not in expected][:2]} instead of {[a for a in expected if a not in found][:2]}"))
+    return counts, failures
+
+
 def near(mine, theirs):
     """The order in which floats are added is not said."""
     if isinstance(mine, float) and isinstance(theirs, (float, Decimal)) and math.isfinite(mine):
@@ -574,16 +706,16 @@ SEED = int(os.environ.get("SEED", 0))
 
 
 def main():
-    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates"]
+    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2"]
     failed = check_values() if "values" in parts else 0
     with Pool() as pool:
         for name in parts:
             if name == "values":
                 continue
-            if name == "sqllogictest":
-                results = pool.imap_unordered(logic_file, corpus())
+            if name in SUITES:
+                results = pool.imap_unordered(logic_file, corpus(name))
             else:
-                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run}[name], range(SEED, SEED + 12))
+                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run, "joins": joins_run}[name], range(SEED, SEED + 12))
             counts, shown = Counter(), 0
             for count, failures in results:
                 counts += count

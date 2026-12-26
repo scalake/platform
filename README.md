@@ -40,7 +40,8 @@ These parts work today, as Zig libraries:
 - Plan a query: find its tables and columns, and the type of every result.
 - Calculate expressions on columns, with more than 100 SQL functions and operators.
 - Group and summarize rows with DISTINCT, FILTER, GROUPING SETS, ROLLUP and CUBE, within a memory limit.
-- Query Parquet, CSV, JSON and Markdown files with SQL, in a folder or in S3. Joins and sorting are not built yet.
+- Join tables: INNER, LEFT, RIGHT, FULL, CROSS, SEMI and ANTI.
+- Query Parquet, CSV, JSON and Markdown files with SQL, in a folder or in S3. Sorting, subqueries and UNION are not built yet.
 - Hand data to other tools in the [Arrow](https://arrow.apache.org/) layout.
 
 ## Architecture
@@ -73,7 +74,7 @@ flowchart TB
     clients --> server --> engine --> lake --> storage
 
     classDef planned stroke-dasharray: 5 5
-    class console,shell,sdk,bi,api,catalog,jobs,executor,tables planned
+    class console,shell,sdk,bi,api,catalog,jobs,tables planned
 ```
 
 The server, the engine and the tables layer are one binary, written in Zig.

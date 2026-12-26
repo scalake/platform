@@ -1,6 +1,6 @@
 """Runs queries on files and compares the rows with DuckDB's.
 
-Parts, all by default: random, tpch, s3, cancel, groups. random-1 and random-2 are the
+Parts, all by default: random, tpch, s3, cancel, groups, queries. random-1 and random-2 are the
 halves of random, for two machines."""
 
 import ctypes
@@ -8,6 +8,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import tempfile
 import threading
@@ -302,6 +303,40 @@ def s3(folder):
         print(f"patterns and mistakes on {NAME} are as they should be", flush=True)
 
 
+# Those that need no subquery
+QUERIES = [1, 3, 5, 6, 7, 8, 9, 10, 12, 13, 14, 19]
+TABLES = "customer lineitem nation orders part partsupp region supplier".split()
+
+
+def on_files(text, folder):
+    """Reads the tables from files, and leaves out the last ORDER BY and LIMIT."""
+    text = re.sub(r"\bORDER BY(?!.*\bORDER BY).*", "", text, flags=re.S | re.I)
+    name = re.compile(rf"(?<!as )\b({'|'.join(TABLES)})\b(\s+(?:as\s+)?n[12]\b)?", re.I)
+    file = lambda m: f"'{folder}/{m[1]}.parquet' {m[2] or 'as ' + m[1]}"
+    return re.sub(r"\bFROM\b.*?(?=\bWHERE\b|\bGROUP BY\b|$)", lambda m: name.sub(file, m[0]), text, flags=re.S | re.I)
+
+
+def queries(folder):
+    db, session = duck(), Session()
+    db.sql("set threads = 4; install tpch; load tpch; call dbgen(sf = 1)")
+    for table in TABLES:
+        db.sql(f"copy {table} to '{folder}/{table}.parquet'")
+    texts = dict(db.sql("from tpch_queries()").fetchall())
+    for number in QUERIES:
+        text = on_files(texts[number], folder)
+        expected = db.sql(text).fetchall()
+        start = time.monotonic()
+        found = session.rows(text)
+        seconds = time.monotonic() - start
+        expected.sort(key=repr)
+        found.sort(key=repr)
+        # Floats may not sort alike, but in none of these do they come first
+        assert len(found) == len(expected) > 0, (number, len(found), len(expected))
+        for a, b in zip(found, expected):
+            assert all(map(same, a, b)), (number, a, b)
+        print(f"TPC-H Q{number} at scale 1 has the {len(found)} rows of DuckDB, {seconds:.2f} s on one thread", flush=True)
+
+
 GROUPS = 100_000_000
 
 
@@ -394,13 +429,16 @@ def random_part(half):
 
 
 def main():
-    parts = sys.argv[1:] or ["random", "tpch", "s3", "cancel", "groups"]
-    assert set(parts) <= {"random", "random-1", "random-2", "tpch", "s3", "cancel", "groups"}, parts
+    parts = sys.argv[1:] or ["random", "tpch", "s3", "cancel", "groups", "queries"]
+    assert set(parts) <= {"random", "random-1", "random-2", "tpch", "s3", "cancel", "groups", "queries"}, parts
     for name, half in {"random": None, "random-1": 1, "random-2": 2}.items():
         if name in parts:
             random_part(half)
     if "groups" in parts:
         groups()
+    if "queries" in parts:
+        with tempfile.TemporaryDirectory() as folder:
+            queries(folder)
     if set(parts) & {"tpch", "s3", "cancel"}:
         with tempfile.TemporaryDirectory() as folder:
             lineitem(folder)

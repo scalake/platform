@@ -1,6 +1,7 @@
 //! Logical plans: what a query computes, with every name resolved and every
 //! cast written out.
 
+const std = @import("std");
 const types = @import("types");
 const sql = @import("sql");
 const functions = @import("functions.zig");
@@ -140,3 +141,35 @@ pub const Node = union(enum) {
 };
 
 pub const Plan = struct { root: *const Node, columns: []const Column };
+
+/// Adds the columns that an expression has. Subqueries are not looked into.
+pub fn columnsOf(arena: std.mem.Allocator, e: Expr, out: *std.ArrayList(Id)) std.mem.Allocator.Error!void {
+    switch (e.kind) {
+        .constant, .subquery => {},
+        .column => |c| if (std.mem.indexOfScalar(Id, out.items, c.id) == null) try out.append(arena, c.id),
+        .cast => |c| try columnsOf(arena, c.operand.*, out),
+        .call => |c| for (c.arguments) |a| try columnsOf(arena, a, out),
+        .@"and", .@"or", .@"struct", .list => |items| for (items) |i| try columnsOf(arena, i, out),
+        .not, .is_null => |x| try columnsOf(arena, x.*, out),
+        .distinct => |d| {
+            try columnsOf(arena, d.left.*, out);
+            try columnsOf(arena, d.right.*, out);
+        },
+        .in => |i| {
+            try columnsOf(arena, i.operand.*, out);
+            for (i.items) |x| try columnsOf(arena, x, out);
+        },
+        .case => |c| {
+            for (c.branches) |b| {
+                try columnsOf(arena, b.when, out);
+                try columnsOf(arena, b.then, out);
+            }
+            try columnsOf(arena, c.otherwise.*, out);
+        },
+        .map => |pairs| for (pairs) |p| {
+            try columnsOf(arena, p.key, out);
+            try columnsOf(arena, p.value, out);
+        },
+        .field => |f| try columnsOf(arena, f.operand.*, out),
+    }
+}

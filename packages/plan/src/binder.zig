@@ -107,6 +107,8 @@ const Clause = enum {
 /// What the expressions of a SELECT need computed before them
 const Capture = struct {
     aggregates: std.ArrayList(logical.Aggregate) = .empty,
+    /// Known from HAVING on
+    groups: []const Named = &.{},
     windows: std.ArrayList(logical.WindowCall) = .empty,
     aliases: std.ArrayList(Named) = .empty,
     named_windows: []const ast.Select.NamedWindow = &.{},
@@ -241,6 +243,7 @@ const Binder = struct {
                     found = item.column;
                 }
                 const c = found orelse continue;
+                if (path.len == 1 and s == b.scope and try b.isAliasInstead(c)) break;
                 for (b.frames.items) |f| if (s.depth < f.depth and std.mem.indexOfScalar(Id, f.outer.items, c.id) == null) {
                     try f.outer.append(b.arena, c.id);
                 };
@@ -272,6 +275,20 @@ const Binder = struct {
             }
         }
         return b.unknownColumn(path);
+    }
+
+    /// In HAVING a column that no group has would be an error. If the result has
+    /// a column of that name, that one is meant.
+    fn isAliasInstead(b: *Binder, c: Column) Error!bool {
+        if (b.clause != .having or b.inside != .none) return false;
+        const capture = b.capture orelse return false;
+        const is_alias = for (capture.aliases.items) |a| {
+            if (same(a.column.name, c.name)) break true;
+        } else false;
+        if (!is_alias) return false;
+        var grouped: std.ArrayList(Id) = .empty;
+        for (capture.groups) |k| try logical.columnsOf(b.arena, k.expr, &grouped);
+        return std.mem.indexOfScalar(Id, grouped.items, c.id) == null;
     }
 
     fn ambiguous(b: *Binder, s: *const Scope, name: ast.Name, span: Span) Error {
@@ -1262,6 +1279,7 @@ const Binder = struct {
 
         b.clause = .group;
         const groups = try b.bindGrouping(s.group_by, items.items, &capture);
+        capture.groups = groups.keys;
         b.clause = .having;
         var having: ?Expr = if (s.having) |e| try b.bindBoolean(try b.bindExpr(e.*), "HAVING") else null;
         b.clause = .qualify;

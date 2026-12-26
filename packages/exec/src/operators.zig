@@ -6,7 +6,9 @@ const columnar = @import("columnar");
 const sql = @import("sql");
 const plan = @import("plan");
 const eval = @import("eval.zig");
+const arrange = @import("arrange.zig");
 const group = @import("group.zig");
+const join = @import("join.zig");
 const Allocator = std.mem.Allocator;
 const Array = columnar.Array;
 const Expr = plan.logical.Expr;
@@ -272,7 +274,17 @@ fn idsOf(arena: Allocator, columns: []const plan.logical.Column) Allocator.Error
     return ids;
 }
 
-fn build(ctx: *Context, arena: Allocator, node: *const Node) Error!Operator {
+fn typesOf(arena: Allocator, node: *const Node, ids: []const Id) Allocator.Error![]const types.DataType {
+    const columns = try arrange.columns(arena, node);
+    const out = try arena.alloc(types.DataType, ids.len);
+    for (out, ids) |*t, id| t.* = for (columns) |column| {
+        if (column.id == id) break column.type;
+    } else unreachable;
+    return out;
+}
+
+fn build(ctx: *Context, arena: Allocator, given: *const Node) Error!Operator {
+    const node = try arrange.arrange(arena, given) orelse given;
     switch (node.*) {
         .one => {
             const self = try arena.create(Values);
@@ -330,14 +342,14 @@ fn build(ctx: *Context, arena: Allocator, node: *const Node) Error!Operator {
             return .of(group.Distinct, self, input.ids);
         },
         .join => |j| {
-            if (j.kind != .cross or j.condition != null) return ctx.fail(.{ .start = 0, .end = 0 }, "a join with a condition is not supported yet", .{});
-            const self = try arena.create(Cross);
+            const self = try arena.create(join.Join);
             const left = try build(ctx, arena, j.left);
             errdefer left.close();
             const right = try build(ctx, arena, j.right);
             errdefer right.close();
-            self.* = .{ .base = .init(ctx), .left = left, .right = right, .kept = .init(ctx.allocator()) };
-            return .of(Cross, self, try std.mem.concat(arena, Id, &.{ left.ids, right.ids }));
+            self.* = try .init(ctx, arena, left, right, j, try typesOf(arena, j.left, left.ids), try typesOf(arena, j.right, right.ids));
+            const ids = if (self.kind == .semi or self.kind == .anti) left.ids else try std.mem.concat(arena, Id, &.{ left.ids, right.ids });
+            return .of(join.Join, self, ids);
         },
         inline else => |_, kind| return ctx.fail(.{ .start = 0, .end = 0 }, "{s} is not supported yet", .{switch (kind) {
             .sort => "ORDER BY",
@@ -468,86 +480,6 @@ const Limit = struct {
     }
     fn close(op: *Limit) void {
         op.input.close();
-    }
-};
-
-/// Every row of one side with every row of the other
-const Cross = struct {
-    base: Base,
-    left: Operator,
-    right: Operator,
-    /// Holds the right side
-    kept: std.heap.ArenaAllocator,
-    /// For each of its columns the parts, one a chunk
-    columns: []std.ArrayList(Array) = &.{},
-    lengths: std.ArrayList(usize) = .empty,
-    chunk: ?Chunk = null,
-    /// Where the next pair is
-    row: usize = 0,
-    part: usize = 0,
-    right_row: usize = 0,
-    ready: bool = false,
-
-    fn next(op: *Cross) Error!?Chunk {
-        const arena = op.base.arena.allocator();
-        if (!op.ready) try op.keep();
-        if (op.lengths.items.len == 0) return null;
-        const max = op.base.ctx.batch_rows;
-        var a: std.ArrayList(columnar.Pick) = try .initCapacity(arena, max);
-        var b: std.ArrayList(columnar.Pick) = try .initCapacity(arena, max);
-        while (a.items.len < max) {
-            // Pairs with rows of a chunk go before the next chunk is there
-            if (op.chunk == null or op.row == op.chunk.?.length) {
-                if (a.items.len > 0) break;
-                op.chunk = try op.left.next() orelse return null;
-                op.row = 0;
-                continue;
-            }
-            const row: u32 = if (op.chunk.?.rows) |rows| rows[op.row] else @intCast(op.row);
-            const n = @min(max - a.items.len, op.lengths.items[op.part] - op.right_row);
-            for (op.right_row..op.right_row + n) |i| {
-                a.appendAssumeCapacity(.{ .row = row });
-                b.appendAssumeCapacity(.{ .part = @intCast(op.part), .row = @intCast(i) });
-            }
-            op.right_row += n;
-            if (op.right_row < op.lengths.items[op.part]) continue;
-            op.right_row = 0;
-            op.part += 1;
-            if (op.part < op.lengths.items.len) continue;
-            op.part = 0;
-            op.row += 1;
-        }
-        var ev = op.base.evaluator();
-        const left = op.chunk.?.columns;
-        const out = try arena.alloc(Array, left.len + op.columns.len);
-        for (out[0..left.len], left) |*o, column| o.* = ev.gather(column.type, &.{column}, a.items) catch |err| return op.base.failed(&ev, err);
-        for (out[left.len..], op.columns) |*o, parts| o.* = ev.gather(parts.items[0].type, parts.items, b.items) catch |err| return op.base.failed(&ev, err);
-        return .{ .columns = out, .length = a.items.len };
-    }
-
-    fn keep(op: *Cross) Error!void {
-        const arena = op.kept.allocator();
-        op.columns = try arena.alloc(std.ArrayList(Array), op.right.ids.len);
-        @memset(op.columns, .empty);
-        while (try op.right.next()) |chunk| {
-            if (chunk.length == 0) continue;
-            const picks = try op.base.arena.allocator().alloc(columnar.Pick, chunk.length);
-            for (picks, 0..) |*pick, i| pick.* = .{ .row = if (chunk.rows) |rows| rows[i] else @intCast(i) };
-            for (op.columns, chunk.columns) |*parts, column| {
-                try parts.append(arena, columnar.copy(arena, column.type, &.{column}, picks) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.ValueTooLong => return op.base.ctx.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),
-                });
-            }
-            try op.lengths.append(arena, chunk.length);
-        }
-        op.ready = true;
-    }
-
-    fn close(op: *Cross) void {
-        op.kept.deinit();
-        op.left.close();
-        op.right.close();
     }
 };
 
@@ -699,6 +631,9 @@ test "groups" {
         .{ "select list(x order by x % 3 desc, x)[3] from t", &[_]i64{8} },
         .{ "select length(string_agg(distinct (x % 7)::varchar)) from t", &[_]i64{13} },
         .{ "select median(x)::bigint from t where x < 9", &[_]i64{4} },
+        // An alias, unless a group has the column
+        .{ "select max(x) as x from (select x, x % 3 as k from t) t group by k having x > 37", &[_]i64{ 38, 39 } },
+        .{ "select max(x) + 100 as x from t group by x // 10 having x // 10 = 1", &[_]i64{119} },
         .{ "select distinct x // 15 from t", &[_]i64{ 0, 1, 2 } },
         .{ "select distinct on (x // 15) x from t", &[_]i64{ 0, 15, 30 } },
         .{ "select x * 10 + y from t, (values (1), (2), (3), (4)) b(y) where x in (0, 39)", &[_]i64{ 1, 2, 3, 4, 391, 392, 393, 394 } },
@@ -725,6 +660,48 @@ test "groups" {
                 std.debug.print("{s}\n", .{case[0]});
                 return err;
             };
+            try std.testing.expectEqual(numbers.opened, numbers.closed);
+            try std.testing.expectEqual(0, ctx.memory_used.load(.monotonic));
+        }
+    }
+}
+
+test "joins" {
+    const v = "(values (0), (1), (1), (3), (null), (77)) v(y)";
+    const cases = .{
+        .{ "select x * 100 + y from t join " ++ v ++ " on x = y", &[_]i64{ 0, 101, 101, 303 } },
+        .{ "select x * 100 + y from t, " ++ v ++ " where x + 1 = y and x < 5", &[_]i64{ 1, 1, 203 } },
+        .{ "select x from t left join " ++ v ++ " on x = y where x < 4", &[_]i64{ 0, 1, 1, 2, 3 } },
+        .{ "select coalesce(x, -1) from t right join " ++ v ++ " on x = y", &[_]i64{ -1, -1, 0, 1, 1, 3 } },
+        .{ "select coalesce(x, -1) + coalesce(y, -1) from (select x from t where x < 3) t full join " ++ v ++ " on x = y", &[_]i64{ -2, 0, 2, 2, 1, 2, 76 } },
+        .{ "select x from t semi join " ++ v ++ " on x = y", &[_]i64{ 0, 1, 3 } },
+        .{ "select x from t semi join " ++ v ++ " on x = y and x + y > 0", &[_]i64{ 1, 3 } },
+        .{ "select x from t anti join " ++ v ++ " on x < y or x = 39", &[_]i64{} },
+        .{ "select count(*) from t anti join " ++ v ++ " on x = y", &[_]i64{37} },
+        .{ "select count(*) from t join " ++ v ++ " on x > y", &[_]i64{39 + 38 + 38 + 36} },
+        .{ "select count(*) from " ++ v ++ " join " ++ "(values (null), (1)) w(z) on y is not distinct from z", &[_]i64{3} },
+        // Only x = 7 divides by zero, and nothing equals it
+        .{ "select x from t, " ++ v ++ " where 10 // (x - 7) < 0 and x = y", &[_]i64{ 0, 1, 1, 3 } },
+        .{ "select x from t left join (select 1 as y where false) v on x = y where x > 37", &[_]i64{ 38, 39 } },
+        // The key is in every branch
+        .{ "select a.i + b.i from range(3000) a(i), range(3000) b(i) where (a.i = b.i and a.i < 2) or (a.i > 2998 and a.i = b.i)", &[_]i64{ 0, 2, 5998 } },
+        // Nothing connects a and c, until b does
+        .{ "select a.i + b.i + c.i from range(3000) a(i), range(3000) c(i), range(3000) b(i) where a.i = b.i and b.i = c.i and a.i > 2997", &[_]i64{ 8994, 8997 } },
+    };
+    inline for (cases) |case| {
+        for ([_]usize{ 1, 3, 8192 }) |batch_rows| {
+            var ctx: Context = .init(std.testing.allocator);
+            defer ctx.deinit();
+            ctx.batch_rows = batch_rows;
+            const size: usize = if (batch_rows < 4) 1 else 4;
+            var numbers: Numbers = .{ .batches = 40 / size, .size = size, .arena = .init(std.testing.allocator) };
+            errdefer std.debug.print("{s}: {s}\n", .{ case[0], if (ctx.fault) |f| f.message else "" });
+            var rows = try runTest(&numbers, &ctx, case[0]);
+            defer rows.deinit(std.testing.allocator);
+            var expected = case[1][0..].*;
+            std.mem.sort(i64, &expected, {}, std.sort.asc(i64));
+            std.mem.sort(i64, rows.items, {}, std.sort.asc(i64));
+            try std.testing.expectEqualSlices(i64, &expected, rows.items);
             try std.testing.expectEqual(numbers.opened, numbers.closed);
             try std.testing.expectEqual(0, ctx.memory_used.load(.monotonic));
         }

@@ -398,7 +398,7 @@ fn isTrue(d: Datum, i: usize) bool {
 }
 
 /// Whether a value may be impossible to compute. True when in doubt.
-fn mayFail(e: Expr) bool {
+pub fn mayFail(e: Expr) bool {
     const any = struct {
         fn of(items: []const Expr) bool {
             for (items) |i| if (mayFail(i)) return true;

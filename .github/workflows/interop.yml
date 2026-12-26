@@ -26,12 +26,15 @@ jobs:
         include:
           - { package: columnar }
           - { package: compress }
-          - { package: exec, parts: values random aggregates }
+          - { package: exec, parts: values random aggregates joins }
           - { package: exec, parts: sqllogictest }
+          - { package: exec, parts: joins-1 }
+          - { package: exec, parts: joins-2 }
           - { package: files, parts: random-1 }
           - { package: files, parts: random-2 }
           - { package: files, parts: tpch s3 cancel }
           - { package: files, parts: groups }
+          - { package: files, parts: queries }
           - { package: markdown }
           - { package: parquet, parts: read write }
           - { package: parquet, parts: sizes }
