@@ -39,3 +39,6 @@ select t.b from t join u on t.a * 3 = u.a * 3 and t.a < u.a
 select t.b from t, u where t.a + 1 = u.a + 1
 -- but not if fewer rows would be asked
 select t.b from t, u where t.a < u.a and t.a + 1 = u.a + 1
+-- LIKE cannot fail, but its ESCAPE can
+select t.a from t join u on t.a = u.a where t.b like '%x%' and t.b not ilike 'y%'
+select t.a from t join u on t.a = u.a where t.b like '%x%' escape '!'

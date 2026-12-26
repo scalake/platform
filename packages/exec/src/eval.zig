@@ -410,7 +410,7 @@ pub fn mayFail(e: Expr) bool {
     return switch (e.kind) {
         .constant, .column => false,
         .cast => |c| !(c.is_try or casts.isSafe(c.operand.type, e.type)) or mayFail(c.operand.*),
-        .call => |c| !functions.isSafe(c.function.name, e.type) or any(c.arguments),
+        .call => |c| !(functions.isSafe(c.function.name, e.type) or functions.isLikeWithoutEscape(c.function.name, c.arguments.len)) or any(c.arguments),
         .@"and", .@"or", .@"struct", .list => |items| any(items),
         .not, .is_null => |x| mayFail(x.*),
         .distinct => |d| mayFail(d.left.*) or mayFail(d.right.*),

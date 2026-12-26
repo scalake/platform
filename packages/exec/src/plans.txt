@@ -190,3 +190,20 @@ Output b#2 VARCHAR
         Scan t [a#1, b#2]
         Scan u [a#4]
 
+-- LIKE cannot fail, but its ESCAPE can
+select t.a from t join u on t.a = u.a where t.b like '%x%' and t.b not ilike 'y%'
+Output a#1 INTEGER NOT NULL
+  Project a#1
+    Join inner on (a#1 = a#4)
+      Filter (like(b#2, '%x%') AND NOT ilike(b#2, 'y%'))
+        Scan t [a#1, b#2]
+      Scan u [a#4]
+
+select t.a from t join u on t.a = u.a where t.b like '%x%' escape '!'
+Output a#1 INTEGER NOT NULL
+  Project a#1
+    Filter like(b#2, '%x%', '!')
+      Join inner on (a#1 = a#4)
+        Scan t [a#1, b#2]
+        Scan u [a#4]
+

@@ -60,6 +60,11 @@ pub fn isSafe(name: []const u8, result: DataType) bool {
     return safe_names.has(name);
 }
 
+/// Only an ESCAPE can be wrong.
+pub fn isLikeWithoutEscape(name: []const u8, arguments: usize) bool {
+    return arguments == 2 and (std.mem.eql(u8, name, "like") or std.mem.eql(u8, name, "ilike"));
+}
+
 const handlers: std.StaticStringMap(Handler) = .initComptime(.{
     .{ "=", comparison(.eq) },
     .{ "<>", comparison(.ne) },
