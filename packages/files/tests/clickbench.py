@@ -5,6 +5,8 @@ repository."""
 import hashlib
 import os
 import re
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -28,8 +30,17 @@ def download(name):
     if not path.exists():
         CACHE.mkdir(parents=True, exist_ok=True)
         # The site turns away what does not look like a program that people use
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "curl/8"})) as response:
-            data = response.read()
+        request = urllib.request.Request(url, headers={"User-Agent": "curl/8"})
+        for wait in (5, 20, 60, None):
+            try:
+                with urllib.request.urlopen(request) as response:
+                    data = response.read()
+                break
+            except urllib.error.HTTPError as e:
+                # The site is busy for a moment
+                if e.code < 500 or wait is None:
+                    raise
+                time.sleep(wait)
         partial = path.with_name(f"{name}.{os.getpid()}")
         partial.write_bytes(data)
         partial.rename(path)
