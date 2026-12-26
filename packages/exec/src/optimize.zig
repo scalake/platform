@@ -225,7 +225,7 @@ const Optimizer = struct {
                 try arrange.split(o.arena, f.predicate, &safe, &above);
                 for (safe.items) |c| try down.append(o.arena, c.expr);
                 try down.appendSlice(o.arena, wanted);
-                return rewrite.filter(o.arena, try o.push(f.input, down.items), above.items);
+                return rewrite.cheapFirst(o.arena, try o.push(f.input, down.items), above.items);
             },
             .one, .scan, .values, .cte, .limit, .recursive => {
                 try above.appendSlice(o.arena, wanted);
@@ -312,7 +312,7 @@ const Optimizer = struct {
             },
             .join => return o.pushJoin(n, wanted),
         }
-        return rewrite.filter(o.arena, try o.node(out), above.items);
+        return rewrite.cheapFirst(o.arena, try o.node(out), above.items);
     }
 
     fn pushNothing(o: *Optimizer, n: *const Node) Error!*const Node {
@@ -370,7 +370,7 @@ const Optimizer = struct {
         for (above.items) |c| if (c.kind == .constant and !isTrue(c)) return o.nothing(n);
         j.left = try o.push(j.left, left.items);
         j.right = try o.push(j.right, right.items);
-        return rewrite.filter(o.arena, try o.node(.{ .join = j }), above.items);
+        return rewrite.cheapFirst(o.arena, try o.node(.{ .join = j }), above.items);
     }
 
     /// Whether equal values cannot be told apart. `-0.0 = 0.0`, and a month is

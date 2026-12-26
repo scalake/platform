@@ -207,3 +207,11 @@ Output a#1 INTEGER NOT NULL
         Scan t [a#1, b#2]
         Scan u [a#4]
 
+-- a search in text after what costs less, and before what can fail
+select a from t where b like '%x%' and cast(b as int) > 1 and b <> '' and a > 1
+Output a#1 INTEGER NOT NULL
+  Project a#1
+    Filter (cast(b#2 AS INTEGER) > 1)
+      Filter ((b#2 <> '') AND (a#1 > 1) AND like(b#2, '%x%'))
+        Scan t [a#1, b#2]
+

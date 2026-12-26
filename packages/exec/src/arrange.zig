@@ -29,7 +29,7 @@ pub fn arrange(arena: Allocator, node: *const Node) Allocator.Error!?*const Node
     try flatten(arena, node, &relations, &safe, &late);
 
     // Conditions on one relation go below
-    for (relations.items) |*r| r.node = try rewrite.filter(arena, r.node, try takeAll(arena, safe.items, r.ids));
+    for (relations.items) |*r| r.node = try rewrite.cheapFirst(arena, r.node, try takeAll(arena, safe.items, r.ids));
 
     // Relations that equalities connect, and only then the rest
     var out: ?Relation = null;
@@ -46,7 +46,7 @@ pub fn arrange(arena: Allocator, node: *const Node) Allocator.Error!?*const Node
     for (late.items) |l| if (!l.used) try above.append(arena, l.expr);
     // Those without a column
     for (safe.items) |c| if (!c.used) try above.append(arena, c.expr);
-    return try rewrite.filter(arena, out.?.node, above.items);
+    return try rewrite.cheapFirst(arena, out.?.node, above.items);
 }
 
 pub fn isInner(node: *const Node) bool {

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const plan = @import("plan");
+const eval = @import("eval.zig");
 const Error = @import("operators.zig").Error;
 const Allocator = std.mem.Allocator;
 const logical = plan.logical;
@@ -22,6 +23,37 @@ pub fn conjunction(arena: Allocator, conditions: []const Expr) Allocator.Error!?
     if (conditions.len == 0) return null;
     if (conditions.len == 1) return conditions[0];
     return .{ .type = .boolean, .span = conditions[0].span, .kind = .{ .@"and" = try arena.dupe(Expr, conditions) } };
+}
+
+/// A filter that asks what costs little first. What may fail comes last, so that
+/// it is asked of the fewest rows.
+pub fn cheapFirst(arena: Allocator, input: *const Node, conditions: []const Expr) Allocator.Error!*const Node {
+    const sorted = try arena.dupe(Expr, conditions);
+    std.mem.sort(Expr, sorted, {}, struct {
+        fn before(_: void, a: Expr, b: Expr) bool {
+            return cost(a) < cost(b);
+        }
+    }.before);
+    return filter(arena, input, sorted);
+}
+
+fn cost(e: Expr) u2 {
+    return if (eval.mayFail(e)) 2 else @intFromBool(searchesText(e));
+}
+
+fn searchesText(e: Expr) bool {
+    return switch (e.kind) {
+        .not => |x| searchesText(x.*),
+        .@"and", .@"or" => |items| for (items) |x| {
+            if (searchesText(x)) break true;
+        } else false,
+        .call => |c| for ([_][]const u8{ "like", "ilike", "contains", "position" }) |name| {
+            if (std.mem.eql(u8, c.function.name, name)) break true;
+        } else for (c.arguments) |x| {
+            if (searchesText(x)) break true;
+        } else false,
+        else => false,
+    };
 }
 
 pub fn filter(arena: Allocator, input: *const Node, conditions: []const Expr) Allocator.Error!*const Node {
