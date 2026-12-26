@@ -367,7 +367,7 @@ def clickbench_part():
                     assert [plain(r)[at] for r in found] == [plain(r)[at] for r in expected], (number, at)
                     sorted_by += 1
             print(f"ClickBench Q{number} on 1 million rows has DuckDB's {len(found)} rows, {seconds:.2f} s with {threads} threads", flush=True)
-    assert sorted_by == 28, sorted_by
+    assert sorted_by == 2 * 28, sorted_by
 
 
 def is_answer(value, text):

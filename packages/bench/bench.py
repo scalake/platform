@@ -127,7 +127,7 @@ def fast_core():
 
 
 def run(program, text, times, threads=1):
-    """Seconds of one query, on the clock and on the processor"""
+    """Seconds of one query, on the clock and on the processor, and its bytes of memory"""
     start = time.perf_counter()
     p = subprocess.Popen([program, "sql", ";".join([text] * times)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env={**os.environ, "SCALAKE_THREADS": str(threads)})
     message = p.stderr.read()
@@ -135,7 +135,7 @@ def run(program, text, times, threads=1):
     p.returncode = os.waitstatus_to_exitcode(status)
     seconds = time.perf_counter() - start
     assert p.returncode == 0, message.decode()
-    return seconds / times, (usage.ru_utime + usage.ru_stime) / times
+    return seconds / times, (usage.ru_utime + usage.ru_stime) / times, usage.ru_maxrss * 1024
 
 
 def quantile(chance, freedom):

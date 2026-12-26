@@ -62,19 +62,23 @@ def main():
     times, limits = {name: {} for name in texts}, {}
     for name, text in texts.items():
         # Fills the memory of the system with the files
-        bench.run(program, text, 1, len(cores))
+        memory = bench.run(program, text, 1, len(cores))[2]
         for n in args.threads:
             os.sched_setaffinity(0, cores[:n])
             times[name][n] = min(bench.run(program, text, 1, n)[0] for _ in range(args.rounds))
         if args.apart:
             most = max(args.threads)
-            limits[name] = apart(program, text, cores[:most])
+            free = int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) * 1024
+            # So many programs must not take the memory of everything else
+            if memory * most < free / 2:
+                limits[name] = apart(program, text, cores[:most])
         first = times[name][args.threads[0]]
-        print(f"{name}  " + "  ".join(f"{n}: {t:7.2f} s ({first / t:4.1f}x)" for n, t in times[name].items()) + (f"  apart: {limits[name]:7.2f} s (at most {max(args.threads) * first / limits[name]:4.1f}x)" if limits else ""), flush=True)
+        print(f"{name}  " + "  ".join(f"{n}: {t:7.2f} s ({first / t:4.1f}x)" for n, t in times[name].items()) + (f"  apart: {limits[name]:7.2f} s (at most {max(args.threads) * first / limits[name]:4.1f}x)" if name in limits else ""), flush=True)
     totals = {n: sum(t[n] for t in times.values()) for n in args.threads}
     print("total    " + "  ".join(f"{n}: {t:7.2f} s ({totals[args.threads[0]] / t:4.1f}x)" for n, t in totals.items()))
     if limits:
-        print(f"         the machine allows at most {max(args.threads) * totals[args.threads[0]] / sum(limits.values()):.1f}x")
+        alone, together = (sum(times[name][n] for name in limits) for n in (args.threads[0], max(args.threads)))
+        print(f"{len(limits)} queries apart: {alone / together:.1f}x of at most {max(args.threads) * alone / sum(limits.values()):.1f}x")
     result = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "commit": commit, "machine": bench.machine(), "cores": cores, "speed": speed, "scale": bench.SCALE, "times": times, "apart": limits, "totals": totals}
     folder = bench.HERE / "results"
     folder.mkdir(exist_ok=True)
