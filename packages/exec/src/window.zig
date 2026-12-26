@@ -1,4 +1,7 @@
 //! Window functions. All rows are kept, and come out in the order they came in.
+//!
+//! If memory is short and all calls divide the rows by the same expression, the
+//! rows go to disk by its hash. Each part then runs by itself, one after the other.
 
 const std = @import("std");
 const types = @import("types");
@@ -10,6 +13,7 @@ const group = @import("group.zig");
 const keys = @import("keys.zig");
 const operators = @import("operators.zig");
 const sort = @import("sort.zig");
+const spill = @import("spill.zig");
 const Allocator = std.mem.Allocator;
 const Array = columnar.Array;
 const Base = operators.Base;
@@ -40,6 +44,22 @@ pub const Window = struct {
     /// The next chunk to give and its first row. Null until all rows came.
     at: ?struct { part: usize, row: usize } = null,
 
+    window_calls: []const WindowCall,
+    /// What all calls divide the rows by. Without any the rows stay together.
+    common: []const Expr,
+    row_count: u64 = 0,
+    /// How often the rows were divided
+    depth: u32 = 0,
+    /// The rows on disk, and those that go there next
+    files: ?spill.Parts = null,
+    pieces: std.ArrayList(spill.Parts.Piece) = .empty,
+    /// The window of the current file. It lives in `of_file`.
+    inner: ?Operator = null,
+    of_file: std.heap.ArenaAllocator,
+    file: usize = 0,
+
+    const file_count = 16;
+
     pub fn init(ctx: *Context, arena: Allocator, input: Operator, calls: []const WindowCall, input_types: []const DataType) Allocator.Error!Window {
         var sorts: std.ArrayList(Sort) = .empty;
         const own = try arena.alloc(Call, calls.len);
@@ -54,10 +74,26 @@ pub const Window = struct {
         }
         const columns = try arena.alloc(Parts, input_types.len);
         @memset(columns, .empty);
-        return .{ .base = .init(ctx), .input = input, .input_types = input_types, .kept = .init(ctx.allocator()), .columns = columns, .sorts = sorts.items, .calls = own };
+        return .{ .base = .init(ctx), .input = input, .input_types = input_types, .kept = .init(ctx.allocator()), .columns = columns, .sorts = sorts.items, .calls = own, .window_calls = calls, .common = if (ctx.spill == null) &.{} else try commonOf(arena, calls), .of_file = .init(ctx.allocator()) };
+    }
+
+    fn commonOf(arena: Allocator, calls: []const WindowCall) Allocator.Error![]const Expr {
+        var out: std.ArrayList(Expr) = .empty;
+        for (calls[0].partition_by) |e| {
+            for (calls[1..]) |call| {
+                for (call.partition_by) |other| {
+                    if (plan.sameExpr(e, other)) break;
+                } else break;
+            } else try out.append(arena, e);
+        }
+        return out.items;
     }
 
     pub fn close(op: *Window) void {
+        if (op.inner) |inner| inner.close();
+        op.of_file.deinit();
+        if (op.files) |*files| files.close();
+        op.pieces.deinit(op.base.ctx.allocator());
         for (op.sorts) |*s| s.deinit();
         op.kept.deinit();
         op.input.close();
@@ -68,9 +104,18 @@ pub const Window = struct {
         if (op.at == null) {
             while (try op.input.next()) |chunk| {
                 try ctx.check();
-                _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
-                if (chunk.length > 0) try op.add(chunk);
+                if (chunk.length == 0) continue;
+                _ = op.base.arena.reset(ctx.retained());
+                op.row_count += chunk.length;
+                if (op.files != null) {
+                    try op.putAside(chunk);
+                    if (op.kept.queryCapacity() > ctx.memoryPart(32)) try op.write();
+                    continue;
+                }
+                try op.add(chunk);
+                if (op.common.len > 0 and op.isCrowded()) try op.toDisk();
             }
+            if (op.files != null) try op.write();
             for (op.sorts) |*s| try s.finish();
             for (op.calls) |*c| {
                 var run: Run = .{ .op = op, .call = c, .sort = &op.sorts[c.sort], .out = undefined, .scratch = .init(ctx.allocator()), .held = .init(ctx.allocator()) };
@@ -79,6 +124,7 @@ pub const Window = struct {
             }
             op.at = .{ .part = 0, .row = 0 };
         }
+        if (op.files != null) return op.nextOfFiles();
         const at = &op.at.?;
         if (at.part == op.lengths.items.len) return null;
         const n = op.lengths.items[at.part];
@@ -96,6 +142,97 @@ pub const Window = struct {
         at.part += 1;
         at.row += n;
         return .{ .columns = out, .length = n };
+    }
+
+    fn isCrowded(op: *const Window) bool {
+        var held = op.kept.queryCapacity();
+        for (op.sorts) |*s| held += s.table.held() + s.sorter.held();
+        // To sort, the places and the results
+        const more = op.row_count * (24 * op.sorts.len + 32 * op.calls.len);
+        return op.base.ctx.willBeCrowded(held, more, 1);
+    }
+
+    /// From now on all rows go to disk.
+    fn toDisk(op: *Window) Error!void {
+        const ctx = op.base.ctx;
+        op.files = try .init(ctx, file_count);
+        // What was computed for the rows is not needed, only they are.
+        for (op.sorts) |*s| s.clear();
+        for (op.lengths.items, 0..) |n, i| {
+            _ = op.base.arena.reset(ctx.retained());
+            const columns = try op.kept.allocator().alloc(Array, op.columns.len);
+            for (columns, op.columns) |*c, parts| c.* = parts.items[i];
+            try op.addPiece(columns, n);
+        }
+        try op.write();
+        op.lengths = .empty;
+        @memset(op.columns, .empty);
+        for (op.calls) |*c| {
+            @memset(c.arguments, .empty);
+            c.* = .{ .call = c.call, .sort = c.sort, .arguments = c.arguments };
+        }
+    }
+
+    fn putAside(op: *Window, chunk: Chunk) Error!void {
+        const picks = try op.base.arena.allocator().alloc(Pick, chunk.length);
+        for (picks, 0..) |*pick, i| pick.* = .{ .row = if (chunk.rows) |rows| rows[i] else @intCast(i) };
+        const columns = try op.kept.allocator().alloc(Array, op.columns.len);
+        for (columns, op.input_types, chunk.columns) |*c, t, from| c.* = try op.copy(t, from, picks);
+        try op.addPiece(columns, chunk.length);
+    }
+
+    fn addPiece(op: *Window, columns: []const Array, n: usize) Error!void {
+        const arena = op.base.arena.allocator();
+        var ev = op.base.evaluator();
+        var input = try op.base.input(op.input.ids, .{ .columns = columns, .length = n });
+        const values = try arena.alloc(?Array, op.common.len);
+        const column_types = try arena.alloc(DataType, op.common.len);
+        for (values, column_types, op.common) |*v, *t, e| {
+            v.* = ev.evaluate(e, &input) catch |err| return op.base.failed(&ev, err);
+            t.* = e.type;
+        }
+        const encoded = try keys.encodeAll(arena, null, values, column_types, n);
+        const part_of = try op.kept.allocator().alloc(u8, n);
+        for (part_of, 0..) |*p, i| p.* = keys.partOf(encoded.get(i), op.depth, file_count);
+        try op.pieces.append(op.base.ctx.allocator(), .{ .columns = columns, .part_of = part_of });
+    }
+
+    fn write(op: *Window) Error!void {
+        const ctx = op.base.ctx;
+        if (op.pieces.items.len > 0) {
+            _ = op.base.arena.reset(ctx.retained());
+            try op.files.?.writeAll(ctx, op.base.arena.allocator(), op.input_types, op.pieces.items, 0);
+        }
+        op.pieces.clearRetainingCapacity();
+        _ = op.kept.reset(ctx.retained());
+    }
+
+    fn nextOfFiles(op: *Window) Error!?Chunk {
+        const ctx = op.base.ctx;
+        const files = &op.files.?;
+        while (true) {
+            if (op.inner) |inner| {
+                if (try inner.next()) |chunk| return chunk;
+                op.inner = null;
+                inner.close();
+            }
+            if (op.file == file_count) return null;
+            defer op.file += 1;
+            const rows = files.files[op.file].rows;
+            if (rows == 0) continue;
+            _ = op.of_file.reset(.free_all);
+            const arena = op.of_file.allocator();
+            const reader = try arena.create(spill.FileReader);
+            const self = try arena.create(Window);
+            reader.* = .{ .base = .init(ctx), .file = files.take(op.file), .column_types = op.input_types };
+            const input: Operator = .of(spill.FileReader, reader, op.input.ids);
+            errdefer input.close();
+            self.* = try .init(ctx, arena, input, op.window_calls, op.input_types);
+            self.depth = op.depth + 1;
+            // Nearly all have the same key: dividing them brings nothing.
+            if (rows > op.row_count - op.row_count / 10) self.common = &.{};
+            op.inner = .of(Window, self, &.{});
+        }
     }
 
     fn copy(op: *Window, t: DataType, from: Array, picks: []const Pick) Error!Array {
@@ -214,6 +351,15 @@ const Sort = struct {
         s.sorter.ctx.allocator().free(s.places);
         s.sorter.deinit();
         s.table.deinit();
+    }
+
+    /// Forgets all rows, and gives their memory back
+    fn clear(s: *Sort) void {
+        const ctx = s.sorter.ctx;
+        s.sorter.deinit();
+        s.table.deinit();
+        s.sorter = .init(ctx, sort.strideOf(s.by));
+        s.table = .{ .gpa = ctx.allocator() };
     }
 
     fn finish(s: *Sort) Error!void {

@@ -1460,7 +1460,7 @@ test "a sort that does not fit goes to disk, in the same order" {
     try std.testing.expect(at > 50);
 }
 
-test "groups and joins that do not fit go to disk" {
+test "rows that do not fit go to disk" {
     const gpa = std.testing.allocator;
     var threaded: std.Io.Threaded = .init(gpa, .{});
     defer threaded.deinit();
@@ -1478,6 +1478,8 @@ test "groups and joins that do not fit go to disk" {
         "select a.range + coalesce(length(s), 100000) from range(9000) a left join (select range * 3 as k, 'text of ' || range as s from range(9000)) b on a.range = b.k and b.k % 2 = 0",
         "select coalesce(a.range, -k) + coalesce(length(s), 100000) from range(9000) a full join (select range * 3 as k, 'text of ' || range as s from range(9000)) b on a.range = b.k",
         "select a.range from range(9000) a where exists (select 1 from (select range * 3 as k, 'text of ' || range as s from range(9000)) b where a.range = b.k)",
+        "select range + cast(sum(range) over (partition by range % 5000 order by range) as bigint) + 7 * row_number() over (partition by range % 5000, range % 2 order by range desc) from range(15000)",
+        "with w as materialized (select range as n, 'text of ' || range as s from range(12000)) select n + length(s) from w union all select n - length(s) from w",
         "select a.range from range(9000) a where not exists (select 1 from (select range * 3 as k, 'text of ' || range as s from range(9000)) b where a.range = b.k)",
         "select 10 * count(*) + grouping(a, b) from (select range % 3000 as a, range % 4 as b from range(12000)) group by grouping sets ((a), (a, b), (b), ())",
     };
@@ -1506,16 +1508,17 @@ test "groups and joins that do not fit go to disk" {
     }
     // Reads and writes fail, on one thread and on several
     var at: usize = 0;
-    while (at < 400) : (at += 1 + at) for ([_][]const u8{ cases[0], cases[1], cases[6] }) |text| for ([_]usize{ 1, 4 }) |threads| {
+    while (at < 400) : (at += 1 + at) for ([_][]const u8{ cases[0], cases[1], cases[6], cases[8], cases[9] }) |text| for ([_]usize{ 1, 4 }) |threads| {
         var ctx: Context = .init(gpa);
         defer ctx.deinit();
         ctx.batch_rows = 1024;
         ctx.threads = threads;
         ctx.io = threaded.io();
-        ctx.memory_limit = threads * 512 << 10;
+        ctx.memory_limit = threads * 768 << 10;
         var spill: spills.Spill = .{ .io = threaded.io(), .path = path, .fail_at = at };
         ctx.spill = &spill;
         var numbers: Numbers = .{ .batches = 0, .size = 0, .arena = .init(gpa) };
+        errdefer std.debug.print("{s} with {d}, call {d} fails: {s}\n", .{ text, threads, at, if (ctx.fault) |f| f.message else "" });
         const result = runTest(&numbers, &ctx, text);
         try std.testing.expectEqual(0, spill.used.load(.monotonic));
         try std.testing.expectEqual(0, ctx.memory_used.load(.monotonic));

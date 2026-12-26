@@ -6,6 +6,7 @@ const columnar = @import("columnar");
 const plan = @import("plan");
 const keys = @import("keys.zig");
 const operators = @import("operators.zig");
+const spill = @import("spill.zig");
 const Crew = @import("crew.zig").Crew;
 const sets = @import("sets.zig");
 const Allocator = std.mem.Allocator;
@@ -52,6 +53,8 @@ pub const Shared = struct {
     input: ?sets.Input,
     types: []const DataType,
     kept: Kept,
+    /// The chunks after those, once memory is short. Each reader reads for itself.
+    file: ?spill.File = null,
     /// With one reader nothing needs to be kept.
     readers: usize = 0,
     /// The number of chunks, once `prepare` was called
@@ -69,6 +72,7 @@ pub const Shared = struct {
     pub fn close(s: *Shared) void {
         if (s.input) |input| input.operator.close();
         s.kept.arena.deinit();
+        if (s.file) |*file| file.close(s.base.ctx.allocator());
         s.base.arena.deinit();
     }
 
@@ -77,27 +81,60 @@ pub const Shared = struct {
         const io = s.base.ctx.io.?;
         s.mutex.lockUncancelable(io);
         defer s.mutex.unlock(io);
-        while (!s.done and s.input != null) {
-            try s.base.ctx.check();
-            _ = try s.get(s.kept.chunks.items.len);
-        }
-        s.orders = s.kept.chunks.items.len;
+        while (s.input != null and try s.more()) try s.base.ctx.check();
+        s.orders = s.count();
     }
 
-    fn get(s: *Shared, i: usize) Error!?Chunk {
-        if (i < s.kept.chunks.items.len) return s.kept.chunks.items[i];
-        const input = s.input orelse return null;
+    fn count(s: *const Shared) usize {
+        return s.kept.chunks.items.len + if (s.file) |file| file.chunks.items.len else 0;
+    }
+
+    /// Chunk `i`, or null after the last. One from the file lives in the arena of `reader`.
+    fn get(s: *Shared, reader: *Base, i: usize) Error!?Chunk {
+        while (i >= s.count()) {
+            if (s.input == null) return null;
+            if (s.readers == 1) return s.fetch();
+            if (!try s.more()) return null;
+        }
+        const kept = s.kept.chunks.items;
+        if (i < kept.len) return kept[i];
+        _ = reader.arena.reset(reader.ctx.retained());
+        return try s.file.?.read(reader.ctx, reader.arena.allocator(), i - kept.len, s.types);
+    }
+
+    /// The next rows of the input. They live until the next call.
+    fn fetch(s: *Shared) Error!?Chunk {
         while (!s.done) {
-            _ = s.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
-            const scratch = s.base.arena.allocator();
-            const chunk = try input.next(scratch) orelse {
+            _ = s.base.arena.reset(s.base.ctx.retained());
+            const chunk = try s.input.?.next(s.base.arena.allocator()) orelse {
                 s.done = true;
                 break;
             };
-            if (chunk.length == 0) continue;
-            return if (s.readers == 1) chunk else try s.kept.add(s.base.ctx, scratch, s.types, chunk, null);
+            if (chunk.length > 0) return chunk;
         }
         return null;
+    }
+
+    /// Keeps one more chunk. False if there is none.
+    fn more(s: *Shared) Error!bool {
+        const chunk = try s.fetch() orelse return false;
+        const ctx = s.base.ctx;
+        const scratch = s.base.arena.allocator();
+        // Readers may use the chunks that are there, so they stay.
+        if (s.file == null and ctx.isCrowded(s.kept.arena.queryCapacity(), 4)) s.file = try .create(ctx, ctx.spill.?);
+        const file = if (s.file) |*file| file else {
+            _ = try s.kept.add(ctx, scratch, s.types, chunk, null);
+            return true;
+        };
+        const picks = try scratch.alloc(columnar.Pick, chunk.length);
+        for (picks, 0..) |*pick, i| pick.* = .{ .row = if (chunk.rows) |rows| rows[i] else @intCast(i) };
+        const columns = try scratch.alloc(Array, s.types.len);
+        for (columns, chunk.columns, s.types) |*c, from, t| c.* = columnar.copy(scratch, t, &.{from}, picks) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ValueTooLong => return ctx.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),
+        };
+        try file.write(ctx, scratch, columns, chunk.length, 0);
+        return true;
     }
 };
 
@@ -107,7 +144,7 @@ pub const Reader = struct {
     at: usize = 0,
 
     pub fn next(op: *Reader) Error!?Chunk {
-        const chunk = try op.shared.get(op.at) orelse return null;
+        const chunk = try op.shared.get(&op.base, op.at) orelse return null;
         op.at += 1;
         return chunk;
     }
@@ -123,8 +160,9 @@ pub const PartReader = struct {
 
     pub fn next(op: *PartReader) Error!?Chunk {
         const i = op.at.fetchAdd(1, .monotonic);
-        if (i >= op.shared.kept.chunks.items.len) return null;
-        var chunk = op.shared.kept.chunks.items[i];
+        // All are there, so this changes nothing that others look at
+        if (i >= op.shared.orders) return null;
+        var chunk = (try op.shared.get(&op.base, i)).?;
         chunk.order = i;
         op.base.ctx.order = i;
         return chunk;

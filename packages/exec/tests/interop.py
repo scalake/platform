@@ -707,6 +707,9 @@ def on_one_table(seed, start, sizes, write, queries=1000, batches=(1, 7, 64, 819
             elif limits and "needs more memory" in str(mine) and re.search(r"(=|DISTINCT FROM) y\.id % 3\b(?!000)", text):
                 # A third of all rows has the same key
                 counts["a key does not fit"] += 1
+            elif limits and "needs more memory" in str(mine) and "OVER (PARTITION BY CASE" in text:
+                # The nulls, a fifth of all rows, are one partition
+                counts["a partition does not fit"] += 1
             elif "ORDER BY non-integer literal" in str(expected):
                 counts["DuckDB does not sort by a constant"] += 1
             else:
@@ -787,13 +790,34 @@ def large_joins(r):
     return f"SELECT {', '.join(map(columns, names))} {text}{where}"
 
 
+def large_windows(r):
+    key = r.choice(["id % 4000", "id // 3", "id % 900, s", "'number ' || (id % 6000)", "CASE WHEN id % 5 = 0 THEN NULL ELSE id // 2 END", "id"])
+    calls = [
+        "row_number() OVER ({} ORDER BY i32, id)", "sum(i8) OVER ({} ORDER BY id ROWS BETWEEN 3 PRECEDING AND CURRENT ROW)", "max(s) OVER ({})", "lag(li) OVER ({} ORDER BY id DESC)",
+        "count(*) OVER ({}, id % 2)", "first_value(s2) OVER ({} ORDER BY d9, id)", "rank() OVER ({} ORDER BY i8)", "sum(d38) OVER ({} ORDER BY i32 RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING)",
+    ]
+    calls = [c.format(f"PARTITION BY {key}") for c in r.sample(calls, r.randint(1, 3))]
+    return f"SELECT id, {r.choice(['s', 'li', 'd38', 'i8'])}, {', '.join(calls)} FROM t{r.choice(['', '', ' WHERE id % 4 > 0'])}"
+
+
+def rows_read_twice(r):
+    some = lambda n: f"{n}.id, {n}.{r.choice(['s', 'li', 'd38', 'iv'])}"
+    text = f"WITH w AS MATERIALIZED (SELECT id, s, li, d38, iv, i32 FROM t{r.choice(['', ' WHERE id % 3 > 0'])}) "
+    return text + r.choice([
+        lambda: f"SELECT {some('a')}, {some('b')} FROM w a JOIN w b ON a.id = b.id + 1",
+        lambda: f"SELECT {some('w')} FROM w WHERE i32 > 3 UNION ALL SELECT {some('w')} FROM w".replace(".li", ".s").replace(".d38", ".s").replace(".iv", ".s"),
+        lambda: f"SELECT {some('a')} FROM w a WHERE a.id % 7 = (SELECT count(*) % 7 FROM w)",
+        lambda: "SELECT a.i32, count(*), (SELECT max(s) FROM w) FROM w a GROUP BY a.i32",
+    ])()
+
+
 def spill_run(seed):
     """Queries whose rows do not fit into memory"""
 
     def write(r, i):
-        return [lambda: ("groups", False, many_groups(r)), lambda: ("sorted", True, order_text(r)), lambda: ("joined", False, large_joins(r))][i % 3]()
+        return [lambda: ("groups", False, many_groups(r)), lambda: ("sorted", True, order_text(r)), lambda: ("joined", False, large_joins(r)), lambda: ("windows", False, large_windows(r)), lambda: ("WITH", False, rows_read_twice(r))][i % 5]()
 
-    counts, failures = on_one_table(seed, 14000, [20000], write, 90, (64, 256), (3 << 19, 2 << 20))
+    counts, failures = on_one_table(seed, 14000, [20000], write, 100, (64, 256), (3 << 19, 2 << 20))
     if not any("on disk" in c for c in counts):
         failures.append(("nothing went to disk", dict(counts)))
     return counts, failures

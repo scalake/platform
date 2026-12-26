@@ -126,7 +126,7 @@ pub const Sort = struct {
 
     /// About how many bytes it would give back
     fn held(op: *const Sort) usize {
-        return op.kept.queryCapacity() + op.sorter.entries.capacity * @sizeOf(Entry) + op.sorter.keys.bytes.capacity + op.sorter.keys.ends.capacity * 8;
+        return op.kept.queryCapacity() + op.sorter.held();
     }
 
     /// Sorts the rows that are there, and moves them to disk.
@@ -424,6 +424,10 @@ pub const Sorter = struct {
         op.starts.deinit(gpa);
         op.entries.deinit(gpa);
         op.keys.deinit(gpa);
+    }
+
+    pub fn held(op: *const Sorter) usize {
+        return op.entries.capacity * @sizeOf(Entry) + op.keys.bytes.capacity + op.keys.ends.capacity * 8;
     }
 
     pub fn append(op: *Sorter, part: u32, row: u32, key: []const u8) Allocator.Error!void {
