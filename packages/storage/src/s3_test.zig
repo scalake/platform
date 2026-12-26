@@ -56,11 +56,21 @@ const Server = struct {
     }
 
     fn converse(self: *Server, stream: Io.net.Stream) !void {
-        const arena = self.arena.allocator();
         var in_buffer: [16 << 10]u8 = undefined;
         var out_buffer: [1024]u8 = undefined;
         var reader = stream.reader(io, &in_buffer);
         var writer = stream.writer(io, &out_buffer);
+        return self.converseOn(&reader, &writer) catch |err| {
+            // The streams tell of a cancelation as a plain failure. It comes only
+            // once, so `serve` would wait for a connection forever.
+            if (reader.err) |e| if (e == error.Canceled) return error.Canceled;
+            if (writer.err) |e| if (e == error.Canceled) return error.Canceled;
+            return err;
+        };
+    }
+
+    fn converseOn(self: *Server, reader: *Io.net.Stream.Reader, writer: *Io.net.Stream.Writer) !void {
+        const arena = self.arena.allocator();
         while (self.step < self.script.len) {
             var request: std.ArrayList(u8) = .empty;
             var length: usize = 0;
@@ -143,6 +153,17 @@ test "requests share a connection" {
     defer s3.deinit();
     for (0..20) |_| (try s3.storage().open("a")).close();
     try testing.expectEqual(1, server.connections);
+}
+
+test "the server stops in the middle of a request" {
+    const server = try Server.start(&.{.{ .answer = head }});
+    const stream = try server.listener.socket.address.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+    var writer = stream.writer(io, &.{});
+    try writer.interface.writeAll("HEAD / HTTP/1.1\r\nhos");
+    // Long enough for it to wait for the rest
+    try io.sleep(.fromMilliseconds(50), .awake);
+    server.stop();
 }
 
 test "giving up after the last attempt" {
