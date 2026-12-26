@@ -3,6 +3,7 @@
 	import CatalogTree from '#lib/CatalogTree.svelte';
 	import { editor } from '#lib/editor.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
+	import ResultChart from '#lib/ResultChart.svelte';
 	import ResultGrid from '#lib/ResultGrid.svelte';
 
 	const tab = $derived(editor.current);
@@ -67,7 +68,15 @@
 			{:else if tab.error}
 				<p class="message error">{tab.error}</p>
 			{:else if tab.result}
-				<ResultGrid result={tab.result} label="Rows" />
+				<div class="views">
+					<button type="button" aria-pressed={tab.view === 'rows'} onclick={() => (tab.view = 'rows')}>Rows</button>
+					<button type="button" aria-pressed={tab.view === 'chart'} onclick={() => (tab.view = 'chart')}>Chart</button>
+				</div>
+				{#if tab.view === 'rows'}
+					<ResultGrid result={tab.result} label="Rows" />
+				{:else}
+					<ResultChart result={tab.result} />
+				{/if}
 				<p class="count soft">{tab.result.rows.length} {tab.result.rows.length === 1 ? 'row' : 'rows'}</p>
 			{:else}
 				<p class="message soft">Run a query to see its rows here.</p>
@@ -158,6 +167,25 @@
 		flex-direction: column;
 		min-height: 0;
 		border-top: 1px solid var(--rule);
+	}
+
+	.views {
+		display: flex;
+		border-bottom: 1px solid var(--rule);
+	}
+
+	.views button {
+		padding: 0.4rem 0.9rem;
+		border: 0;
+		background: none;
+		color: var(--soft);
+		cursor: pointer;
+	}
+
+	.views button[aria-pressed='true'] {
+		box-shadow: inset 0 -2px var(--accent);
+		color: var(--ink);
+		font-weight: 500;
 	}
 
 	.message {

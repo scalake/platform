@@ -1,3 +1,4 @@
+import * as activity from './activity.ts';
 import { ApiError, fullName, type Api, type Table, type Value } from './types.ts';
 
 /** Stands in for a server until there is one. The tables are made up. */
@@ -47,6 +48,33 @@ const tables = [
 		]
 	),
 	table(
+		'sales',
+		'products',
+		'What the shop sells.',
+		{ product_id: 'BIGINT', name: 'VARCHAR', price: 'DECIMAL(10,2)', stock: 'INTEGER' },
+		[
+			[1, 'Desk lamp', '89.00', 140],
+			[2, 'Oak shelf', '210.00', 32],
+			[3, 'Wool rug', '340.00', 18],
+			[4, 'Wall clock', '42.00', 95],
+			[5, 'Side table', '129.00', 27]
+		]
+	),
+	table(
+		'sales',
+		'daily_revenue',
+		'Orders and revenue on each day.',
+		{ day: 'DATE', orders: 'BIGINT', revenue: 'DECIMAL(12,2)' },
+		activity.dailyRevenue
+	),
+	table(
+		'web',
+		'daily_visits',
+		'Page views on each day, by origin.',
+		{ day: 'DATE', search: 'BIGINT', direct: 'BIGINT', newsletter: 'BIGINT' },
+		activity.dailyVisits
+	),
+	table(
 		'web',
 		'page_views',
 		'Visits to the website.',
@@ -92,5 +120,25 @@ export const sample: Api = {
 		if (!found) throw new ApiError(`There is no table ${name}.`);
 		const { columns, rows } = found.sample;
 		return { columns, rows: limit === undefined ? rows : rows.slice(0, Number(limit)) };
-	}
+	},
+
+	async tables() {
+		return tables.map(({ sample, columns, ...rest }) => ({
+			...rest,
+			rows: sample.rows.length,
+			columns: columns.length,
+			reads: activity.history.filter(({ sql }) => new RegExp(`\\b${fullName(rest)}\\b`).test(sql)).length
+		}));
+	},
+
+	workspace: async () => activity.workspace,
+	jobs: async () => activity.jobs,
+	cluster: async () => activity.cluster,
+	queries: async () => activity.queries,
+	dashboards: async () => activity.dashboards,
+	history: async () => activity.history,
+	ingestion: async () => activity.ingestion,
+	pipelines: async () => activity.pipelines,
+	experiments: async () => activity.experiments,
+	models: async () => activity.models
 };

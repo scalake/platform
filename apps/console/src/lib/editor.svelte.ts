@@ -7,6 +7,7 @@ export class Tab {
 	running = $state(false);
 	result = $state.raw<Result | null>(null);
 	error = $state<string | null>(null);
+	view = $state<'rows' | 'chart'>('rows');
 
 	constructor(title: string, sql = '') {
 		this.title = title;

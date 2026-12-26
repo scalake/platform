@@ -18,6 +18,10 @@ export const icons = {
 	close: 'M4 4l8 8M12 4l-8 8',
 	menu: 'M2 4h12M2 8h12M2 12h12',
 	play: 'M4.5 2.5v11l8.5-5.5z',
+	check: 'M3 8.5 6.5 12 13 4.5',
+	clock: 'M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2M8 5v3l2 1.5',
+	pause: 'M5.5 3v10M10.5 3v10',
+	notebook: 'M3.5 1.5h9v13h-9zM6 1.5v13M8 5h2.5M8 8h2.5',
 	theme: 'M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2v12',
 	table: 'M2 2.5h12v11H2zM2 6h12M6.5 6v7.5',
 	chevron: 'M6 3.5 10.5 8 6 12.5'

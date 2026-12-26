@@ -17,6 +17,19 @@
 	--notice: light-dark(#ffde00, #ffde00);
 	--error: light-dark(#a8201a, #ff9d94);
 
+	/* Series of a chart, always in this order: neighbours stay apart for colour-blind readers */
+	--chart-1: light-dark(#257de0, #338ced);
+	--chart-2: light-dark(#f47230, #e76624);
+	--chart-3: light-dark(#00b894, #00a888);
+	--chart-4: light-dark(#f2a600, #d28e05);
+	--chart-5: light-dark(#ee7fac, #e24d8b);
+	--chart-6: light-dark(#008a17, #0aac23);
+	/* States, never series. Always next to an icon or a name */
+	--good: #0aac23;
+	--warning: #fbb315;
+	--critical: #dc3c3d;
+	--grid: light-dark(#e9e4de, #2f353c);
+
 	--sans: 'Inter Variable', system-ui, sans-serif;
 	--mono: 'Spline Sans Mono Variable', ui-monospace, monospace;
 }
@@ -149,4 +162,110 @@ td {
 	height: 1px;
 	overflow: hidden;
 	clip-path: inset(50%);
+}
+
+.lead {
+	margin: 0.25rem 0 1.25rem;
+	color: var(--soft);
+}
+
+.cards {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+	align-items: start;
+	gap: 1rem;
+	margin: 1rem 0;
+}
+
+.stats {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+	gap: 1rem;
+	margin: 1rem 0;
+}
+
+.card {
+	min-width: 0;
+	padding: 1rem;
+	border: 1px solid var(--rule);
+	border-radius: 6px;
+}
+
+.card > h2 {
+	margin-bottom: 0.75rem;
+	font-size: 0.875rem;
+}
+
+.scroll-x {
+	overflow-x: auto;
+}
+
+.list {
+	width: 100%;
+	white-space: nowrap;
+}
+
+.list th {
+	color: var(--soft);
+	font-weight: 500;
+}
+
+.list .number {
+	text-align: right;
+	font-variant-numeric: tabular-nums;
+}
+
+.list tr.chosen {
+	background: var(--selected);
+}
+
+/* A name in a list that shows its details below */
+.pick {
+	padding: 0;
+	border: 0;
+	background: none;
+	color: var(--accent);
+	font-weight: 500;
+	text-align: left;
+	cursor: pointer;
+}
+
+.pick:hover {
+	text-decoration: underline;
+}
+
+.section {
+	margin: 1.75rem 0 0.25rem;
+}
+
+.filters {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: end;
+	gap: 0.75rem;
+	margin: 1rem 0;
+}
+
+.filters label {
+	display: grid;
+	gap: 0.2rem;
+	color: var(--soft);
+	font-size: 0.75rem;
+}
+
+select {
+	padding: 0.4rem 0.6rem;
+	border: 1px solid var(--rule);
+	border-radius: 4px;
+	background: var(--surface);
+	color: var(--ink);
+	font: inherit;
+	font-size: 0.875rem;
+}
+
+.alert {
+	margin: 1rem 0;
+	padding: 0.6rem 0.8rem;
+	border-left: 3px solid var(--critical);
+	background: var(--sunken);
 }

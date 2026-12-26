@@ -16,7 +16,8 @@ no Zig toolchain. `packages/core/build.zig` refuses any version but the pinned o
 
 `apps/console` is a single-page app. Its pages reach data only through the `Api`
 interface in `src/lib/api`. Until the server exists, `sample.ts` implements it with
-made-up tables, and refuses any SQL that it cannot answer exactly.
+made-up tables, and refuses any SQL that it cannot answer exactly. The jobs,
+dashboards and other activity in `activity.ts` are made up too, from fixed seeds.
 
 ## Commands
 

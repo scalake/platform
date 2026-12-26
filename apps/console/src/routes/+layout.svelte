@@ -50,7 +50,7 @@
 		</a>
 		<div class="search"><Search /></div>
 		{#if isSample}
-			<span class="sample" title="There is no server yet. The tables are made up.">Sample data</span>
+			<span class="sample" title="There is no server yet. Everything shown is made up.">Sample data</span>
 		{/if}
 		<button class="icon-button" type="button" aria-label="Switch between light and dark" onclick={switchTheme}>
 			<Icon name="theme" />
@@ -69,12 +69,11 @@
 					{const href = $derived(address(section))}
 					<li>
 						<a
-							class={{ link: true, planned: section.plan }}
+							class="link"
 							{href}
 							aria-current={isCurrent(href) ? 'page' : undefined}
 						>
 							<Icon name={section.icon} />{section.label}
-							{#if section.plan}<span class="hidden">, planned</span>{/if}
 						</a>
 					</li>
 				{/each}
@@ -158,10 +157,6 @@
 
 	.link:hover {
 		background: var(--hover);
-	}
-
-	.planned {
-		color: var(--soft);
 	}
 
 	.link[aria-current] {

@@ -1,8 +1,12 @@
+<script lang="ts" module>
+	export const isNumber = (type: string) =>
+		/^(TINY|SMALL|BIG|HUGE)?INT|^(DECIMAL|FLOAT|DOUBLE|REAL)/.test(type);
+</script>
+
 <script lang="ts">
 	import type { Result } from './api/index.ts';
 
 	let { result, label }: { result: Result; label: string } = $props();
-	const isNumber = (type: string) => /^(TINY|SMALL|BIG|HUGE)?INT|^(DECIMAL|FLOAT|DOUBLE|REAL)/.test(type);
 </script>
 
 <!-- A region that scrolls must be reachable with the keyboard -->
