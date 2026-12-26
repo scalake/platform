@@ -3,6 +3,7 @@ const columnar = @import("columnar");
 const compress = @import("compress");
 const types = @import("types");
 const bounds = @import("bounds.zig");
+const bloom = @import("bloom.zig");
 const storage = @import("storage");
 const assemble = @import("assemble.zig");
 const Index = @import("index.zig").Index;
@@ -136,6 +137,45 @@ pub const File = struct {
         if (low == .float and s.nan_count != @as(?i64, 0)) high = .{ .float = std.math.nan(f64) };
         out.bounds = .{ low, high };
         return out;
+    }
+
+    /// Which values a column of a row group may have
+    pub const Filter = struct {
+        leaf: schema.Leaf,
+        blocks: []align(4) const u8,
+
+        pub fn mayHave(f: Filter, value: types.Value) bool {
+            var buffer: [16]u8 = undefined;
+            return bloom.mayHave(f.blocks, bloom.hash(bounds.plain(&buffer, f.leaf, value) orelse return true));
+        }
+    };
+
+    /// The bloom filter of a column. Null if there is none that can be used, or
+    /// only one with more than `most` bytes.
+    pub fn filter(self: *const File, arena: Allocator, group: usize, index: usize, most: u64) (storage.Error || Allocator.Error)!?Filter {
+        const from = self.columns[index];
+        if (from.leaves.len != 1 or from.leaves[0].max_rep > 0) return null;
+        const leaf = from.leaves[0];
+        const meta = self.row_groups[group].columns[from.first_leaf].meta_data orelse return null;
+        if (meta.type != leaf.physical) return null;
+        const start = std.math.cast(u64, meta.bloom_filter_offset orelse return null) orelse return null;
+        if (start == 0 or start >= self.object.size) return null;
+        // Old files do not say how long it is. A header has less than 32 bytes.
+        const stated = std.math.cast(u64, meta.bloom_filter_length orelse 32) orelse return null;
+        if (stated > most) return null;
+        const first = try arena.alloc(u8, @intCast(@min(stated, self.object.size - start)));
+        try self.object.read(&.{.{ .offset = start, .buffer = first }});
+        var r: thrift.Reader = .{ .rest = first };
+        const header = r.read(arena, format.BloomFilterHeader) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        if (header.algorithm.first == null or header.hash.first == null or header.compression.first == null) return null;
+        const size = std.math.cast(usize, header.num_bytes) orelse return null;
+        const at = start + first.len - r.rest.len;
+        if (size == 0 or size % 32 != 0 or size > most or size > self.object.size - at) return null;
+        const blocks = try arena.alignedAlloc(u8, .@"4", size);
+        const have = @min(size, r.rest.len);
+        @memcpy(blocks[0..have], r.rest[0..have]);
+        if (have < size) try self.object.read(&.{.{ .offset = at + have, .buffer = blocks[have..] }});
+        return .{ .leaf = leaf, .blocks = blocks };
     }
 
     pub const Options = struct {

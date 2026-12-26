@@ -158,7 +158,8 @@ fn keepsOrder(from: DataType, to: DataType) bool {
 }
 
 /// Whether the check can be true for a row. `source.facts(column)` gives the
-/// `Facts` of a column of the scan.
+/// `Facts` of a column of the scan. If it has `mayHave(column, value)`, that says
+/// whether the column may have a value of its own type.
 pub fn mayBeTrue(check: Check, source: anytype) bool {
     switch (check) {
         .unknown => return true,
@@ -190,6 +191,12 @@ pub fn mayBeTrue(check: Check, source: anytype) bool {
             };
             const low = order(bounds[0], c.value) orelse return true;
             const high = order(bounds[1], c.value) orelse return true;
+            if (comptime hasFilters(@TypeOf(source))) if (c.op == .eq) {
+                const is_own = for (c.operand.types[1..]) |t| {
+                    if (t.integerRange() == null or c.operand.types[0].integerRange() == null) break false;
+                } else true;
+                if (low == .gt or high == .lt or (is_own and !source.mayHave(c.operand.column, c.value))) return false;
+            };
             return switch (c.op) {
                 .eq => low != .gt and high != .lt,
                 .ne => low != .eq or high != .eq,
@@ -200,6 +207,13 @@ pub fn mayBeTrue(check: Check, source: anytype) bool {
             };
         },
     }
+}
+
+fn hasFilters(comptime Source: type) bool {
+    return @hasDecl(switch (@typeInfo(Source)) {
+        .pointer => |p| p.child,
+        else => Source,
+    }, "mayHave");
 }
 
 /// As the comparisons of SQL: NaN is the largest number and equal to itself

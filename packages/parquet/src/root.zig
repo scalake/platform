@@ -16,6 +16,7 @@ pub const Writer = writer.Writer;
 test {
     _ = file;
     _ = writer;
+    _ = @import("bloom.zig");
     _ = @import("bounds.zig");
     _ = @import("encoder.zig");
     _ = @import("fuzz.zig");

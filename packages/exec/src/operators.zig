@@ -191,6 +191,8 @@ pub const Stop = struct {
 pub const Pruned = struct {
     groups: std.atomic.Value(u64) = .init(0),
     groups_skipped: std.atomic.Value(u64) = .init(0),
+    /// Left out as a bloom filter does not have a value
+    groups_filtered: std.atomic.Value(u64) = .init(0),
     /// Of groups with a page index that were not skipped
     rows: std.atomic.Value(u64) = .init(0),
     rows_skipped: std.atomic.Value(u64) = .init(0),

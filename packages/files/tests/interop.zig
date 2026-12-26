@@ -98,9 +98,9 @@ export fn optimize(s: *Session, on: bool) void {
 
 /// Row groups that the last query came to, and those of them it skipped,
 /// and rows and skipped rows of the others by their pages, and bytes fetched
-export fn pruned(s: *Session, out: *[5]u64) void {
+export fn pruned(s: *Session, out: *[6]u64) void {
     const p = &s.pruned;
-    for (out, [_]*std.atomic.Value(u64){ &p.groups, &p.groups_skipped, &p.rows, &p.rows_skipped, &p.bytes }) |*n, from| n.* = from.load(.monotonic);
+    for (out, [6]*std.atomic.Value(u64){ &p.groups, &p.groups_skipped, &p.rows, &p.rows_skipped, &p.bytes, &p.groups_filtered }) |*n, from| n.* = from.load(.monotonic);
 }
 
 /// From any thread

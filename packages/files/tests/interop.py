@@ -66,7 +66,7 @@ class Session:
         lib.optimize(self.handle, ctypes.c_bool(on))
 
     def pruned(self):
-        out = (ctypes.c_uint64 * 5)()
+        out = (ctypes.c_uint64 * 6)()
         lib.pruned(self.handle, out)
         return list(out)
 
@@ -570,10 +570,11 @@ def pruning(seed):
             path = f"{folder}/{round}.parquet"
             size = rnd.choice([20, 100, 700, 3000])
             if rnd.random() < 0.7:
+                filters = {n: {"ndv": rnd.choice([10, 1000]), "fpp": 0.05} for n in table.column_names if n not in ("b", "l", "st") and rnd.random() < 0.7}
                 pa.parquet.write_table(table, path, row_group_size=size, version=rnd.choice(["2.4", "2.6"]), write_page_index=rnd.random() < 0.8,
                                        store_decimal_as_integer=rnd.random() < 0.5, write_statistics=rnd.random() < 0.9,
                                        data_page_size=rnd.choice([50, 500, 1 << 20]), write_batch_size=rnd.choice([1, 7, 64, 1024]), data_page_version=rnd.choice(["1.0", "2.0"]),
-                                       use_dictionary=rnd.random() < 0.6, compression=rnd.choice(["none", "snappy", "zstd"]))
+                                       use_dictionary=rnd.random() < 0.6, bloom_filter_options=filters, compression=rnd.choice(["none", "snappy", "zstd"]))
             else:
                 # Its own limit is 2,048 rows
                 db.sql(f"copy t to '{path}' (format parquet, row_group_size {size})")
@@ -593,7 +594,7 @@ def pruning(seed):
                     except Failed as e:
                         found.append(str(e))
                     if on:
-                        groups, skipped, rows, rows_skipped, _ = ours.pruned()
+                        groups, skipped, rows, rows_skipped, _, filtered = ours.pruned()
                 if isinstance(expected, str) or isinstance(found[1], str):
                     counts["fails"] += 1
                     continue
@@ -603,6 +604,7 @@ def pruning(seed):
                 counts["the same"] += 1
                 counts["row groups"] += groups
                 counts["skipped"] += skipped
+                counts["left out by a bloom filter"] += filtered
                 counts["rows with a page index"] += rows
                 counts["rows skipped by it"] += rows_skipped
                 counts["queries that skip"] += skipped > 0
@@ -636,7 +638,7 @@ def prune_part(half):
         for c in pool.imap_unordered(pruning, [first + s for s in {None: range(40), 1: range(20), 2: range(20, 40)}[half]]):
             counts += c
     print("prune:", json.dumps(dict(counts)), flush=True)
-    assert counts["the same"] > (10000 if half is None else 5000) and counts["skipped"] > counts["row groups"] / 5 and counts["rows skipped by it"] > counts["rows with a page index"] / 50 and counts["fails"] < counts["the same"] / 20, counts
+    assert counts["the same"] > (10000 if half is None else 5000) and counts["skipped"] > counts["row groups"] / 5 and counts["left out by a bloom filter"] > 500 and counts["rows skipped by it"] > counts["rows with a page index"] / 50 and counts["fails"] < counts["the same"] / 20, counts
 
 
 def random_part(half):

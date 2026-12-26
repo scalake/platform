@@ -456,14 +456,62 @@ fn nextGroup(ctx: *exec.Context, file: *const parquet.File, columns: []const usi
     return i;
 }
 
-/// The rows of a group that may be wanted. Null if the page index says that there
-/// are none.
+/// What bounds and bloom filters say about a row group. A filter is read when it is
+/// asked for.
+const Filters = struct {
+    arena: Allocator,
+    file: *const parquet.File,
+    columns: []const usize,
+    group: usize,
+    /// For each column null until it was looked for
+    found: []?(?parquet.File.Filter),
+    bytes: u64 = 0,
+    failed: ?parquet.Error = null,
+
+    pub fn facts(f: *Filters, column: usize) exec.prune.Facts {
+        const x = f.file.facts(f.group, f.columns[column]);
+        return .{ .rows = x.rows, .nulls = x.nulls, .bounds = x.bounds };
+    }
+
+    pub fn mayHave(f: *Filters, column: usize, value: Value) bool {
+        if (f.failed != null) return true;
+        if (f.found[column] == null) {
+            // One that is large beside the data does not pay
+            var most: u64 = 0;
+            for (f.columns) |c| for (f.file.row_groups[f.group].columns[f.file.columns[c].first_leaf..][0..f.file.columns[c].leaf_count]) |chunk| {
+                if (chunk.meta_data) |m| most +|= std.math.cast(u64, m.total_compressed_size) orelse 0;
+            };
+            f.found[column] = f.file.filter(f.arena, f.group, f.columns[column], most / 2) catch |err| {
+                f.failed = err;
+                return true;
+            };
+            if (f.found[column].?) |filter| f.bytes += filter.blocks.len;
+        }
+        const filter = f.found[column].? orelse return true;
+        return filter.mayHave(value);
+    }
+};
+
+/// The rows of a group that may be wanted. Null if its bloom filters or the page
+/// index say that there are none.
 fn openGroup(ctx: *exec.Context, gpa: Allocator, file: *const parquet.File, columns: []const usize, check: ?exec.prune.Check, group: usize) parquet.Error!?parquet.RowGroup {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var options: parquet.File.Options = .{ .columns = columns };
     var index: parquet.Index = undefined;
+    if (check) |c| {
+        // Filters first, as they may do away with the whole group
+        var filters: Filters = .{ .arena = arena, .file = file, .columns = columns, .group = group, .found = try arena.alloc(?(?parquet.File.Filter), columns.len) };
+        @memset(filters.found, null);
+        const wanted = exec.prune.mayBeTrue(c, &filters);
+        if (ctx.pruned) |p| {
+            _ = p.bytes.fetchAdd(filters.bytes, .monotonic);
+            if (!wanted) _ = p.groups_filtered.fetchAdd(1, .monotonic);
+        }
+        if (filters.failed) |err| return err;
+        if (!wanted) return null;
+    }
     if (check) |c| if (try parquet.Index.open(arena, file, group, columns)) |found| {
         index = found;
         const Wanted = struct {

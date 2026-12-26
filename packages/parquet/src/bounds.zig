@@ -161,6 +161,48 @@ pub fn decode(leaf: Leaf, bytes: []const u8, side: enum { min, max }) ?types.Val
     }
 }
 
+/// How a value of the column would be written plainly. Null if there may be
+/// several ways, or none.
+pub fn plain(buffer: *[16]u8, leaf: Leaf, value: types.Value) ?[]const u8 {
+    const n: i128 = switch (value) {
+        .bytes => |b| return if (leaf.type == .string or leaf.type == .binary) b else null,
+        .float => |v| {
+            if (std.math.isNan(v) or v == 0) return null;
+            if (leaf.physical == .double) {
+                std.mem.writeInt(u64, buffer[0..8], @bitCast(v), .little);
+                return buffer[0..8];
+            }
+            if (leaf.physical != .float) return null;
+            const narrow: f32 = @floatCast(v);
+            if (narrow != v) return null;
+            std.mem.writeInt(u32, buffer[0..4], @bitCast(narrow), .little);
+            return buffer[0..4];
+        },
+        .date => |d| d,
+        .micros => |m| switch (leaf.unit) {
+            .millis => if (@rem(m, 1000) == 0) @divExact(m, 1000) else return null,
+            .micros => m,
+            .nanos => @as(i128, m) * 1000,
+        },
+        .int => |i| i,
+        else => return null,
+    };
+    switch (leaf.physical) {
+        .int32 => {
+            const v: i32 = if (leaf.type == .uint32) @bitCast(std.math.cast(u32, n) orelse return null) else std.math.cast(i32, n) orelse return null;
+            std.mem.writeInt(i32, buffer[0..4], v, .little);
+            return buffer[0..4];
+        },
+        .int64 => {
+            const v: i64 = if (leaf.type == .uint64) @bitCast(std.math.cast(u64, n) orelse return null) else std.math.cast(i64, n) orelse return null;
+            std.mem.writeInt(i64, buffer[0..8], v, .little);
+            return buffer[0..8];
+        },
+        .fixed_len_byte_array => return if (leaf.type == .decimal and leaf.length > 0 and leaf.length <= 16) bigEndian(buffer, n, leaf.length) else null,
+        else => return null,
+    }
+}
+
 fn floatOf(v: f64) ?types.Value {
     return if (std.math.isNan(v)) null else .{ .float = v };
 }
