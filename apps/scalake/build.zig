@@ -11,6 +11,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const commit = b.option([]const u8, "commit", "The commit to report in `scalake version`");
 
+    const strip = b.option(bool, "strip", "Leave out what a debugger needs");
+
     const core = b.dependency("core", .{ .target = target, .optimize = optimize });
     const options = b.addOptions();
     options.addOption(?[]const u8, "commit", if (commit) |c| (if (c.len == 0) null else c) else null);
@@ -21,6 +23,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
             .imports = &.{.{ .name = "core", .module = core.module("core") }},
         }),
     });

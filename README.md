@@ -15,6 +15,7 @@
   <a href="#features">Features</a> ·
   <a href="#web-console">Web console</a> ·
   <a href="#architecture">Architecture</a> ·
+  <a href="docs/quickstart.md">Quickstart</a> ·
   <a href="#build-from-source">Build from source</a> ·
   <a href="#license">License</a>
 </p>
@@ -161,4 +162,4 @@ This build checks a lot and is slow. For large files, run
 
 ## License
 
-[Apache-2.0](LICENSE). Contributions submitted for inclusion in Scalake are licensed as Apache-2.0, with no additional terms.
+[Apache-2.0](LICENSE). [CONTRIBUTING.md](CONTRIBUTING.md) says how to help. Contributions submitted for inclusion in Scalake are licensed as Apache-2.0, with no additional terms.
