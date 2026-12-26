@@ -11,6 +11,7 @@ import re
 import sys
 import tarfile
 import urllib.request
+import zlib
 from collections import Counter
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -39,10 +40,12 @@ class Session:
             batch._export_to_c(ctypes.addressof(array), ctypes.addressof(schema))
             assert lib.load(self.handle, name.encode(), schema, array), name
 
-    def run(self, text, batch_rows=8192, optimize=True):
-        """A batch, or the message."""
+    def run(self, text, batch_rows=8192, optimize=True, threads=None):
+        """A batch, or the message. Without `threads` the text decides, so that a failure happens again."""
+        # Which row any_value takes depends on the threads, and is compared here
+        threads = threads or (1 if "any_value" in text else [1, 2, 3, 8][zlib.crc32(text.encode()) % 4])
         schema, array = ctypes.create_string_buffer(72), ctypes.create_string_buffer(80)
-        if error := lib.run(self.handle, text.encode(), ctypes.c_size_t(batch_rows), ctypes.c_bool(optimize), schema, array):
+        if error := lib.run(self.handle, text.encode(), ctypes.c_size_t(batch_rows), ctypes.c_bool(optimize), ctypes.c_size_t(threads), schema, array):
             return error.decode()
         return pa.RecordBatch._import_from_c(ctypes.addressof(array), ctypes.addressof(schema))
 
@@ -1223,12 +1226,66 @@ def near(mine, theirs):
     return same(mine, theirs)
 
 
+def threads_text(r):
+    """A query, and whether the order of its rows is known."""
+    big = f"range({r.choice([1, 100, 3000, 20000] * 10 + [200000])}) g(n)"
+    source = r.choice([
+        f"(SELECT n, n % {r.choice([1, 7, 900, 5000, 150000])} AS k, CASE WHEN n % 3 = 0 THEN NULL ELSE n % 11 END AS v, 'text ' || (n % {r.choice([3, 2000])}) AS s FROM {big})",
+        "(SELECT i32 AS n, i8 AS k, i32 AS v, s FROM t1)",
+    ])
+    where = r.choice(["", " WHERE v > 4", " WHERE n % 2 = 0 AND s <> 'text 1'", " WHERE k < 0"])
+    calls = ["count(*)", "count(v)", "sum(v)", "avg(v)", "min(s)", "max(s)", "min(n)", "stddev(v)", "corr(v, n)", "bool_or(v > 3)", "bool_and(v > 3)", "arg_min(s, n)", "arg_max(n, n)", "approx_count_distinct(n)", "count(DISTINCT v)", "sum(n) FILTER (WHERE v < 5)", "median(n)", "first(n)", "last(s)", "list(n)", "string_agg(s, ',')"]
+    some = ", ".join(r.sample(calls, r.randint(1, 5)))
+    division = r.choice(["n", "n", "n", f"n // (n - {r.choice([50, 2500])})", "CAST(s AS INTEGER)"])
+    return r.choice([
+        lambda: (f"SELECT n, k, v, s FROM {source}{where}", True),
+        lambda: (f"SELECT n, s FROM {source}{where} LIMIT {r.choice([1, 10, 5000])} OFFSET {r.choice([0, 3, 900])}", True),
+        lambda: (f"SELECT {division} FROM {source}{where}", True),
+        lambda: (f"SELECT {division} FROM {source}{where} LIMIT {r.choice([1, 40])}", True),
+        lambda: (f"SELECT x.n, y.s FROM {source} x JOIN {source} y ON x.n = y.n AND x.k <= y.k", True),
+        # Rows without a partner come after the others of their piece
+        lambda: (f"SELECT x.n, y.s FROM {source} x {r.choice(['LEFT', 'RIGHT', 'FULL'])} JOIN {source} y ON x.n = y.n AND x.k <= y.k", False),
+        lambda: (f"SELECT x.n FROM {source} x WHERE {r.choice(['', 'NOT '])}EXISTS (SELECT 1 FROM {source} y WHERE x.k = y.n)", True),
+        lambda: (f"SELECT n FROM {source}{where} UNION ALL SELECT k FROM {source} UNION ALL SELECT 1", True),
+        lambda: (f"SELECT {some} FROM {source}{where}", True),
+        lambda: (f"SELECT k, {some}, any_value(n) IS NULL, any_value(k) IS NOT DISTINCT FROM k FROM {source}{where} GROUP BY k", False),
+        lambda: (f"SELECT s, k, {some} FROM {source}{where} GROUP BY {r.choice(['ROLLUP (s, k)', 'CUBE (s, k)', 's, k', 'GROUPING SETS ((s), (k), ())'])}", False),
+        lambda: (f"SELECT DISTINCT k, v FROM {source}{where}", False),
+        lambda: (f"WITH w AS MATERIALIZED (SELECT k, count(*) c FROM {source} GROUP BY k) SELECT x.k, x.c, y.c FROM w x JOIN w y ON x.k = y.k", False),
+        lambda: (f"SELECT k, sum(n) FROM (SELECT k, n FROM {source} UNION ALL SELECT DISTINCT k, 5 FROM {source}) GROUP BY k", False),
+    ])()
+
+
+def threads_run(seed):
+    r = random.Random(9000 + seed)
+    _, session = four_tables(r, [0, 1, 4, 9, 9, 14])
+    counts, failures = Counter(), []
+    for i in range(QUERIES // 4):
+        text, is_ordered = threads_text(r)
+        size, threads = r.choice([1, 7, 64, 1024]), r.choice([2, 3, 8, 16])
+        if "20000" in text:
+            size = max(size, 64)
+        if "200000" in text:
+            size = 8192
+        many, one = session.run(text, size, threads=threads), session.run(text, size, threads=1)
+        if isinstance(one, str) or isinstance(many, str):
+            counts["both fail alike" if one == many else "fail differently"] += 1
+            if one != many:
+                failures.append((text, f"{threads} threads, batches of {size}: {str(many)[:200]}\n  one: {str(one)[:200]}"))
+            continue
+        a, b = (list(zip(*[c.to_pylist() for c in x.columns])) if is_ordered else rows_of(x) for x in (many, one))
+        counts["the same" if alike(a, b) else "different"] += 1
+        if not alike(a, b):
+            failures.append((text, f"{threads} threads, batches of {size}: {len(a)} rows, one {len(b)}: {[(x, y) for x, y in zip(a, b) if not all(map(near, x, y))][:2]}"))
+    return counts, failures
+
+
 QUERIES = 2000
 SEED = int(os.environ.get("SEED", 0))
 
 
 def main():
-    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2", "selects", "subqueries", "windows", "regex", "optimizer"]
+    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2", "selects", "subqueries", "windows", "regex", "optimizer", "threads"]
     failed = check_values() if "values" in parts else 0
     with Pool() as pool:
         for name in parts:
@@ -1237,7 +1294,7 @@ def main():
             if name in SUITES:
                 results = pool.imap_unordered(logic_file, corpus(name))
             else:
-                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "windows": windows_run, "regex": regex_run, "optimizer": optimizer_run}[name], range(SEED, SEED + 12))
+                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "windows": windows_run, "regex": regex_run, "optimizer": optimizer_run, "threads": threads_run}[name], range(SEED, SEED + 12))
             counts, shown = Counter(), 0
             for count, failures in results:
                 counts += count

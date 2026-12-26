@@ -28,8 +28,10 @@ moon run console:dev   # web console on localhost:5174, with sample data
 moon run :check        # formatting and types
 moon run :test         # tests
 moon run :interop      # compare with other implementations, needs uv
+moon run exec:races    # find data races between threads
 moon run :build        # build every project
 moon run bench:compare -- main work   # is it faster? two commits, or `work`; run nothing else
+moon run bench:scaling -- 1 8 --apart         # how much more cores bring; half an hour
 ```
 
 Run `moon run :check :test :build` before a commit. A push runs the same in CI. The

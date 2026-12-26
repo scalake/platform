@@ -126,10 +126,10 @@ def fast_core():
     return max(sorted(os.sched_getaffinity(0), reverse=True), key=speed)
 
 
-def run(program, text, times):
+def run(program, text, times, threads=1):
     """Seconds of one query, on the clock and on the processor"""
     start = time.perf_counter()
-    p = subprocess.Popen([program, "sql", ";".join([text] * times)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    p = subprocess.Popen([program, "sql", ";".join([text] * times)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env={**os.environ, "SCALAKE_THREADS": str(threads)})
     message = p.stderr.read()
     _, status, usage = os.wait4(p.pid, 0)
     p.returncode = os.waitstatus_to_exitcode(status)

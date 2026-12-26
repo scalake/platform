@@ -10,6 +10,10 @@ const eval = @import("eval.zig");
 const arrange = @import("arrange.zig");
 const group = @import("group.zig");
 const join = @import("join.zig");
+const crews = @import("crew.zig");
+const Blocks = @import("blocks.zig").Blocks;
+const rewrite = @import("rewrite.zig");
+const aggregates = @import("aggregates.zig");
 const sets = @import("sets.zig");
 const shared = @import("shared.zig");
 const sort = @import("sort.zig");
@@ -27,6 +31,7 @@ pub const Error = eval.Error || error{Canceled};
 /// What all operators of a query share. It must not move while the query runs.
 pub const Context = struct {
     gpa: Allocator,
+    blocks: Blocks,
     zone: types.Zone = .utc,
     /// When the query started, in microseconds since 1970
     now: i64 = 0,
@@ -45,15 +50,28 @@ pub const Context = struct {
     memory_used: std.atomic.Value(usize) = .init(0),
     /// Whether the limit was the reason for `error.OutOfMemory`
     over_limit: std.atomic.Value(bool) = .init(false),
+    /// How many threads the query may use. More than one need `io`.
+    threads: usize = 1,
+    io: ?std.Io = null,
+    // The context of one thread of a crew:
+    /// The memory is counted by the context of the query
+    is_part: bool = false,
+    /// Set when the others have no use for its rows
+    stop: ?*const Stop = null,
+    /// `rows_read` of the query
+    rows_total: ?*std.atomic.Value(u64) = null,
+    /// Of the rows that were read last
+    order: u64 = 0,
     /// While operators are built: the rows of each `with` around them
     shared: shared.Map = .empty,
 
     pub fn init(gpa: Allocator) Context {
-        return .{ .gpa = gpa, .messages = .init(gpa) };
+        return .{ .gpa = gpa, .blocks = .{ .child = gpa }, .messages = .init(gpa) };
     }
 
     /// For all that a query holds. It counts, and keeps to the limit.
     pub fn allocator(ctx: *Context) Allocator {
+        if (ctx.is_part) return ctx.gpa;
         return .{ .ptr = ctx, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
     }
 
@@ -70,7 +88,7 @@ pub const Context = struct {
     fn alloc(context: *anyopaque, length: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
         const ctx: *Context = @ptrCast(@alignCast(context));
         if (!ctx.take(length)) return null;
-        return ctx.gpa.rawAlloc(length, alignment, ra) orelse {
+        return ctx.blocks.allocator().rawAlloc(length, alignment, ra) orelse {
             ctx.give(length);
             return null;
         };
@@ -79,7 +97,7 @@ pub const Context = struct {
         const ctx: *Context = @ptrCast(@alignCast(context));
         const more = length -| memory.len;
         if (!ctx.take(more)) return false;
-        const done = ctx.gpa.rawResize(memory, alignment, length, ra);
+        const done = ctx.blocks.allocator().rawResize(memory, alignment, length, ra);
         ctx.give(if (done) memory.len -| length else more);
         return done;
     }
@@ -87,13 +105,13 @@ pub const Context = struct {
         const ctx: *Context = @ptrCast(@alignCast(context));
         const more = length -| memory.len;
         if (!ctx.take(more)) return null;
-        const moved = ctx.gpa.rawRemap(memory, alignment, length, ra);
+        const moved = ctx.blocks.allocator().rawRemap(memory, alignment, length, ra);
         ctx.give(if (moved != null) memory.len -| length else more);
         return moved;
     }
     fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
         const ctx: *Context = @ptrCast(@alignCast(context));
-        ctx.gpa.rawFree(memory, alignment, ra);
+        ctx.blocks.allocator().rawFree(memory, alignment, ra);
         ctx.give(memory.len);
     }
 
@@ -105,6 +123,7 @@ pub const Context = struct {
 
     pub fn deinit(ctx: *Context) void {
         ctx.messages.deinit();
+        ctx.blocks.deinit();
     }
 
     pub fn fail(ctx: *Context, span: sql.Span, comptime format: []const u8, args: anytype) Error {
@@ -112,9 +131,23 @@ pub const Context = struct {
         return error.Failed;
     }
 
+    /// Hands on what the context of another thread knows about a failure
+    pub fn adopt(ctx: *Context, other: *const Context, err: Error) Error {
+        if (err == error.Failed) if (other.fault) |fault| return ctx.fail(fault.span, "{s}", .{fault.message});
+        return err;
+    }
+
     pub fn check(ctx: *const Context) error{Canceled}!void {
         if (ctx.cancel) |flag| if (flag.load(.monotonic)) return error.Canceled;
+        var stop = ctx.stop;
+        while (stop) |s| : (stop = s.around) if (s.flag.load(.monotonic)) return error.Canceled;
     }
+};
+
+/// Tells the threads of a crew to end, and all crews that they have started
+pub const Stop = struct {
+    flag: std.atomic.Value(bool) = .init(false),
+    around: ?*const Stop,
 };
 
 /// Where the rows of a table come from. `Table.source` points to one.
@@ -122,6 +155,41 @@ pub const Source = struct {
     context: *const anyopaque,
     /// The reader gives the columns at these positions of the table, in this order.
     open: *const fn (context: *const anyopaque, ctx: *Context, positions: []const usize) Error!Reader,
+    /// Null if the rows can only be read by one thread, or are too few
+    split: ?*const fn (context: *const anyopaque, ctx: *Context, positions: []const usize) Error!Split = null,
+};
+
+/// Readers for several threads that share the pieces of a table
+pub const Split = struct {
+    context: *anyopaque,
+    vtable: *const VTable,
+    /// `Rows.order` is always less
+    orders: u64,
+
+    pub const VTable = struct {
+        reader: *const fn (context: *anyopaque, ctx: *Context) Error!Reader,
+        /// After all readers
+        close: *const fn (context: *anyopaque) void,
+    };
+};
+
+/// Rows that have a number, in pieces that threads take one by one
+pub const Pieces = struct {
+    rows: u64,
+    size: u64,
+    next: std.atomic.Value(u64) = .init(0),
+
+    pub const Piece = struct { order: u64, from: u64, to: u64 };
+
+    pub fn count(p: *const Pieces) u64 {
+        return std.math.divCeil(u64, p.rows, p.size) catch unreachable;
+    }
+    pub fn take(p: *Pieces) ?Piece {
+        if (p.next.load(.monotonic) >= p.count()) return null;
+        const i = p.next.fetchAdd(1, .monotonic);
+        if (i >= p.count()) return null;
+        return .{ .order = i, .from = i * p.size, .to = @min(p.rows, (i + 1) * p.size) };
+    }
 };
 
 pub const Reader = struct {
@@ -133,7 +201,8 @@ pub const Reader = struct {
         next: *const fn (context: *anyopaque, ctx: *Context, max_rows: usize) Error!?Rows,
         close: *const fn (context: *anyopaque) void,
     };
-    pub const Rows = struct { columns: []const Array, length: usize };
+    /// `order`: the number of the piece. A reader gives them ascending.
+    pub const Rows = struct { columns: []const Array, length: usize, order: u64 = 0 };
 };
 
 /// Rows of a few columns. Valid until its operator is asked for the next.
@@ -143,6 +212,8 @@ pub const Chunk = struct {
     rows: ?[]const u32 = null,
     /// How many count
     length: usize,
+    /// See `crew.Pipe`
+    order: u64 = 0,
 };
 
 pub const Operator = struct {
@@ -222,6 +293,8 @@ pub const Query = struct {
 
     /// `p` must live as long as the query.
     pub fn open(ctx: *Context, p: plan.Plan) Error!Query {
+        // The limit does not count what waits to be used again
+        ctx.blocks.most_kept = @min(ctx.blocks.most_kept, ctx.memory_limit / 16);
         return openInner(ctx, p) catch |err| ctx.explain(err);
     }
 
@@ -310,6 +383,298 @@ pub fn build(ctx: *Context, arena: Allocator, node: *const Node) Error!Operator 
 
 /// `keep`: only so many of the first rows are needed. A sort can use that.
 fn buildFirst(ctx: *Context, arena: Allocator, node: *const Node, keep: ?usize) Error!Operator {
+    if (ctx.threads < 2 or !canSplit(ctx, node)) return buildOne(ctx, arena, node, keep);
+    var b: crews.Builder = .{ .crew = try .init(ctx, arena), .arena = arena };
+    errdefer b.close();
+    const pipe = try split(&b, node);
+    errdefer pipe.close();
+    const self = try arena.create(crews.Gather);
+    self.* = .init(ctx, b, pipe);
+    return .of(crews.Gather, self, pipe.operators[0].ids);
+}
+
+/// Whether more than one thread finds work there
+fn canSplit(ctx: *Context, node: *const Node) bool {
+    return switch (node.*) {
+        .scan => |s| if (s.source) |source| @as(*const Source, @ptrCast(@alignCast(source))).split != null else false,
+        inline .filter, .project => |x| canSplit(ctx, x.input),
+        .with => |w| canSplit(ctx, w.input),
+        .aggregate => |a| for (a.calls) |c| {
+            if (!aggregates.canMerge(c)) break false;
+        } else canSplit(ctx, a.input),
+        .distinct => |d| d.on.len == 0 and canSplit(ctx, d.input),
+        .join => |j| canSplit(ctx, j.left) or canSplit(ctx, j.right),
+        .set => |s| s.op == .@"union" and s.all and for (s.inputs) |i| {
+            if (!canSplit(ctx, i.node)) break false;
+        } else true,
+        .cte => true,
+        .one, .values, .window, .sort, .limit, .recursive => false,
+    };
+}
+
+/// Operators that share the work of a node
+fn split(b: *crews.Builder, node: *const Node) Error!crews.Pipe {
+    const arena = b.arena;
+    const ctx = b.crew.ctx;
+    if (!canSplit(ctx, node)) {
+        const one = try arena.create(Operator);
+        const own = try arena.dupe(*Context, &.{try b.alone()});
+        one.* = try buildOne(own[0], arena, node, null);
+        return .{ .operators = one[0..1], .contexts = own, .orders = &.{&just_one} };
+    }
+    switch (node.*) {
+        .scan => |s| {
+            const source: *const Source = @ptrCast(@alignCast(s.source.?));
+            const pieces = try arena.create(Split);
+            pieces.* = try source.split.?(source.context, ctx, s.positions);
+            {
+                errdefer pieces.vtable.close(pieces.context);
+                try b.commons.append(arena, .{ .context = pieces.context, .close = pieces.vtable.close });
+            }
+            const count: usize = @intCast(std.math.clamp(pieces.orders, 1, ctx.threads));
+            const Make = struct {
+                pieces: *Split,
+                ids: []const Id,
+                fn make(m: @This(), own: *Context, a: Allocator, _: usize) Error!Operator {
+                    const self = try a.create(Scan);
+                    self.* = .{ .base = .init(own), .reader = try m.pieces.vtable.reader(m.pieces.context, own) };
+                    return .of(Scan, self, m.ids);
+                }
+            };
+            return several(b, count, Make{ .pieces = pieces, .ids = try idsOf(arena, s.columns) }, &pieces.orders);
+        },
+        .filter => |f| {
+            const input = try split(b, f.input);
+            const conditions = if (f.predicate.kind == .@"and") f.predicate.kind.@"and" else try arena.dupe(Expr, &.{f.predicate});
+            errdefer input.close();
+            for (input.operators, 0..) |*o, i| {
+                const self = try arena.create(Filter);
+                self.* = .{ .base = .init(input.contexts[i]), .input = o.*, .conditions = conditions };
+                o.* = .of(Filter, self, o.ids);
+            }
+            return input;
+        },
+        .project => |p| {
+            const input = try split(b, p.input);
+            errdefer input.close();
+            const ids = try arena.alloc(Id, p.items.len);
+            for (ids, p.items) |*id, item| id.* = item.column.id;
+            for (input.operators, 0..) |*o, i| {
+                const self = try arena.create(Project);
+                self.* = .{ .base = .init(input.contexts[i]), .input = o.*, .items = p.items };
+                o.* = .of(Project, self, ids);
+            }
+            return input;
+        },
+        .with => |w| {
+            const rows = try arena.create(shared.Shared);
+            {
+                const from = try build(ctx, arena, w.plan);
+                rows.* = shared.Shared.init(ctx, arena, .{ .operator = from, .at = &.{} }, w.columns) catch |err| {
+                    from.close();
+                    return err;
+                };
+                errdefer rows.close();
+                rows.input.?.at = try places(arena, from.ids, w.columns);
+                try b.commons.append(arena, .of(shared.Shared, rows));
+            }
+            try ctx.shared.put(arena, w.index, rows);
+            return split(b, w.input);
+        },
+        .cte => |c| {
+            const rows = ctx.shared.get(c.index).?;
+            // Threads need chunks that stay
+            rows.readers += 2;
+            try b.steps.append(arena, .of(shared.Shared, rows));
+            const at = try arena.create(std.atomic.Value(usize));
+            at.* = .init(0);
+            const Make = struct {
+                rows: *shared.Shared,
+                at: *std.atomic.Value(usize),
+                ids: []const Id,
+                fn make(m: @This(), own: *Context, a: Allocator, _: usize) Error!Operator {
+                    const self = try a.create(shared.PartReader);
+                    self.* = .{ .base = .init(own), .shared = m.rows, .at = m.at };
+                    return .of(shared.PartReader, self, m.ids);
+                }
+            };
+            return several(b, ctx.threads, Make{ .rows = rows, .at = at, .ids = try idsOf(arena, c.columns) }, &rows.orders);
+        },
+        .set => |s| {
+            const pipes = try arena.alloc(crews.Pipe, s.inputs.len);
+            var opened: usize = 0;
+            errdefer for (pipes[0..opened]) |p| p.close();
+            var count: usize = 1;
+            var orders: std.ArrayList(*const u64) = .empty;
+            for (pipes, s.inputs) |*p, input| {
+                p.* = try split(b, input.node);
+                opened += 1;
+                count = @max(count, p.operators.len);
+                try orders.appendSlice(arena, p.orders);
+            }
+            // A thread has none of the inputs that have fewer operators.
+            const lists = try arena.alloc(std.ArrayList(sets.Input), count);
+            @memset(lists, .empty);
+            const before = try arena.alloc(std.ArrayList([]const *const u64), count);
+            @memset(before, .empty);
+            const theirs = try arena.alloc(std.ArrayList(*const Context), count);
+            @memset(theirs, .empty);
+            const contexts = try b.crew.more(arena, count);
+            var passed: usize = 0;
+            for (pipes, s.inputs) |p, input| {
+                for (p.operators, 0..) |o, i| {
+                    try lists[i].append(arena, .{ .operator = o, .at = try places(arena, o.ids, input.columns) });
+                    try before[i].append(arena, orders.items[0..passed]);
+                    try theirs[i].append(arena, p.contexts[i]);
+                }
+                passed += p.orders.len;
+            }
+            const ids = try idsOf(arena, s.columns);
+            const out = try arena.alloc(Operator, count);
+            for (out, lists, before, 0..) |*o, list, b4, i| {
+                const self = try arena.create(sets.Union);
+                self.* = .{ .base = .init(contexts[i]), .inputs = list.items, .parts = .{ .before = b4.items, .contexts = theirs[i].items } };
+                o.* = .of(sets.Union, self, ids);
+            }
+            return .{ .operators = out, .contexts = contexts, .orders = orders.items };
+        },
+        .distinct => |d| {
+            // Groups without anything to compute about them
+            const items = try arena.alloc(plan.logical.Named, d.columns.len);
+            const set = try arena.alloc(usize, items.len);
+            for (items, set, d.columns, 0..) |*item, *at, column, i| {
+                item.* = .{ .column = column, .expr = rewrite.columnExpr(column) };
+                at.* = i;
+            }
+            return splitGroups(b, .{ .input = d.input, .keys = items, .sets = try arena.dupe([]const usize, &.{set}), .calls = &.{} });
+        },
+        .aggregate => |a| return splitGroups(b, a),
+        .join => |j| {
+            // Rows of the right side without a partner are known at the very end
+            const alone = j.kind == .right or j.kind == .full;
+            const left: crews.Pipe = if (alone) blk: {
+                const one = try arena.create(Operator);
+                const own = try arena.dupe(*Context, &.{try b.alone()});
+                one.* = try build(own[0], arena, j.left);
+                break :blk .{ .operators = one[0..1], .contexts = own, .orders = &.{&just_one} };
+            } else try spread(b, try split(b, j.left));
+            errdefer left.close();
+            const right = try arena.create(join.Right);
+            {
+                const from = try split(b, j.right);
+                errdefer from.close();
+                const left_ids = left.operators[0].ids;
+                const right_ids = from.operators[0].ids;
+                right.* = try .init(ctx, from.contexts, arena, left_ids, from.operators, from.orders, j, try typesOf(arena, j.left, left_ids), try typesOf(arena, j.right, right_ids));
+                try b.commons.ensureUnusedCapacity(arena, 1);
+                try b.steps.ensureUnusedCapacity(arena, 1);
+            }
+            b.commons.appendAssumeCapacity(.of(join.Right, right));
+            b.steps.appendAssumeCapacity(.of(join.Right, right));
+            const ids = try joinIds(arena, right, left.operators[0].ids);
+            for (left.operators, 0..) |*o, i| {
+                const self = try arena.create(join.Join);
+                self.* = .init(left.contexts[i], o.*, right, false);
+                o.* = .of(join.Join, self, ids);
+            }
+            return left;
+        },
+        else => unreachable,
+    }
+}
+
+const just_one: u64 = 1;
+
+/// If one operator gives all rows, its rows for all threads
+fn spread(b: *crews.Builder, pipe: crews.Pipe) Error!crews.Pipe {
+    if (pipe.operators.len > 1) return pipe;
+    const all = try b.arena.create(crews.Spread);
+    {
+        errdefer pipe.close();
+        all.* = .{ .ctx = pipe.contexts[0], .input = pipe.operators[0] };
+        try b.commons.append(b.arena, .of(crews.Spread, all));
+    }
+    const Make = struct {
+        all: *crews.Spread,
+        fn make(m: @This(), own: *Context, a: Allocator, _: usize) Error!Operator {
+            const self = try a.create(crews.SpreadReader);
+            self.* = .{ .base = .init(own), .spread = m.all };
+            return .of(crews.SpreadReader, self, m.all.input.ids);
+        }
+    };
+    // How many pieces there will be is not known
+    return several(b, b.crew.ctx.threads, Make{ .all = all }, &spread_orders);
+}
+
+const spread_orders: u64 = 1 << 48;
+
+/// The operators of `count` threads
+fn several(b: *crews.Builder, count: usize, m: anytype, orders: *const u64) Error!crews.Pipe {
+    const out = try b.arena.alloc(Operator, count);
+    const contexts = try b.crew.more(b.arena, count);
+    const all_orders = try b.arena.dupe(*const u64, &.{orders});
+    var made: usize = 0;
+    errdefer for (out[0..made]) |o| o.close();
+    for (out, contexts, 0..) |*o, own, i| {
+        o.* = try m.make(own, b.arena, i);
+        made += 1;
+    }
+    return .{ .operators = out, .contexts = contexts, .orders = all_orders };
+}
+
+fn splitGroups(b: *crews.Builder, a: @FieldType(Node, "aggregate")) Error!crews.Pipe {
+    const arena = b.arena;
+    const input = try split(b, a.input);
+    const ids = try groupIds(arena, a);
+    const count = input.operators.len;
+    const workers = blk: {
+        errdefer input.close();
+        const workers = try arena.alloc(group.Group, count);
+        for (workers, input.operators, 0..) |*w, o, i| w.* = try .init(input.contexts[i], arena, o, a);
+        break :blk workers;
+    };
+    if (count == 1) {
+        input.operators[0] = .of(group.Group, &workers[0], ids);
+        return input;
+    }
+    const groups = try arena.create(group.Groups);
+    {
+        errdefer input.close();
+        groups.* = try .init(b.crew.ctx, arena, workers, input.contexts, input.orders);
+        try b.commons.ensureUnusedCapacity(arena, 1);
+        try b.steps.ensureUnusedCapacity(arena, 1);
+    }
+    b.commons.appendAssumeCapacity(.of(group.Groups, groups));
+    b.steps.appendAssumeCapacity(.of(group.Groups, groups));
+    const Make = struct {
+        groups: *group.Groups,
+        ids: []const Id,
+        fn make(m: @This(), own: *Context, c: Allocator, _: usize) Error!Operator {
+            const self = try c.create(group.GroupsReader);
+            self.* = .{ .base = .init(own), .groups = m.groups };
+            return .of(group.GroupsReader, self, m.ids);
+        }
+    };
+    return several(b, count, Make{ .groups = groups, .ids = ids }, &groups.orders);
+}
+
+fn groupIds(arena: Allocator, a: @FieldType(Node, "aggregate")) Allocator.Error![]const Id {
+    const ids = try arena.alloc(Id, a.keys.len + a.calls.len);
+    for (ids[0..a.keys.len], a.keys) |*id, key| id.* = key.column.id;
+    for (ids[a.keys.len..], a.calls) |*id, call| id.* = call.column.id;
+    return ids;
+}
+
+fn joinIds(arena: Allocator, right: *const join.Right, left_ids: []const Id) Allocator.Error![]const Id {
+    if (right.kind == .semi or right.kind == .anti) return left_ids;
+    const right_ids = right.inputs[0].ids;
+    const ids = try arena.alloc(Id, right.out.len);
+    for (ids, right.out) |*id, at| id.* = if (at < left_ids.len) left_ids[at] else right_ids[at - left_ids.len];
+    return ids;
+}
+
+/// For one thread. What is below may still be for more.
+fn buildOne(ctx: *Context, arena: Allocator, node: *const Node, keep: ?usize) Error!Operator {
     switch (node.*) {
         .one => {
             const self = try arena.create(Values);
@@ -351,9 +716,7 @@ fn buildFirst(ctx: *Context, arena: Allocator, node: *const Node, keep: ?usize) 
             return .of(Limit, self, self.input.ids);
         },
         .aggregate => |a| {
-            const ids = try arena.alloc(Id, a.keys.len + a.calls.len);
-            for (ids[0..a.keys.len], a.keys) |*id, key| id.* = key.column.id;
-            for (ids[a.keys.len..], a.calls) |*id, call| id.* = call.column.id;
+            const ids = try groupIds(arena, a);
             const self = try arena.create(group.Group);
             const input = try build(ctx, arena, a.input);
             errdefer input.close();
@@ -368,18 +731,16 @@ fn buildFirst(ctx: *Context, arena: Allocator, node: *const Node, keep: ?usize) 
             return .of(group.Distinct, self, input.ids);
         },
         .join => |j| {
-            const self = try arena.create(join.Join);
             const left = try build(ctx, arena, j.left);
             errdefer left.close();
-            const right = try build(ctx, arena, j.right);
-            errdefer right.close();
-            self.* = try .init(ctx, arena, left, right, j, try typesOf(arena, j.left, left.ids), try typesOf(arena, j.right, right.ids));
-            const ids = if (self.kind == .semi or self.kind == .anti) left.ids else blk: {
-                const ids = try arena.alloc(Id, self.out.len);
-                for (ids, self.out) |*id, at| id.* = if (at < left.ids.len) left.ids[at] else right.ids[at - left.ids.len];
-                break :blk ids;
-            };
-            return .of(join.Join, self, ids);
+            const input = try arena.create(Operator);
+            input.* = try build(ctx, arena, j.right);
+            errdefer input.close();
+            const right = try arena.create(join.Right);
+            right.* = try .init(ctx, &.{ctx}, arena, left.ids, input[0..1], &.{&just_one}, j, try typesOf(arena, j.left, left.ids), try typesOf(arena, j.right, input.ids));
+            const self = try arena.create(join.Join);
+            self.* = .init(ctx, left, right, true);
+            return .of(join.Join, self, try joinIds(arena, right, left.ids));
         },
         .sort => |s| {
             const self = try arena.create(sort.Sort);
@@ -462,8 +823,10 @@ const Scan = struct {
 
     fn next(op: *Scan) Error!?Chunk {
         const rows = try op.reader.vtable.next(op.reader.context, op.base.ctx, op.base.ctx.batch_rows) orelse return null;
-        _ = op.base.ctx.rows_read.fetchAdd(rows.length, .monotonic);
-        return .{ .columns = rows.columns, .length = rows.length };
+        const ctx = op.base.ctx;
+        ctx.order = rows.order;
+        _ = (ctx.rows_total orelse &ctx.rows_read).fetchAdd(rows.length, .monotonic);
+        return .{ .columns = rows.columns, .length = rows.length, .order = rows.order };
     }
     fn close(op: *Scan) void {
         op.reader.vtable.close(op.reader.context);
@@ -543,7 +906,7 @@ const Project = struct {
         for (columns, op.items) |*column, item| {
             column.* = ev.evaluate(item.expr, &input) catch |err| return op.base.failed(&ev, err);
         }
-        return .{ .columns = columns, .length = chunk.length };
+        return .{ .columns = columns, .length = chunk.length, .order = chunk.order };
     }
     fn close(op: *Project) void {
         op.input.close();
@@ -973,4 +1336,33 @@ fn stopsAnywhere(text: []const u8, count: usize, step: usize) !void {
         }
     }
     try std.testing.expect(limit > 10 * step);
+}
+
+test "threads give the rows of one thread, and give everything back" {
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const cases = [_][]const u8{
+        "select range from range(3000) where range % 2 = 0",
+        "select range * 2 from range(3000) limit 7 offset 1000",
+        "select cast(sum(range % 7) as bigint) from range(3000)",
+        "select range % 700, count(*) from range(30000) group by 1 order by 1",
+        "select a.range from range(3000) a join range(1000, 5000) b on a.range = b.range",
+        "select a.range + b.range from (select range from range(40) limit 30) a join range(3000) b on a.range = b.range % 32",
+        "select range from range(3000) union all select range from range(500) where range > 3",
+    };
+    for (cases) |text| {
+        var answers: [2]std.ArrayList(i64) = undefined;
+        for (&answers, [_]usize{ 1, 8 }) |*answer, threads| {
+            var ctx: Context = .init(std.testing.allocator);
+            defer ctx.deinit();
+            ctx.batch_rows = 16;
+            ctx.threads = threads;
+            ctx.io = threaded.io();
+            var numbers: Numbers = .{ .batches = 0, .size = 0, .arena = .init(std.testing.allocator) };
+            answer.* = try runTest(&numbers, &ctx, text);
+            try std.testing.expectEqual(0, ctx.memory_used.load(.monotonic));
+        }
+        defer for (&answers) |*answer| answer.deinit(std.testing.allocator);
+        try std.testing.expectEqualSlices(i64, answers[0].items, answers[1].items);
+    }
 }

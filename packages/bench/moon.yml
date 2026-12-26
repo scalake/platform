@@ -16,6 +16,13 @@ tasks:
     options:
       cache: false
       runInCI: false
+  scaling:
+    description: How much faster TPC-H gets with more cores, for example `moon run bench:scaling -- 1 8`. Needs uv
+    command: uv run --no-project --with duckdb==2.0.1 python scaling.py
+    toolchains: system
+    options:
+      cache: false
+      runInCI: false
   interop:
     description: Check the harness itself. The same commit twice shows no difference, and one made 5% slower is caught. Needs uv
     script: uv run --no-project --with duckdb==2.0.1 python bench.py check $INTEROP_PARTS

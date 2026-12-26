@@ -23,6 +23,7 @@ pub const usage =
     \\  -o, --output FILE  Write the rows to a .parquet, .csv or .json file
     \\  --format FORMAT    table, csv or json. In a terminal table, otherwise csv
     \\  --rows N           Show at most N rows in a table, 0 for all. Otherwise 100
+    \\  --threads N        Use at most N threads. Otherwise SCALAKE_THREADS, or all cores
     \\  -h, --help         Print this text
     \\
     \\Exit codes: 0 done, 1 the query failed, 2 wrong arguments, 130 cancelled
@@ -61,12 +62,16 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
         .err_is_terminal = Io.File.stderr().isTty(init.io) catch false,
         .interactive = false,
         .format = if (out_is_terminal) .table else .csv,
+        .threads = std.Thread.getCpuCount() catch 1,
+    };
+    if (init.environ_map.get("SCALAKE_THREADS")) |value| if (value.len > 0) {
+        s.threads = threadsOf(value) orelse return refuse(stderr, "SCALAKE_THREADS is not a number of threads:", value);
     };
     var query: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        const option = std.meta.stringToEnum(enum { @"-h", @"--help", @"-o", @"--output", @"--format", @"--rows" }, arg) orelse {
+        const option = std.meta.stringToEnum(enum { @"-h", @"--help", @"-o", @"--output", @"--format", @"--rows", @"--threads" }, arg) orelse {
             if (arg.len > 1 and arg[0] == '-' and arg[1] != '-') return refuse(stderr, "unknown option", arg);
             if (std.mem.startsWith(u8, arg, "--") and std.mem.indexOfAny(u8, arg, " \n") == null) return refuse(stderr, "unknown option", arg);
             if (query != null) return refuse(stderr, "a second query, or one without quotes around it:", arg);
@@ -86,6 +91,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
                 s.export_to = value;
             },
             .@"--format" => s.format = formatOf(value) orelse return refuse(stderr, "the format can be table, csv or json, not", value),
+            .@"--threads" => s.threads = threadsOf(value) orelse return refuse(stderr, "not a number of threads:", value),
             .@"--rows" => s.max_rows = std.fmt.parseInt(usize, value, 10) catch return refuse(stderr, "not a number:", value),
             else => unreachable,
         }
@@ -121,6 +127,11 @@ fn refuse(stderr: *Writer, problem: []const u8, word: []const u8) Writer.Error!E
     try width.writeSafe(stderr, word, .nothing);
     try stderr.writeAll("'\nRun 'scalake sql --help' for usage.\n");
     return .usage;
+}
+
+fn threadsOf(word: []const u8) ?usize {
+    const n = std.fmt.parseInt(usize, word, 10) catch return null;
+    return if (n >= 1 and n <= 1024) n else null;
 }
 
 fn formatOf(word: []const u8) ?output.Format {

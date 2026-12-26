@@ -28,6 +28,8 @@ pub const Session = struct {
     max_rows: usize = 100,
     /// The file for the rows of the next query
     export_to: ?[]const u8 = null,
+    /// How many threads a query may use
+    threads: usize = 1,
 
     /// Runs all statements up to the first that fails.
     pub fn run(s: *Session, source: []const u8) Writer.Error!Outcome {
@@ -51,6 +53,8 @@ pub const Session = struct {
         var ctx: exec.Context = .init(s.gpa);
         defer ctx.deinit();
         ctx.cancel = &terminal.cancel;
+        ctx.threads = s.threads;
+        ctx.io = s.io;
         ctx.now = @intCast(@divFloor(Io.Timestamp.now(s.io, .real).toNanoseconds(), 1000));
         terminal.start();
         defer terminal.stop();

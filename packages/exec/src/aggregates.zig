@@ -31,6 +31,16 @@ pub const Update = struct {
     }
 };
 
+pub const Merge = struct { ctx: *Context, scratch: Allocator, from: []const u32, into: []const u32, span: sql.Span };
+
+/// Whether several threads can compute it, each for some of the rows. Not if the
+/// order counts, or if all rows are needed.
+pub fn canMerge(call: plan.logical.Aggregate) bool {
+    if (call.distinct or call.order_by.len > 0) return false;
+    const alone: std.StaticStringMap(void) = .initComptime(.{ .{"list"}, .{"string_agg"}, .{"median"}, .{"quantile_cont"}, .{"quantile_disc"}, .{"first"}, .{"last"}, .{"approx_quantile"} });
+    return !alone.has(call.function.name);
+}
+
 /// Those that look at a row once
 pub const State = union(enum) {
     count: Count,
@@ -104,6 +114,33 @@ pub const State = union(enum) {
         }
     }
 
+    /// Forgets all groups. What is needed again soon keeps its memory.
+    pub fn clear(s: *State, gpa: Allocator) void {
+        switch (s.*) {
+            .pick => |*x| {
+                x.deinit(gpa);
+                x.held = .{ .type = x.held.type };
+                if (x.by) |*by| by.* = .{ .type = by.type };
+            },
+            .distinct => |*x| {
+                x.deinit(gpa);
+                x.* = .{};
+            },
+            .digest => unreachable, // `canMerge` leaves it out
+            inline else => |*x| inline for (@typeInfo(@TypeOf(x.*)).@"struct".fields) |f| {
+                if (@hasDecl(if (@typeInfo(f.type) == .@"struct") f.type else struct {}, "clearRetainingCapacity")) @field(x, f.name).clearRetainingCapacity();
+            },
+        }
+    }
+
+    /// Adds what another one of the same kind knows about its groups `from` to
+    /// `into`. Both are as long.
+    pub fn merge(s: *State, m: Merge, other: *const State) Error!void {
+        switch (s.*) {
+            inline else => |*x, tag| try x.merge(m, &@field(other, @tagName(tag))),
+        }
+    }
+
     pub fn finish(s: *State, arena: Allocator, group: usize) Allocator.Error!Value {
         switch (s.*) {
             inline else => |*x| return x.finish(arena, group),
@@ -136,6 +173,9 @@ const Count = struct {
             const row = u.row(i);
             if (!a.isNull(row) and (s.what == .values or a.value(.boolean, row))) counts[g] += 1;
         }
+    }
+    fn merge(s: *Count, m: Merge, other: *const Count) Error!void {
+        for (m.from, m.into) |a, b| s.counts.items[b] += other.counts.items[a];
     }
     fn finish(s: *Count, _: Allocator, group: usize) !Value {
         return .{ .int = s.counts.items[group] };
@@ -172,6 +212,13 @@ const SumWhole = struct {
             else => unreachable,
         }
     }
+    fn merge(s: *SumWhole, m: Merge, other: *const SumWhole) Error!void {
+        for (m.from, m.into) |a, b| if (other.seen.items[a]) {
+            s.sums.items[b] += other.sums.items[a];
+            s.seen.items[b] = true;
+            if (@abs(s.sums.items[b]) >= types.decimal.pow10(types.decimal.max_precision)) return m.ctx.fail(m.span, "the sum has more than 38 digits", .{});
+        };
+    }
     fn finish(s: *SumWhole, _: Allocator, group: usize) !Value {
         return if (s.seen.items[group]) .{ .int = s.sums.items[group] } else .null;
     }
@@ -205,6 +252,12 @@ const SumFloat = struct {
             else => unreachable,
         }
     }
+    fn merge(s: *SumFloat, m: Merge, other: *const SumFloat) Error!void {
+        for (m.from, m.into) |a, b| if (other.counts.items[a] > 0) {
+            s.sums.items[b] += other.sums.items[a];
+            s.counts.items[b] += other.counts.items[a];
+        };
+    }
     fn finish(s: *SumFloat, _: Allocator, group: usize) !Value {
         const n = s.counts.items[group];
         if (n == 0) return .null;
@@ -230,13 +283,19 @@ const SumInterval = struct {
         for (u.groups, 0..) |g, i| {
             if (u.args[0].isNull(u.row(i))) continue;
             const v = u.args[0].value(.interval, u.row(i));
-            const sum = &s.sums.items[g];
-            inline for (.{ "months", "days", "micros" }) |part| {
-                @field(sum, part) = std.math.add(@TypeOf(@field(v, part)), @field(sum, part), @field(v, part)) catch
-                    return u.ctx.fail(u.span, "the sum of the intervals is out of range", .{});
-            }
-            s.counts.items[g] += 1;
+            try s.add(u.ctx, u.span, g, v, 1);
         }
+    }
+    fn add(s: *SumInterval, ctx: *Context, span: sql.Span, group: u32, v: types.Interval, count: u64) Error!void {
+        const sum = &s.sums.items[group];
+        inline for (.{ "months", "days", "micros" }) |part| {
+            @field(sum, part) = std.math.add(@TypeOf(@field(v, part)), @field(sum, part), @field(v, part)) catch
+                return ctx.fail(span, "the sum of the intervals is out of range", .{});
+        }
+        s.counts.items[group] += count;
+    }
+    fn merge(s: *SumInterval, m: Merge, other: *const SumInterval) Error!void {
+        for (m.from, m.into) |a, b| try s.add(m.ctx, m.span, b, other.sums.items[a], other.counts.items[a]);
     }
     fn finish(s: *SumInterval, _: Allocator, group: usize) !Value {
         const count = s.counts.items[group];
@@ -389,6 +448,28 @@ const Picked = struct {
             }
         }
     }
+    /// What the other one holds is looked at like rows.
+    fn merge(s: *Picked, m: Merge, other: *const Picked) Error!void {
+        var values: columnar.ValueBuilder = try .init(m.scratch, s.held.type);
+        var by: ?columnar.ValueBuilder = if (s.by) |x| try .init(m.scratch, x.type) else null;
+        var into: std.ArrayList(u32) = .empty;
+        for (m.from, m.into) |a, b| {
+            if (other.held.tags.items[a] == .none) continue;
+            try into.append(m.scratch, b);
+            try put(m, &values, try other.held.get(m.scratch, a));
+            if (by) |*x| try put(m, x, try other.by.?.get(m.scratch, a));
+        }
+        if (into.items.len == 0) return;
+        const args = [_]Array{ try values.finish(), if (by) |*x| try x.finish() else undefined };
+        try s.update(.{ .ctx = m.ctx, .scratch = m.scratch, .groups = into.items, .rows = null, .args = args[0..if (by == null) 1 else 2], .span = m.span });
+    }
+    fn put(m: Merge, b: *columnar.ValueBuilder, value: Value) Error!void {
+        b.append(value) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ValueTooLong => return m.ctx.fail(m.span, "a column has more than 2 GB in one batch", .{}),
+            error.TypeMismatch, error.UnexpectedNull => unreachable,
+        };
+    }
     fn finish(s: *Picked, arena: Allocator, group: usize) !Value {
         return s.held.get(arena, group);
     }
@@ -414,6 +495,12 @@ const Truth = struct {
             if (a.isNull(row)) continue;
             const found = &s.found.items[g];
             if (a.value(.boolean, row) == s.wanted) found.* = .wanted else if (found.* == .nothing) found.* = .other;
+        }
+    }
+    fn merge(s: *Truth, m: Merge, other: *const Truth) Error!void {
+        for (m.from, m.into) |a, b| {
+            const found = &s.found.items[b];
+            found.* = @enumFromInt(@max(@intFromEnum(found.*), @intFromEnum(other.found.items[a])));
         }
     }
     fn finish(s: *Truth, _: Allocator, group: usize) !Value {
@@ -452,6 +539,19 @@ const Moments = struct {
             one.squares += difference * (v - one.mean);
         }
     }
+    /// Chan, Golub and LeVeque, 1979
+    fn merge(s: *Moments, m: Merge, other: *const Moments) Error!void {
+        for (m.from, m.into) |a, b| {
+            const x = other.groups.items[a];
+            const one = &s.groups.items[b];
+            if (x.count == 0) continue;
+            const count = one.count + x.count;
+            const difference = x.mean - one.mean;
+            one.squares += x.squares + difference * difference * one.count * x.count / count;
+            one.mean += difference * x.count / count;
+            one.count = count;
+        }
+    }
     fn finish(s: *Moments, _: Allocator, group: usize) !Value {
         const one = s.groups.items[group];
         const n = one.count - @as(f64, if (s.sample) 1 else 0);
@@ -488,6 +588,23 @@ const Pairs = struct {
             one.xy += dx * (y - one.y);
             one.xx += dx * (x - one.x);
             one.yy += dy * (y - one.y);
+        }
+    }
+    fn merge(s: *Pairs, m: Merge, other: *const Pairs) Error!void {
+        for (m.from, m.into) |a, b| {
+            const o = other.groups.items[a];
+            const one = &s.groups.items[b];
+            if (o.count == 0) continue;
+            const count = one.count + o.count;
+            const dx = o.x - one.x;
+            const dy = o.y - one.y;
+            const weight = one.count * o.count / count;
+            one.xy += o.xy + dx * dy * weight;
+            one.xx += o.xx + dx * dx * weight;
+            one.yy += o.yy + dy * dy * weight;
+            one.x += dx * o.count / count;
+            one.y += dy * o.count / count;
+            one.count = count;
         }
     }
     fn finish(s: *Pairs, _: Allocator, group: usize) !Value {
@@ -533,31 +650,44 @@ const Distinct = struct {
             out.clearRetainingCapacity();
             try keys.encode(u.scratch, &out, a, row, .equal);
             const h = @max(1, keys.hash(out.items));
-            const one = &s.groups.items[g];
-            if (one.registers) |r| {
-                put(r, h);
-                continue;
+            try add(gpa, &s.groups.items[g], h);
+        }
+    }
+    fn add(gpa: Allocator, one: *One, h: u64) Allocator.Error!void {
+        if (one.registers) |r| return put(r, h);
+        if (one.count * 4 >= one.hashes.len * 3) {
+            if (one.hashes.len == 512) {
+                try spread(gpa, one);
+                return put(one.registers.?, h);
             }
-            if (one.count * 4 >= one.hashes.len * 3) {
-                if (one.hashes.len == 512) {
-                    const r = try gpa.create([4096]u8);
-                    @memset(r, 0);
-                    for (one.hashes) |x| if (x != 0) put(r, x);
-                    put(r, h);
-                    one.registers = r;
-                    gpa.free(one.hashes);
-                    one.hashes = &.{};
-                    continue;
-                }
-                const bigger = try gpa.alloc(u64, @max(8, one.hashes.len * 2));
-                @memset(bigger, 0);
-                for (one.hashes) |x| if (x != 0) {
-                    _ = insert(bigger, x);
-                };
-                gpa.free(one.hashes);
-                one.hashes = bigger;
-            }
-            one.count += @intFromBool(insert(one.hashes, h));
+            const bigger = try gpa.alloc(u64, @max(8, one.hashes.len * 2));
+            @memset(bigger, 0);
+            for (one.hashes) |x| if (x != 0) {
+                _ = insert(bigger, x);
+            };
+            gpa.free(one.hashes);
+            one.hashes = bigger;
+        }
+        one.count += @intFromBool(insert(one.hashes, h));
+    }
+    /// From hashes to registers
+    fn spread(gpa: Allocator, one: *One) Allocator.Error!void {
+        const r = try gpa.create([4096]u8);
+        @memset(r, 0);
+        for (one.hashes) |x| if (x != 0) put(r, x);
+        one.registers = r;
+        gpa.free(one.hashes);
+        one.hashes = &.{};
+    }
+    fn merge(s: *Distinct, m: Merge, other: *const Distinct) Error!void {
+        const gpa = m.ctx.allocator();
+        for (m.from, m.into) |a, b| {
+            const x = other.groups.items[a];
+            const one = &s.groups.items[b];
+            if (x.registers) |r| {
+                if (one.registers == null) try spread(gpa, one);
+                for (one.registers.?, r) |*mine, theirs| mine.* = @max(mine.*, theirs);
+            } else for (x.hashes) |h| if (h != 0) try add(gpa, one, h);
         }
     }
     fn insert(set: []u64, h: u64) bool {
@@ -611,7 +741,7 @@ const Digest = struct {
             const row = u.row(i);
             if (a.isNull(row)) continue;
             const one = &s.groups.items[g];
-            if (one.points.items.len == most) merge(&one.points);
+            if (one.points.items.len == most) shorten(&one.points);
             try one.points.append(u.ctx.allocator(), .{ .value = a.value(.float64, row) });
             one.is_sorted = false;
         }
@@ -619,7 +749,7 @@ const Digest = struct {
     fn lessThan(_: void, a: Point, b: Point) bool {
         return kernels.order(f64, a.value, b.value) == .lt;
     }
-    fn merge(points: *std.ArrayList(Point)) void {
+    fn shorten(points: *std.ArrayList(Point)) void {
         const p = points.items;
         std.mem.sort(Point, p, {}, lessThan);
         var total: f64 = 0;
@@ -639,6 +769,10 @@ const Digest = struct {
             }
         }
         points.shrinkRetainingCapacity(out + 1);
+    }
+    /// `canMerge` leaves it out: it would depend on which thread had which rows.
+    fn merge(_: *Digest, _: Merge, _: *const Digest) Error!void {
+        unreachable;
     }
     fn finish(s: *Digest, _: Allocator, group: usize) !Value {
         const p = s.groups.items[group].points.items;

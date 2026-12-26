@@ -18,7 +18,7 @@ const Range = struct {
 
     fn open(context: *const anyopaque, ctx: *Context, positions: []const usize) Error!operators.Reader {
         const self = try ctx.allocator().create(Numbers);
-        self.* = .{ .range = @as(*const Range, @ptrCast(@alignCast(context))).*, .arena = .init(ctx.allocator()), .width = positions.len };
+        self.* = .{ .range = @as(*const Range, @ptrCast(@alignCast(context))).*, .arena = .init(ctx.allocator()), .width = positions.len, .end = self.range.count };
         return .{ .context = self, .vtable = &.{ .next = Numbers.next, .close = Numbers.close } };
     }
 };
@@ -29,11 +29,20 @@ const Numbers = struct {
     /// 0 if only the number of rows is wanted
     width: usize,
     at: u64 = 0,
+    end: u64,
+    /// Null for one thread
+    pieces: ?*operators.Pieces = null,
+    order: u64 = 0,
     column: [1]columnar.Array = undefined,
 
     fn next(context: *anyopaque, _: *Context, max_rows: usize) Error!?operators.Reader.Rows {
         const self: *Numbers = @ptrCast(@alignCast(context));
-        const n: usize = @intCast(@min(max_rows, self.range.count - self.at));
+        if (self.at == self.end) if (self.pieces) |pieces| if (pieces.take()) |piece| {
+            self.at = piece.from;
+            self.end = piece.to;
+            self.order = piece.order;
+        };
+        const n: usize = @intCast(@min(max_rows, self.end - self.at));
         if (n == 0) return null;
         if (self.width > 0) {
             _ = self.arena.reset(.retain_capacity);
@@ -44,7 +53,7 @@ const Numbers = struct {
             self.column = .{.{ .type = .int64, .length = n, .data = data.ptr }};
         }
         self.at += n;
-        return .{ .columns = self.column[0..self.width], .length = n };
+        return .{ .columns = self.column[0..self.width], .length = n, .order = self.order };
     }
 
     fn close(context: *anyopaque) void {
@@ -52,6 +61,31 @@ const Numbers = struct {
         const gpa = self.arena.child_allocator;
         self.arena.deinit();
         gpa.destroy(self);
+    }
+};
+
+/// The numbers for several threads
+const Parts = struct {
+    range: Range,
+    width: usize,
+    gpa: Allocator,
+    pieces: operators.Pieces,
+
+    fn split(context: *const anyopaque, ctx: *Context, positions: []const usize) Error!operators.Split {
+        const range: *const Range = @ptrCast(@alignCast(context));
+        const self = try ctx.allocator().create(Parts);
+        self.* = .{ .range = range.*, .width = positions.len, .gpa = ctx.allocator(), .pieces = .{ .rows = range.count, .size = @as(u64, ctx.batch_rows) *| 8 } };
+        return .{ .context = self, .vtable = &.{ .reader = reader, .close = close }, .orders = self.pieces.count() };
+    }
+    fn reader(context: *anyopaque, ctx: *Context) Error!operators.Reader {
+        const self: *Parts = @ptrCast(@alignCast(context));
+        const numbers = try ctx.allocator().create(Numbers);
+        numbers.* = .{ .range = self.range, .arena = .init(ctx.allocator()), .width = self.width, .end = 0, .pieces = &self.pieces };
+        return .{ .context = numbers, .vtable = &.{ .next = Numbers.next, .close = Numbers.close } };
+    }
+    fn close(context: *anyopaque) void {
+        const self: *Parts = @ptrCast(@alignCast(context));
+        self.gpa.destroy(self);
     }
 };
 
@@ -78,7 +112,7 @@ pub fn table(arena: Allocator, request: plan.catalog.Request) Allocator.Error!An
     const rows = if (distance < 0) 0 else if (is_series) @divFloor(distance, steps) + 1 else @divFloor(distance + steps - 1, steps);
     const range = try arena.create(Range);
     range.* = .{ .start = @intCast(start), .step = @intCast(step), .count = @intCast(rows) };
-    range.source = .{ .context = range, .open = Range.open };
+    range.source = .{ .context = range, .open = Range.open, .split = if (rows > 0) Parts.split else null };
     return .{ .table = .{
         .name = shown,
         .columns = try arena.dupe(@import("types").DataType.Field, &.{.{ .name = shown, .type = .int64, .nullable = false }}),

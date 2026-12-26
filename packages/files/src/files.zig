@@ -175,7 +175,7 @@ const Look = struct {
         for (t.columns, 0..) |a, i| for (t.columns[0..i]) |b| {
             if (std.mem.eql(u8, a.name, b.name)) return look.refuse("{s}: two columns are called {s}", .{ t.list[0].path, a.name });
         };
-        t.source = .{ .context = t, .open = open };
+        t.source = .{ .context = t, .open = open, .split = if (t.kind == .parquet) Pieces.split else null };
         return .{ .name = if (request.name != null) shown else paths[0].bytes, .columns = t.columns, .source = &t.source };
     }
 
@@ -350,20 +350,8 @@ const TableReader = struct {
         const object = self.object.?;
         switch (t.kind) {
             .parquet => {
-                const columns = try self.gpa.alloc(usize, self.positions.len);
-                errdefer self.gpa.free(columns);
-                var opened = parquet.File.openAs(self.gpa, object, t.parquet) catch |err| return self.failed(ctx, err);
-                errdefer opened.deinit();
-                if (opened.columns.len != t.columns.len) return ctx.fail(nowhere, "{s} has {d} columns, but {s} has {d}", .{ file.path, opened.columns.len, t.list[0].path, t.columns.len });
-                for (columns, self.positions) |*c, position| {
-                    const wanted = t.columns[position];
-                    c.* = for (opened.columns, 0..) |column, i| {
-                        if (std.mem.eql(u8, column.name, wanted.name)) break i;
-                    } else return ctx.fail(nowhere, "{s} has no column {s}, but {s} has", .{ file.path, wanted.name, t.list[0].path });
-                    const node = opened.columns[c.*].node catch |err| return self.failed(ctx, err);
-                    if (!node.type.eql(wanted.type) or (node.nullable and !wanted.nullable)) return ctx.fail(nowhere, "the column {s} has another type in {s} than in {s}", .{ wanted.name, file.path, t.list[0].path });
-                }
-                self.current = .{ .parquet = .{ .file = opened, .columns = columns } };
+                const opened = try openParquet(self.gpa, ctx, t, file, object, self.positions);
+                self.current = .{ .parquet = .{ .file = opened.file, .columns = opened.columns } };
             },
             .csv => {
                 // Not in one step: a failure would leave the tag without a reader
@@ -437,6 +425,172 @@ const TableReader = struct {
         self.release();
         self.closeFile();
         self.gpa.free(self.columns);
+        self.gpa.destroy(self);
+    }
+};
+
+/// Where the columns at `positions` of the table are in a file
+const OpenParquet = struct { file: parquet.File, columns: []usize };
+
+fn openParquet(gpa: Allocator, ctx: *exec.Context, t: *const Table, file: File, object: storage.Object, positions: []const usize) exec.Error!OpenParquet {
+    const columns = try gpa.alloc(usize, positions.len);
+    errdefer gpa.free(columns);
+    var opened = parquet.File.openAs(gpa, object, t.parquet) catch |err| return unreadable(ctx, file, null, err);
+    errdefer opened.deinit();
+    if (opened.columns.len != t.columns.len) return ctx.fail(nowhere, "{s} has {d} columns, but {s} has {d}", .{ file.path, opened.columns.len, t.list[0].path, t.columns.len });
+    for (columns, positions) |*c, position| {
+        const wanted = t.columns[position];
+        c.* = for (opened.columns, 0..) |column, i| {
+            if (std.mem.eql(u8, column.name, wanted.name)) break i;
+        } else return ctx.fail(nowhere, "{s} has no column {s}, but {s} has", .{ file.path, wanted.name, t.list[0].path });
+        const node = opened.columns[c.*].node catch |err| return unreadable(ctx, file, null, err);
+        if (!node.type.eql(wanted.type) or (node.nullable and !wanted.nullable)) return ctx.fail(nowhere, "the column {s} has another type in {s} than in {s}", .{ wanted.name, file.path, t.list[0].path });
+    }
+    return .{ .file = opened, .columns = columns };
+}
+
+fn unreadable(ctx: *exec.Context, file: File, column: ?[]const u8, err: anyerror) exec.Error {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => {},
+    }
+    if (column) |c| return ctx.fail(nowhere, "{s}, column {s}: {s}", .{ file.path, c, describe(err) });
+    return ctx.fail(nowhere, "{s}: {s}", .{ file.path, describe(err) });
+}
+
+/// The row groups of Parquet files for several threads. The files are opened one
+/// after the other, each when a thread needs it.
+const Pieces = struct {
+    gpa: Allocator,
+    table: *const Table,
+    positions: []const usize,
+    mutex: std.Io.Mutex = .init,
+    /// The next row group, and its file
+    group: usize = 0,
+    index: usize = 0,
+    current: ?*Opened = null,
+
+    /// Closed by the last that uses it
+    const Opened = struct {
+        gpa: Allocator,
+        object: storage.Object,
+        file: parquet.File,
+        columns: []usize,
+        users: std.atomic.Value(usize) = .init(1),
+
+        fn release(o: *Opened) void {
+            if (o.users.fetchSub(1, .acq_rel) > 1) return;
+            o.file.deinit();
+            o.object.close();
+            o.gpa.free(o.columns);
+            o.gpa.destroy(o);
+        }
+    };
+    const Piece = struct { opened: *Opened, index: usize, group: usize };
+
+    fn split(context: *const anyopaque, ctx: *exec.Context, positions: []const usize) exec.Error!exec.Split {
+        const t: *const Table = @ptrCast(@alignCast(context));
+        const gpa = ctx.allocator();
+        const self = try gpa.create(Pieces);
+        self.* = .{ .gpa = gpa, .table = t, .positions = positions };
+        errdefer close(self);
+        // Only the number of files is known of more than one
+        var orders: u64 = @as(u64, t.list.len) << 32;
+        if (t.list.len == 1) {
+            self.current = try self.open(ctx, 0);
+            orders = self.current.?.file.row_groups.len;
+        }
+        return .{ .context = self, .vtable = &.{ .reader = reader, .close = close }, .orders = orders };
+    }
+
+    fn open(self: *Pieces, ctx: *exec.Context, index: usize) exec.Error!*Opened {
+        const file = self.table.list[index];
+        const object = file.store.open(file.key) catch |err| return unreadable(ctx, file, null, err);
+        errdefer object.close();
+        const o = try self.gpa.create(Opened);
+        errdefer self.gpa.destroy(o);
+        const opened = try openParquet(self.gpa, ctx, self.table, file, object, self.positions);
+        o.* = .{ .gpa = self.gpa, .object = object, .file = opened.file, .columns = opened.columns };
+        return o;
+    }
+
+    /// The caller releases the file.
+    fn take(self: *Pieces, ctx: *exec.Context) exec.Error!?Piece {
+        const io = ctx.io.?;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (self.index < self.table.list.len) {
+            if (self.current == null) {
+                ctx.order = @as(u64, self.index) << 32;
+                self.current = try self.open(ctx, self.index);
+            }
+            const o = self.current.?;
+            if (self.group < o.file.row_groups.len) {
+                defer self.group += 1;
+                _ = o.users.fetchAdd(1, .monotonic);
+                return .{ .opened = o, .index = self.index, .group = self.group };
+            }
+            o.release();
+            self.current = null;
+            self.group = 0;
+            self.index += 1;
+        }
+        return null;
+    }
+
+    fn reader(context: *anyopaque, ctx: *exec.Context) exec.Error!exec.Reader {
+        const self: *Pieces = @ptrCast(@alignCast(context));
+        const r = try ctx.allocator().create(PieceReader);
+        r.* = .{ .gpa = ctx.allocator(), .pieces = self };
+        return .{ .context = r, .vtable = &.{ .next = PieceReader.next, .close = PieceReader.close } };
+    }
+
+    fn close(context: *anyopaque) void {
+        const self: *Pieces = @ptrCast(@alignCast(context));
+        if (self.current) |o| o.release();
+        self.gpa.destroy(self);
+    }
+};
+
+const PieceReader = struct {
+    gpa: Allocator,
+    pieces: *Pieces,
+    piece: ?Pieces.Piece = null,
+    rows: ?parquet.RowGroup = null,
+    batch: ?*columnar.Batch = null,
+
+    fn next(context: *anyopaque, ctx: *exec.Context, max_rows: usize) exec.Error!?exec.Reader.Rows {
+        const self: *PieceReader = @ptrCast(@alignCast(context));
+        if (self.batch) |batch| batch.release();
+        self.batch = null;
+        while (true) {
+            if (self.piece == null) self.piece = try self.pieces.take(ctx) orelse return null;
+            const p = self.piece.?;
+            const file = self.pieces.table.list[p.index];
+            const order = (@as(u64, p.index) << 32) + p.group;
+            ctx.order = order;
+            if (self.rows == null) {
+                try ctx.check();
+                self.rows = p.opened.file.rowGroup(self.gpa, p.group, .{ .columns = p.opened.columns }) catch |err| return unreadable(ctx, file, null, err);
+            }
+            self.batch = self.rows.?.next(max_rows) catch |err| return unreadable(ctx, file, self.rows.?.failed, err);
+            if (self.batch) |batch| return .{ .columns = batch.columns, .length = batch.length, .order = order };
+            self.done();
+        }
+    }
+
+    fn done(self: *PieceReader) void {
+        if (self.rows) |*rows| rows.deinit();
+        self.rows = null;
+        if (self.piece) |p| p.opened.release();
+        self.piece = null;
+    }
+
+    fn close(context: *anyopaque) void {
+        const self: *PieceReader = @ptrCast(@alignCast(context));
+        if (self.batch) |batch| batch.release();
+        self.done();
         self.gpa.destroy(self);
     }
 };

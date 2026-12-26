@@ -15,6 +15,7 @@ const Session = struct {
     memory: plan.Memory,
     tables: std.StringHashMapUnmanaged(*columnar.Batch) = .empty,
     zone: types.Zone,
+    threaded: std.Io.Threaded,
     /// Of the last query
     arena: std.heap.ArenaAllocator = .init(gpa),
 };
@@ -22,7 +23,7 @@ const Session = struct {
 /// Tables made by a script of CREATE TABLE. Null if it has a mistake.
 export fn open(script: [*:0]const u8, zone: [*:0]const u8) ?*Session {
     const s = gpa.create(Session) catch @panic("OOM");
-    s.* = .{ .memory = .init(gpa), .zone = types.Zone.find(std.mem.span(zone)) orelse return null };
+    s.* = .{ .memory = .init(gpa), .zone = types.Zone.find(std.mem.span(zone)) orelse return null, .threaded = .init(gpa, .{}) };
     s.memory.run(std.mem.span(script)) catch return null;
     return s;
 }
@@ -35,7 +36,7 @@ export fn load(s: *Session, name: [*:0]const u8, schema: *c.ArrowSchema, array: 
 }
 
 /// Null, or why there is no result. The text lives until the next call.
-export fn run(s: *Session, source: [*:0]const u8, batch_rows: usize, optimize: bool, schema: *c.ArrowSchema, array: *c.ArrowArray) ?[*:0]const u8 {
+export fn run(s: *Session, source: [*:0]const u8, batch_rows: usize, optimize: bool, threads: usize, schema: *c.ArrowSchema, array: *c.ArrowArray) ?[*:0]const u8 {
     _ = s.arena.reset(.retain_capacity);
     const arena = s.arena.allocator();
     var ctx: exec.Context = .init(gpa);
@@ -43,6 +44,8 @@ export fn run(s: *Session, source: [*:0]const u8, batch_rows: usize, optimize: b
     ctx.zone = s.zone;
     ctx.batch_rows = batch_rows;
     ctx.optimize = optimize;
+    ctx.threads = threads;
+    ctx.io = s.threaded.io();
     runInner(s, arena, &ctx, std.mem.span(source), schema, array) catch |err| {
         const why = if (err == error.Failed or err == error.Refused) ctx.fault.?.message else @errorName(err);
         if (err == error.Failed and std.mem.endsWith(u8, why, "is not supported yet")) return "not yet";
@@ -66,7 +69,7 @@ const Catalog = struct {
         var found = try s.memory.catalog().table(arena, path) orelse return null;
         const kept = try arena.create(Kept);
         kept.* = .{ .batch = s.tables.get(found.name) orelse return null };
-        kept.source = .{ .context = kept, .open = Kept.open };
+        kept.source = .{ .context = kept, .open = Kept.open, .split = Kept.split };
         found.source = &kept.source;
         return found;
     }
@@ -83,22 +86,45 @@ const Kept = struct {
     batch: *columnar.Batch,
     source: exec.Source = undefined,
 
-    const Reading = struct { batch: *columnar.Batch, positions: []const usize, columns: []Array, at: usize = 0, gpa: Allocator };
+    const Reading = struct { batch: *columnar.Batch, positions: []const usize, columns: []Array, at: usize = 0, end: usize, order: u64 = 0, pieces: ?*exec.Pieces = null, gpa: Allocator };
+    const Parts = struct { batch: *columnar.Batch, positions: []const usize, pieces: exec.Pieces };
+
+    fn split(context: *const anyopaque, ctx: *exec.Context, positions: []const usize) exec.Error!exec.Split {
+        const self: *const Kept = @ptrCast(@alignCast(context));
+        const parts = try gpa.create(Parts);
+        parts.* = .{ .batch = self.batch, .positions = positions, .pieces = .{ .rows = self.batch.length, .size = ctx.batch_rows } };
+        return .{ .context = parts, .vtable = &.{ .reader = reader, .close = closeParts }, .orders = parts.pieces.count() };
+    }
+    fn reader(context: *anyopaque, ctx: *exec.Context) exec.Error!exec.Reader {
+        const parts: *Parts = @ptrCast(@alignCast(context));
+        const r = try gpa.create(Reading);
+        errdefer gpa.destroy(r);
+        r.* = .{ .batch = parts.batch, .positions = parts.positions, .columns = try ctx.allocator().alloc(Array, parts.positions.len), .end = 0, .pieces = &parts.pieces, .gpa = ctx.allocator() };
+        return .{ .context = r, .vtable = &.{ .next = next, .close = close } };
+    }
+    fn closeParts(context: *anyopaque) void {
+        gpa.destroy(@as(*Parts, @ptrCast(@alignCast(context))));
+    }
 
     fn open(context: *const anyopaque, ctx: *exec.Context, positions: []const usize) exec.Error!exec.Reader {
         const self: *const Kept = @ptrCast(@alignCast(context));
         const r = try gpa.create(Reading);
         errdefer gpa.destroy(r);
-        r.* = .{ .batch = self.batch, .positions = positions, .columns = try ctx.allocator().alloc(Array, positions.len), .gpa = ctx.allocator() };
+        r.* = .{ .batch = self.batch, .positions = positions, .columns = try ctx.allocator().alloc(Array, positions.len), .end = self.batch.length, .gpa = ctx.allocator() };
         return .{ .context = r, .vtable = &.{ .next = next, .close = close } };
     }
     fn next(context: *anyopaque, _: *exec.Context, max_rows: usize) exec.Error!?exec.Reader.Rows {
         const r: *Reading = @ptrCast(@alignCast(context));
-        const n = @min(max_rows, r.batch.length - r.at);
+        if (r.at == r.end) if (r.pieces) |pieces| if (pieces.take()) |piece| {
+            r.at = @intCast(piece.from);
+            r.end = @intCast(piece.to);
+            r.order = piece.order;
+        };
+        const n = @min(max_rows, r.end - r.at);
         if (n == 0) return null;
         for (r.columns, r.positions) |*column, p| column.* = r.batch.columns[p].slice(r.at, n);
         r.at += n;
-        return .{ .columns = r.columns, .length = n };
+        return .{ .columns = r.columns, .length = n, .order = r.order };
     }
     fn close(context: *anyopaque) void {
         const r: *Reading = @ptrCast(@alignCast(context));

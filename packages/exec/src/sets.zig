@@ -24,7 +24,7 @@ pub const Input = struct {
         const chunk = try i.operator.next() orelse return null;
         const columns = try arena.alloc(Array, i.at.len);
         for (columns, i.at) |*c, at| c.* = chunk.columns[at];
-        return .{ .columns = columns, .rows = chunk.rows, .length = chunk.length };
+        return .{ .columns = columns, .rows = chunk.rows, .length = chunk.length, .order = chunk.order };
     }
 };
 
@@ -36,11 +36,24 @@ fn closeAll(inputs: []const Input) void {
 pub const Union = struct {
     base: Base,
     inputs: []const Input,
+    /// On one of several threads: the orders of what comes before each input, and
+    /// their contexts
+    parts: ?struct { before: []const []const *const u64, contexts: []const *const Context } = null,
     at: usize = 0,
 
     pub fn next(op: *Union) Error!?Chunk {
         while (op.at < op.inputs.len) : (op.at += 1) {
-            if (try op.inputs[op.at].next(op.base.arena.allocator())) |chunk| return chunk;
+            var before: u64 = 0;
+            if (op.parts) |parts| for (parts.before[op.at]) |orders| {
+                before += orders.*;
+            };
+            var chunk = op.inputs[op.at].next(op.base.arena.allocator()) catch |err| {
+                const parts = op.parts orelse return err;
+                op.base.ctx.order = before + parts.contexts[op.at].order;
+                return op.base.ctx.adopt(parts.contexts[op.at], err);
+            } orelse continue;
+            chunk.order += before;
+            return chunk;
         }
         return null;
     }

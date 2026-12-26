@@ -131,7 +131,28 @@ pub const Encoded = struct {
     /// Else where each ends
     ends: []const usize,
 
-    fn get(e: Encoded, i: usize) []const u8 {
+    /// These of the keys, in memory of their own
+    pub fn pick(e: Encoded, arena: Allocator, rows: []const u32) Allocator.Error!Encoded {
+        if (e.stride > 0) {
+            const bytes = try arena.alloc(u8, rows.len * e.stride);
+            for (rows, 0..) |row, i| @memcpy(bytes[i * e.stride ..][0..e.stride], e.get(row));
+            return .{ .bytes = bytes, .stride = e.stride, .ends = &.{} };
+        }
+        const ends = try arena.alloc(usize, rows.len);
+        var length: usize = 0;
+        for (rows, ends) |row, *end| {
+            length += e.get(row).len;
+            end.* = length;
+        }
+        const bytes = try arena.alloc(u8, length);
+        for (rows, ends) |row, end| {
+            const from = e.get(row);
+            @memcpy(bytes[end - from.len ..][0..from.len], from);
+        }
+        return .{ .bytes = bytes, .stride = 0, .ends = ends };
+    }
+
+    pub fn get(e: Encoded, i: usize) []const u8 {
         if (e.stride > 0) return e.bytes[i * e.stride ..][0..e.stride];
         return e.bytes[if (i == 0) 0 else e.ends[i - 1]..e.ends[i]];
     }
@@ -197,6 +218,14 @@ pub const Table = struct {
         t.gpa.free(t.slots);
     }
 
+    /// Forgets all keys, not the memory
+    pub fn clear(t: *Table) void {
+        t.bytes.clearRetainingCapacity();
+        t.ends.clearRetainingCapacity();
+        t.count = 0;
+        @memset(t.slots, 0);
+    }
+
     pub fn key(t: *const Table, number: usize) []const u8 {
         if (t.stride > 0) return t.bytes.items[number * t.stride ..][0..t.stride];
         const start = if (number == 0) 0 else t.ends.items[number - 1];
@@ -238,28 +267,7 @@ pub const Table = struct {
 
     /// The numbers of the keys, `missing` for those that are not there
     pub fn lookup(t: *const Table, wanted: Encoded, numbers: []u32) void {
-        if (t.count == 0) return @memset(numbers, missing);
-        std.debug.assert(t.stride == wanted.stride);
-        const mask = t.slots.len - 1;
-        const ahead = 64;
-        var hashes: [ahead]u64 = undefined;
-        var at: usize = 0;
-        while (at < numbers.len) {
-            const some = numbers[at..][0..@min(ahead, numbers.len - at)];
-            for (hashes[0..some.len], at..) |*h, i| {
-                h.* = hash(wanted.get(i));
-                @prefetch(&t.slots[@intCast(h.* & mask)], .{});
-            }
-            for (some, hashes[0..some.len], at..) |*number, h, k| {
-                var i: usize = @intCast(h & mask);
-                number.* = while (t.slots[i] != 0) : (i = (i + 1) & mask) {
-                    if (t.slots[i] >> 32 != h >> 32) continue;
-                    const found: u32 = @intCast((t.slots[i] & 0xffff_ffff) - 1);
-                    if (std.mem.eql(u8, t.key(found), wanted.get(k))) break found;
-                } else missing;
-            }
-            at += some.len;
-        }
+        lookupIn(t[0..1], wanted, numbers, null);
     }
 
     /// There must be a free slot.
@@ -302,6 +310,46 @@ pub const Table = struct {
         }
     }
 };
+
+/// Which of so many tables has the key. `count` is a power of two.
+pub fn tableOf(h: u64, count: usize) usize {
+    return if (count == 1) 0 else @intCast(h >> @intCast(64 - @as(u7, std.math.log2_int(usize, count))));
+}
+
+/// Looks up keys that are spread over tables by `tableOf`. `found_in` gets the
+/// table of each. May be null for a single one.
+pub fn lookupIn(tables: []const Table, wanted: Encoded, numbers: []u32, found_in: ?[]u8) void {
+    const ahead = 64;
+    var hashes: [ahead]u64 = undefined;
+    var at: usize = 0;
+    while (at < numbers.len) {
+        const some = numbers[at..][0..@min(ahead, numbers.len - at)];
+        for (hashes[0..some.len], at..) |*h, i| {
+            h.* = hash(wanted.get(i));
+            const t = &tables[tableOf(h.*, tables.len)];
+            if (t.count > 0) @prefetch(&t.slots[@intCast(h.* & (t.slots.len - 1))], .{});
+        }
+        for (some, hashes[0..some.len], at..) |*number, h, k| {
+            const which = tableOf(h, tables.len);
+            if (found_in) |f| f[k] = @intCast(which);
+            const t = &tables[which];
+            number.* = Table.missing;
+            if (t.count == 0) continue;
+            std.debug.assert(t.stride == wanted.stride);
+            const mask = t.slots.len - 1;
+            var i: usize = @intCast(h & mask);
+            while (t.slots[i] != 0) : (i = (i + 1) & mask) {
+                if (t.slots[i] >> 32 != h >> 32) continue;
+                const found: u32 = @intCast((t.slots[i] & 0xffff_ffff) - 1);
+                if (std.mem.eql(u8, t.key(found), wanted.get(k))) {
+                    number.* = found;
+                    break;
+                }
+            }
+        }
+        at += some.len;
+    }
+}
 
 pub fn hash(bytes: []const u8) u64 {
     return std.hash.Wyhash.hash(0, bytes);

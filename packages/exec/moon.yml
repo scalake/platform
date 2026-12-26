@@ -20,6 +20,13 @@ tasks:
     inputs:
       - group://dependencies
 
+  races:
+    description: Run the tests with the thread sanitizer
+    script: zig build test -Dtsan=true --summary all
+    toolchains: system
+    options:
+      runInCI: false
+
   # DuckDB, pyarrow and sqllogictest are test tools and never ship.
   interop:
     description: Compare our values with DuckDB's and the answers of sqllogictest. Needs uv

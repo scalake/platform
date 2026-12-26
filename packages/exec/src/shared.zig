@@ -6,6 +6,7 @@ const columnar = @import("columnar");
 const plan = @import("plan");
 const keys = @import("keys.zig");
 const operators = @import("operators.zig");
+const Crew = @import("crew.zig").Crew;
 const sets = @import("sets.zig");
 const Allocator = std.mem.Allocator;
 const Array = columnar.Array;
@@ -53,7 +54,11 @@ pub const Shared = struct {
     kept: Kept,
     /// With one reader nothing needs to be kept.
     readers: usize = 0,
+    /// The number of chunks, once `prepare` was called
+    orders: u64 = 0,
     done: bool = false,
+    /// Around `prepare`: crews in different threads may need the same rows
+    mutex: std.Io.Mutex = .init,
 
     pub fn init(ctx: *Context, arena: Allocator, input: ?sets.Input, columns: []const plan.logical.Column) Allocator.Error!Shared {
         const out = try arena.alloc(DataType, columns.len);
@@ -65,6 +70,18 @@ pub const Shared = struct {
         if (s.input) |input| input.operator.close();
         s.kept.arena.deinit();
         s.base.arena.deinit();
+    }
+
+    /// Computes all rows, for readers on several threads
+    pub fn prepare(s: *Shared, _: *Crew) Error!void {
+        const io = s.base.ctx.io.?;
+        s.mutex.lockUncancelable(io);
+        defer s.mutex.unlock(io);
+        while (!s.done and s.input != null) {
+            try s.base.ctx.check();
+            _ = try s.get(s.kept.chunks.items.len);
+        }
+        s.orders = s.kept.chunks.items.len;
     }
 
     fn get(s: *Shared, i: usize) Error!?Chunk {
@@ -95,6 +112,24 @@ pub const Reader = struct {
         return chunk;
     }
     pub fn close(_: *Reader) void {}
+};
+
+/// Of rows that are all there
+pub const PartReader = struct {
+    base: Base,
+    shared: *Shared,
+    /// The next chunk that nobody took
+    at: *std.atomic.Value(usize),
+
+    pub fn next(op: *PartReader) Error!?Chunk {
+        const i = op.at.fetchAdd(1, .monotonic);
+        if (i >= op.shared.kept.chunks.items.len) return null;
+        var chunk = op.shared.kept.chunks.items[i];
+        chunk.order = i;
+        op.base.ctx.order = i;
+        return chunk;
+    }
+    pub fn close(_: *PartReader) void {}
 };
 
 pub const With = struct {

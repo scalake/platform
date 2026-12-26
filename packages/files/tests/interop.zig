@@ -35,13 +35,15 @@ export fn open(settings: [*:0]const u8) *Session {
 }
 
 /// Null, or why the query cannot run. The text lives until the next call.
-export fn start(s: *Session, text: [*:0]const u8, batch_rows: usize, memory_limit: usize) ?[*:0]const u8 {
+export fn start(s: *Session, text: [*:0]const u8, batch_rows: usize, memory_limit: usize, threads: usize) ?[*:0]const u8 {
     finish(s);
     _ = s.arena.reset(.retain_capacity);
     s.cancel.store(false, .monotonic);
     s.context = .init(gpa);
     s.context.batch_rows = batch_rows;
     s.context.cancel = &s.cancel;
+    s.context.threads = threads;
+    s.context.io = s.threaded.io();
     if (memory_limit > 0) s.context.memory_limit = memory_limit;
     // The plan points into the text, and the caller frees it
     const own = s.arena.allocator().dupe(u8, std.mem.span(text)) catch @panic("OOM");

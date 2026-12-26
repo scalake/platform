@@ -4,6 +4,7 @@ const std = @import("std");
 const types = @import("types");
 const columnar = @import("columnar");
 const plan = @import("plan");
+const Crew = @import("crew.zig").Crew;
 const aggregates = @import("aggregates.zig");
 const keys = @import("keys.zig");
 const operators = @import("operators.zig");
@@ -122,7 +123,8 @@ pub const Call = struct {
 
 pub const Group = struct {
     base: Base,
-    input: Operator,
+    /// Null if the groups come from others
+    input: ?Operator,
     node: Node,
     key_types: []const DataType,
     calls: []Call,
@@ -137,7 +139,7 @@ pub const Group = struct {
 
     const Node = @FieldType(plan.logical.Node, "aggregate");
 
-    pub fn init(ctx: *Context, arena: Allocator, input: Operator, node: Node) Error!Group {
+    pub fn init(ctx: *Context, arena: Allocator, input: ?Operator, node: Node) Error!Group {
         const key_types = try arena.alloc(DataType, node.keys.len);
         const originals = try arena.alloc(?aggregates.State, node.keys.len);
         for (key_types, originals, node.keys) |*t, *original, key| {
@@ -169,7 +171,7 @@ pub const Group = struct {
         for (op.originals) |*original| if (original.*) |*o| o.deinit(gpa);
         for (op.calls) |*c| c.deinit(gpa);
         op.table.deinit();
-        op.input.close();
+        if (op.input) |input| input.close();
     }
 
     /// All rows are one group, and that is there without any
@@ -178,20 +180,72 @@ pub const Group = struct {
     }
 
     pub fn next(op: *Group) Error!?Chunk {
-        const ctx = op.base.ctx;
         if (op.at == null) {
-            while (try op.input.next()) |chunk| {
-                try ctx.check();
-                _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
-                if (chunk.length > 0) try op.add(chunk);
-            }
-            _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+            try op.collect();
             try op.addEmpty();
-            for (op.calls) |*c| try c.end(ctx.allocator(), op.count);
-            op.table.forgetSlots();
-            op.at = 0;
+            try op.end();
         }
         return op.hand();
+    }
+
+    /// Takes all rows in
+    fn collect(op: *Group) Error!void {
+        while (try op.input.?.next()) |chunk| {
+            try op.base.ctx.check();
+            _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+            if (chunk.length > 0) try op.add(chunk);
+        }
+    }
+
+    /// No more rows come.
+    fn end(op: *Group) Error!void {
+        for (op.calls) |*c| try c.end(op.base.ctx.allocator(), op.count);
+        op.table.forgetSlots();
+        op.at = 0;
+    }
+
+    /// Forgets all groups. Only for those that can be merged.
+    fn clear(op: *Group) void {
+        const gpa = op.base.ctx.allocator();
+        for (op.originals) |*original| if (original.*) |*o| o.clear(gpa);
+        for (op.calls) |*c| if (c.how == .state) c.how.state.clear(gpa);
+        op.table.clear();
+        op.count = 0;
+    }
+
+    fn mergeSome(op: *Group, other: *const Group, from: []const u32) Error!void {
+        const at_once = 4096;
+        var at: usize = 0;
+        while (at < from.len) : (at += at_once) {
+            try op.base.ctx.check();
+            try op.merge(other, from[at..@min(from.len, at + at_once)]);
+        }
+    }
+
+    /// Adds these groups of another one for the same node
+    fn merge(op: *Group, other: *const Group, from: []const u32) Error!void {
+        const ctx = op.base.ctx;
+        _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+        const arena = op.base.arena.allocator();
+        const into = try arena.alloc(u32, from.len);
+        if (op.isTotal()) {
+            @memset(into, 0);
+            op.count = 1;
+        } else {
+            const all: keys.Encoded = .{ .bytes = other.table.bytes.items, .stride = other.table.stride, .ends = other.table.ends.items };
+            op.table.findAll(try all.pick(arena, from), into) catch |err| return tooMany(ctx, err);
+            op.count = op.table.count;
+        }
+        const gpa = ctx.allocator();
+        for (op.originals, other.originals, op.node.keys) |*mine, theirs, key| if (mine.*) |*o| {
+            try o.grow(gpa, op.count);
+            try o.merge(.{ .ctx = ctx, .scratch = arena, .from = from, .into = into, .span = key.expr.span }, &theirs.?);
+        };
+        for (op.calls, other.calls) |*mine, *theirs| if (mine.how != .grouping) {
+            try mine.grow(gpa, op.count);
+            const span: @FieldType(aggregates.Merge, "span") = if (mine.call.arguments.len > 0) mine.call.arguments[0].span else .{ .start = 0, .end = 0 };
+            try mine.how.state.merge(.{ .ctx = ctx, .scratch = arena, .from = from, .into = into, .span = span }, &theirs.how.state);
+        };
     }
 
     fn add(op: *Group, chunk: Chunk) Error!void {
@@ -199,7 +253,7 @@ pub const Group = struct {
         const arena = op.base.arena.allocator();
         const n = chunk.length;
         var ev = op.base.evaluator();
-        var input = try op.base.input(op.input.ids, chunk);
+        var input = try op.base.input(op.input.?.ids, chunk);
         const columns = try arena.alloc(Array, op.node.keys.len);
         for (columns, op.node.keys) |*column, key| {
             column.* = ev.evaluate(key.expr, &input) catch |err| return op.base.failed(&ev, err);
@@ -340,6 +394,209 @@ fn tooMany(ctx: *Context, err: anyerror) Error {
     return ctx.fail(.{ .start = 0, .end = 0 }, "there are more than 4 billion groups", .{});
 }
 
+/// Groups that several threads find. Each has a table of its own for its rows.
+/// The keys are divided by their hash into parts, to which all tables are added:
+/// at the end, or as soon as one is large. So no more than a few groups are held
+/// twice.
+pub const Groups = struct {
+    ctx: *Context,
+    workers: []Group,
+    contexts: []const *Context,
+    /// The orders of their inputs
+    input_orders: []const *const u64,
+    parts: []Group,
+    locks: []std.Io.Mutex,
+    /// For each worker, while its groups are added
+    lists: []List,
+    /// What came out: `parts`, or the only worker that found something
+    result: []Group = &.{},
+    /// How many there are
+    orders: u64 = 0,
+    taken: std.atomic.Value(usize) = .init(0),
+    /// Some groups are in `parts`
+    is_large: std.atomic.Value(bool) = .init(false),
+    crew: *Crew = undefined,
+
+    /// The groups, those of the first part first
+    const List = struct {
+        groups: []u32 = &.{},
+        starts: []usize = &.{},
+
+        fn deinit(l: *List, gpa: Allocator) void {
+            gpa.free(l.groups);
+            gpa.free(l.starts);
+            l.* = .{};
+        }
+        fn of(l: List, part: usize) []const u32 {
+            return l.groups[l.starts[part]..l.starts[part + 1]];
+        }
+    };
+    /// Fewer are merged by one thread
+    const few = 4096;
+    /// A table of more leaves the cache.
+    const many = 1 << 16;
+
+    pub fn init(ctx: *Context, arena: Allocator, workers: []Group, contexts: []const *Context, input_orders: []const *const u64) Error!Groups {
+        // More than threads, as some have more to do
+        const parts = try arena.alloc(Group, @min(128, std.math.ceilPowerOfTwoAssert(usize, workers.len * 4)));
+        for (parts) |*part| part.* = try .init(ctx, arena, null, workers[0].node);
+        const locks = try arena.alloc(std.Io.Mutex, parts.len);
+        @memset(locks, .init);
+        const lists = try arena.alloc(List, workers.len);
+        @memset(lists, .{});
+        return .{ .ctx = ctx, .workers = workers, .contexts = contexts, .input_orders = input_orders, .parts = parts, .locks = locks, .lists = lists };
+    }
+
+    pub fn close(s: *Groups) void {
+        for ([_][]Group{ s.workers, s.parts }) |groups| for (groups) |*g| {
+            g.close();
+            g.base.arena.deinit();
+        };
+        for (s.lists) |*l| l.deinit(s.ctx.allocator());
+    }
+
+    pub fn prepare(s: *Groups, crew: *Crew) Error!void {
+        s.crew = crew;
+        var orders: u64 = 0;
+        for (s.input_orders) |o| orders += o.*;
+        try crew.run(s.contexts[0..@intCast(std.math.clamp(orders, 1, s.workers.len))], s, collect);
+        var total: usize = 0;
+        var busy: usize = 0;
+        for (s.workers, 0..) |w, i| if (w.count > 0) {
+            total += w.count;
+            busy = if (busy == 0) i + 1 else s.workers.len + 1;
+        };
+        const is_large = s.is_large.load(.monotonic);
+        if (!is_large and busy <= s.workers.len) {
+            s.result = s.workers[@max(1, busy) - 1 ..][0..1];
+            try s.result[0].addEmpty();
+            try s.result[0].end();
+        } else {
+            s.result = if (!is_large and total <= few) s.parts[0..1] else s.parts;
+            const contexts = crew.contexts[0..if (s.result.len == 1) 1 else s.workers.len];
+            s.taken.store(0, .monotonic);
+            try crew.run(contexts, s, divideAll);
+            s.taken.store(0, .monotonic);
+            try crew.run(contexts, s, mergeAll);
+        }
+        s.taken.store(0, .monotonic);
+        s.orders = s.result.len;
+    }
+
+    fn collect(s: *Groups, i: usize) Error!void {
+        const g = &s.workers[i];
+        while (try g.input.?.next()) |chunk| {
+            try g.base.ctx.check();
+            _ = g.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+            if (chunk.length > 0) try g.add(chunk);
+            if (g.count > many) try s.handOver(i);
+        }
+    }
+
+    /// Adds all groups of a worker to the parts, while others may do the same.
+    fn handOver(s: *Groups, i: usize) Error!void {
+        const io = s.ctx.io.?;
+        const g = &s.workers[i];
+        const l = &s.lists[i];
+        s.is_large.store(true, .monotonic);
+        try s.divide(g, l, s.parts.len);
+        // First those that nobody else is at. Each worker starts at another one.
+        var waits: [128]bool = @splat(false);
+        for ([_]bool{ false, true }) |is_second| for (0..s.parts.len) |k| {
+            const p = (k + i * 4) % s.parts.len;
+            if (is_second) {
+                if (!waits[p]) continue;
+                s.locks[p].lockUncancelable(io);
+            } else if (!s.locks[p].tryLock()) {
+                waits[p] = true;
+                continue;
+            }
+            defer s.locks[p].unlock(io);
+            s.parts[p].base.ctx = g.base.ctx;
+            try s.parts[p].mergeSome(g, l.of(p));
+        };
+        l.deinit(s.ctx.allocator());
+        g.clear();
+    }
+
+    fn divideAll(s: *Groups, _: usize) Error!void {
+        while (true) {
+            const w = s.taken.fetchAdd(1, .monotonic);
+            if (w >= s.workers.len) return;
+            try s.divide(&s.workers[w], &s.lists[w], s.result.len);
+        }
+    }
+
+    fn divide(s: *Groups, g: *const Group, l: *List, count: usize) Error!void {
+        const gpa = s.ctx.allocator();
+        l.starts = try gpa.alloc(usize, count + 1);
+        @memset(l.starts, 0);
+        l.groups = try gpa.alloc(u32, g.count);
+        if (count == 1) {
+            for (l.groups, 0..) |*n, i| n.* = @intCast(i);
+            l.starts[1] = g.count;
+            return;
+        }
+        const part_of = try gpa.alloc(u8, g.count);
+        defer gpa.free(part_of);
+        for (part_of, 0..) |*p, i| {
+            p.* = @intCast(keys.tableOf(keys.hash(g.table.key(i)), count));
+            l.starts[p.*] += 1;
+        }
+        // Where each part ends, and from there down to where it starts
+        var at: usize = 0;
+        for (l.starts) |*start| {
+            at += start.*;
+            start.* = at;
+        }
+        var i = g.count;
+        while (i > 0) {
+            i -= 1;
+            l.starts[part_of[i]] -= 1;
+            l.groups[l.starts[part_of[i]]] = @intCast(i);
+        }
+    }
+
+    fn mergeAll(s: *Groups, thread: usize) Error!void {
+        while (true) {
+            const p = s.taken.fetchAdd(1, .monotonic);
+            if (p >= s.result.len) return;
+            const part = &s.result[p];
+            part.base.ctx = s.crew.contexts[thread];
+            for (s.workers, s.lists) |*w, l| try part.mergeSome(w, l.of(p));
+            try part.end();
+        }
+    }
+};
+
+/// Hands out what `Groups` found
+pub const GroupsReader = struct {
+    base: Base,
+    groups: *Groups,
+    current: ?*Group = null,
+    order: u64 = 0,
+
+    pub fn next(op: *GroupsReader) Error!?Chunk {
+        while (true) {
+            if (op.current) |g| {
+                _ = g.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+                if (try g.hand()) |found| {
+                    var chunk = found;
+                    chunk.order = op.order;
+                    return chunk;
+                }
+            }
+            const p = op.groups.taken.fetchAdd(1, .monotonic);
+            if (p >= op.groups.result.len) return null;
+            op.current = &op.groups.result[p];
+            op.current.?.base.ctx = op.base.ctx;
+            op.order = p;
+            op.base.ctx.order = p;
+        }
+    }
+    pub fn close(_: *GroupsReader) void {}
+};
+
 /// The first row of each value. Nothing waits for the end.
 pub const Distinct = struct {
     base: Base,
@@ -380,7 +637,7 @@ pub const Distinct = struct {
                 try rows.append(arena, if (chunk.rows) |r| r[i] else @intCast(i));
                 before += 1;
             };
-            if (rows.items.len > 0) return .{ .columns = chunk.columns, .rows = rows.items, .length = rows.items.len };
+            if (rows.items.len > 0) return .{ .columns = chunk.columns, .rows = rows.items, .length = rows.items.len, .order = chunk.order };
         }
         return null;
     }

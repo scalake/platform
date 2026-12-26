@@ -9,12 +9,15 @@ pub const Input = eval.Input;
 pub const Context = operators.Context;
 pub const Query = operators.Query;
 pub const Source = operators.Source;
+pub const Split = operators.Split;
+pub const Pieces = operators.Pieces;
 pub const Reader = operators.Reader;
 pub const Error = operators.Error;
 
 test {
     _ = operators;
     _ = @import("aggregates.zig");
+    _ = @import("blocks.zig");
     _ = @import("keys.zig");
     _ = @import("kernels.zig");
     _ = @import("like.zig");

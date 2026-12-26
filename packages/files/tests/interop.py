@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from collections import Counter
 from decimal import Decimal
 from pathlib import Path
@@ -40,8 +41,10 @@ class Session:
     def __init__(self, environ={}):
         self.handle = ctypes.c_void_p(lib.open("\n".join(f"{k}={v}" for k, v in environ.items()).encode()))
 
-    def batches(self, text, batch_rows=8192, memory_limit=0):
-        if error := lib.start(self.handle, text.encode(), ctypes.c_size_t(batch_rows), ctypes.c_size_t(memory_limit)):
+    def batches(self, text, batch_rows=8192, memory_limit=0, threads=None):
+        # The text decides, so that a failure happens again
+        threads = threads or [1, 2, 3, 8][zlib.crc32(text.encode()) % 4]
+        if error := lib.start(self.handle, text.encode(), ctypes.c_size_t(batch_rows), ctypes.c_size_t(memory_limit), ctypes.c_size_t(threads)):
             raise Failed(error.decode())
         try:
             while True:
@@ -55,8 +58,8 @@ class Session:
         finally:
             lib.finish(self.handle)
 
-    def rows(self, text, batch_rows=8192):
-        return [tuple(row.values()) for batch in self.batches(text, batch_rows) for row in batch.to_pylist()]
+    def rows(self, text, batch_rows=8192, threads=None):
+        return [tuple(row.values()) for batch in self.batches(text, batch_rows, threads=threads) for row in batch.to_pylist()]
 
     def cancel(self):
         lib.cancel(self.handle)
@@ -259,7 +262,7 @@ def q6(session, path, name):
     [[found]] = session.rows(Q6.format(f"'{path}'"))
     seconds = time.monotonic() - start
     assert found == ANSWER if isinstance(found, Decimal) else round(found, 4) == float(ANSWER), (name, found)
-    print(f"TPC-H Q6 at scale 1 is right from {name}, {seconds:.2f} s on one thread", flush=True)
+    print(f"TPC-H Q6 at scale 1 is right from {name}, {seconds:.2f} s", flush=True)
 
 
 def q1(session, path, name):
@@ -271,7 +274,7 @@ def q1(session, path, name):
         # Decimals are exact. From CSV and JSON the numbers are DOUBLE.
         ok = [f"{a:.2f}" == b if isinstance(a, Decimal) else math.isclose(a, float(b), rel_tol=1e-9, abs_tol=0.0051) for a, b in zip(row[2:9], right[2:9])]
         assert all(ok) and row[:2] == right[:2] and row[9] == right[9], (name, row, right)
-    print(f"TPC-H Q1 at scale 1 is right from {name}, {seconds:.2f} s on one thread", flush=True)
+    print(f"TPC-H Q1 at scale 1 is right from {name}, {seconds:.2f} s", flush=True)
 
 
 def tpch(folder):
@@ -319,17 +322,18 @@ def queries(folder):
     for number in QUERIES:
         text = on_files(texts[number], folder)
         expected = db.sql(text).fetchall()
-        start = time.monotonic()
-        found = session.rows(text)
-        seconds = time.monotonic() - start
-        assert len(found) == len(expected) > 0, (number, len(found), len(expected))
-        for a, b in zip(found, expected):
-            assert all(map(same, a, b)), (number, a, b)
-        answer = [line.split("|") for line in answers[number].strip("\n").split("\n")[1:]]
-        assert len(answer) == len(found), (number, len(answer), len(found))
-        for a, b in zip(found, answer):
-            assert len(a) == len(b) and all(map(is_answer, a, b)), (number, a, b)
-        print(f"TPC-H Q{number} at scale 1 has the {len(found)} rows of DuckDB and of the reference answer in order, {seconds:.2f} s on one thread", flush=True)
+        for threads in (1, 8):
+            start = time.monotonic()
+            found = session.rows(text, threads=threads)
+            seconds = time.monotonic() - start
+            assert len(found) == len(expected) > 0, (number, len(found), len(expected))
+            for a, b in zip(found, expected):
+                assert all(map(same, a, b)), (number, a, b)
+            answer = [line.split("|") for line in answers[number].strip("\n").split("\n")[1:]]
+            assert len(answer) == len(found), (number, len(answer), len(found))
+            for a, b in zip(found, answer):
+                assert len(a) == len(b) and all(map(is_answer, a, b)), (number, a, b)
+            print(f"TPC-H Q{number} at scale 1 has the {len(found)} rows of DuckDB and of the reference answer in order, {seconds:.2f} s with {threads} threads", flush=True)
 
 
 def clickbench_part():
@@ -339,29 +343,30 @@ def clickbench_part():
     db.sql("set threads = 4")
     sorted_by = 0
     for number, text in enumerate(clickbench.queries(), 1):
-        start = time.monotonic()
-        found = [row for batch in session.batches(text) for row in zip(*[c.to_pylist() for c in batch.columns])]
-        seconds = time.monotonic() - start
-        limit = re.search(r" LIMIT \d+( OFFSET \d+)?$", text)
-        expected = db.sql(text).fetchall()
-        every = db.sql(text[: limit.start()]).fetchall() if limit else expected
-        plain = lambda row: tuple(float(f"{v:.9g}") if isinstance(v, float) else v for v in row)
-        missing = Counter(map(plain, found)) - Counter(map(plain, every))
-        assert len(found) == len(expected) and not missing, (number, len(found), len(expected), list(missing)[:2])
-        # The columns in which DuckDB's rows are in order
-        order = re.search(r" ORDER BY (.*?)( DESC)?( LIMIT|$)", text)
-        items, depth = [""], 0
-        for c in text[len("SELECT ") : text.index(" FROM read_parquet")]:
-            depth += (c == "(") - (c == ")")
-            if c == "," and depth == 0:
-                items.append("")
-            else:
-                items[-1] += c
-        for at, item in enumerate(items):
-            if order and order[1] in (item.strip(), item.split(" AS ")[-1]):
-                assert [plain(r)[at] for r in found] == [plain(r)[at] for r in expected], (number, at)
-                sorted_by += 1
-        print(f"ClickBench Q{number} on 1 million rows has DuckDB's {len(found)} rows, {seconds:.2f} s on one thread", flush=True)
+        for threads in (1, 8):
+            start = time.monotonic()
+            found = [row for batch in session.batches(text, threads=threads) for row in zip(*[c.to_pylist() for c in batch.columns])]
+            seconds = time.monotonic() - start
+            limit = re.search(r" LIMIT \d+( OFFSET \d+)?$", text)
+            expected = db.sql(text).fetchall()
+            every = db.sql(text[: limit.start()]).fetchall() if limit else expected
+            plain = lambda row: tuple(float(f"{v:.9g}") if isinstance(v, float) else v for v in row)
+            missing = Counter(map(plain, found)) - Counter(map(plain, every))
+            assert len(found) == len(expected) and not missing, (number, len(found), len(expected), list(missing)[:2])
+            # The columns in which DuckDB's rows are in order
+            order = re.search(r" ORDER BY (.*?)( DESC)?( LIMIT|$)", text)
+            items, depth = [""], 0
+            for c in text[len("SELECT ") : text.index(" FROM read_parquet")]:
+                depth += (c == "(") - (c == ")")
+                if c == "," and depth == 0:
+                    items.append("")
+                else:
+                    items[-1] += c
+            for at, item in enumerate(items):
+                if order and order[1] in (item.strip(), item.split(" AS ")[-1]):
+                    assert [plain(r)[at] for r in found] == [plain(r)[at] for r in expected], (number, at)
+                    sorted_by += 1
+            print(f"ClickBench Q{number} on 1 million rows has DuckDB's {len(found)} rows, {seconds:.2f} s with {threads} threads", flush=True)
     assert sorted_by == 28, sorted_by
 
 
@@ -424,7 +429,11 @@ def cancel(folder):
         thread = threading.Thread(target=stop)
         thread.start()
         try:
-            raise AssertionError(len(session.rows(text)))
+            session.rows(text, threads=8)
+            thread.join()
+            # It was faster than thought
+            assert delay > 0.01, text
+            return cancelled(text, delay / 2)
         except Failed as e:
             assert str(e) == "Canceled", e
         seconds = time.monotonic() - stopped[0]
@@ -439,7 +448,7 @@ def cancel(folder):
     # While rows are read, sorted and merged
     text = "select max(k) from (select range * 7919 % 20000003 as k from range(20000000) order by k) as t"
     start = time.monotonic()
-    assert session.rows(text) == [(20000002,)]
+    assert session.rows(text, threads=8) == [(20000002,)]
     whole = time.monotonic() - start
     seconds = max(cancelled(text, whole * share) for share in (0.2, 0.5, 0.7))
     print(f"20 million rows are sorted in {whole:.1f} s, and a cancelled sort ends after {seconds * 1000:.0f} ms", flush=True)
