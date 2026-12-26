@@ -95,7 +95,8 @@ test "text files" {
         .{ "select * from read_csv('http://x/a.csv')", "'http://x/a.csv': files are read from folders and from s3://" },
         .{ "select * from read_csv('s3://x')", "'s3://x' names no file" },
         .{ "select * from read_xml('a')", "there is no table function read_xml" },
-        .{ "select t.x from '$/a/1.csv' as t order by x", "ORDER BY is not supported yet" },
+        .{ "select t.x from '$/a/1.csv' as t order by x desc", "{\"x\":2}\n{\"x\":1}\n" },
+        .{ "with t as (select x from '$/a/1.csv') select x from t", "WITH is not supported yet" },
     };
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

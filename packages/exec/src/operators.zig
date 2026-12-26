@@ -9,6 +9,8 @@ const eval = @import("eval.zig");
 const arrange = @import("arrange.zig");
 const group = @import("group.zig");
 const join = @import("join.zig");
+const sets = @import("sets.zig");
+const sort = @import("sort.zig");
 const Allocator = std.mem.Allocator;
 const Array = columnar.Array;
 const Expr = plan.logical.Expr;
@@ -284,6 +286,11 @@ fn typesOf(arena: Allocator, node: *const Node, ids: []const Id) Allocator.Error
 }
 
 fn build(ctx: *Context, arena: Allocator, given: *const Node) Error!Operator {
+    return buildFirst(ctx, arena, given, null);
+}
+
+/// `keep`: only so many of the first rows are needed. A sort can use that.
+fn buildFirst(ctx: *Context, arena: Allocator, given: *const Node, keep: ?usize) Error!Operator {
     const node = try arrange.arrange(arena, given) orelse given;
     switch (node.*) {
         .one => {
@@ -316,12 +323,13 @@ fn build(ctx: *Context, arena: Allocator, given: *const Node) Error!Operator {
             const ids = try arena.alloc(Id, p.items.len);
             for (ids, p.items) |*id, item| id.* = item.column.id;
             const self = try arena.create(Project);
-            self.* = .{ .base = .init(ctx), .input = try build(ctx, arena, p.input), .items = p.items };
+            self.* = .{ .base = .init(ctx), .input = try buildFirst(ctx, arena, p.input, keep), .items = p.items };
             return .of(Project, self, ids);
         },
         .limit => |l| {
+            const needed: ?usize = if (l.limit) |n| std.math.cast(usize, n +| l.offset) else null;
             const self = try arena.create(Limit);
-            self.* = .{ .base = .init(ctx), .input = try build(ctx, arena, l.input), .skip = l.offset, .left = l.limit };
+            self.* = .{ .base = .init(ctx), .input = try buildFirst(ctx, arena, l.input, needed), .skip = l.offset, .left = l.limit };
             return .of(Limit, self, self.input.ids);
         },
         .aggregate => |a| {
@@ -351,10 +359,40 @@ fn build(ctx: *Context, arena: Allocator, given: *const Node) Error!Operator {
             const ids = if (self.kind == .semi or self.kind == .anti) left.ids else try std.mem.concat(arena, Id, &.{ left.ids, right.ids });
             return .of(join.Join, self, ids);
         },
+        .sort => |s| {
+            const self = try arena.create(sort.Sort);
+            const input = try build(ctx, arena, s.input);
+            errdefer input.close();
+            self.* = try .init(ctx, arena, input, s.by, try typesOf(arena, s.input, input.ids), keep);
+            return .of(sort.Sort, self, input.ids);
+        },
+        .set => |s| {
+            const inputs = try arena.alloc(sets.Input, s.inputs.len);
+            var opened: usize = 0;
+            errdefer for (inputs[0..opened]) |i| i.operator.close();
+            for (inputs, s.inputs) |*input, from| {
+                const at = try arena.alloc(usize, from.columns.len);
+                input.* = .{ .operator = try build(ctx, arena, from.node), .at = at };
+                opened += 1;
+                for (at, from.columns) |*a, column| a.* = std.mem.indexOfScalar(Id, input.operator.ids, column.id).?;
+            }
+            const ids = try idsOf(arena, s.columns);
+            if (s.op == .@"union") {
+                const self = try arena.create(sets.Union);
+                self.* = .{ .base = .init(ctx), .inputs = inputs };
+                if (s.all) return .of(sets.Union, self, ids);
+                const distinct = try arena.create(group.Distinct);
+                distinct.* = try .init(ctx, arena, .of(sets.Union, self, ids), .{ .input = node, .on = &.{}, .columns = s.columns });
+                return .of(group.Distinct, distinct, ids);
+            }
+            const column_types = try arena.alloc(types.DataType, s.columns.len);
+            for (column_types, s.columns) |*t, column| t.* = column.type;
+            const self = try arena.create(sets.Compare);
+            self.* = .{ .base = .init(ctx), .inputs = inputs, .types = column_types, .is_except = s.op == .except, .all = s.all, .table = .{ .gpa = ctx.allocator() } };
+            return .of(sets.Compare, self, ids);
+        },
         inline else => |_, kind| return ctx.fail(.{ .start = 0, .end = 0 }, "{s} is not supported yet", .{switch (kind) {
-            .sort => "ORDER BY",
             .window => "a window function",
-            .set => "UNION, INTERSECT or EXCEPT",
             .with, .cte => "WITH",
             else => comptime unreachable,
         }}),
@@ -708,6 +746,64 @@ test "joins" {
     }
 }
 
+test "sorts and set operations" {
+    const v = "(values (3), (null), (1), (3), (2)) v(y)";
+    const cases = .{
+        .{ "select x from t order by x desc limit 3", &[_]i64{ 39, 38, 37 }, true },
+        .{ "select x from t order by x % 7, x desc limit 3 offset 4", &[_]i64{ 7, 0, 36 }, true },
+        // Equal ones as they came
+        .{ "select x from t order by x % 20 limit 5", &[_]i64{ 0, 20, 1, 21, 2 }, true },
+        .{ "select x from t where x < 12 order by x::varchar", &[_]i64{ 0, 1, 10, 11, 2, 3, 4, 5, 6, 7, 8, 9 }, true },
+        .{ "select x from t order by x limit 0", &[_]i64{}, true },
+        .{ "select x from t order by -x offset 38", &[_]i64{ 1, 0 }, true },
+        .{ "select coalesce(y, -1)::bigint from " ++ v ++ " order by y desc nulls first", &[_]i64{ -1, 3, 3, 2, 1 }, true },
+        .{ "select coalesce(y, -1)::bigint from " ++ v ++ " order by y", &[_]i64{ 1, 2, 3, 3, -1 }, true },
+        .{ "select distinct on (x % 3) x from t order by x % 3 desc, x desc", &[_]i64{ 38, 37, 39 }, true },
+        .{ "select y::bigint from " ++ v ++ " where y > 1 union all select x from t where x < 2", &[_]i64{ 3, 3, 2, 0, 1 }, false },
+        .{ "select coalesce(z, -1) from (select y::bigint z from " ++ v ++ " union select x from t where x < 2)", &[_]i64{ -1, 0, 1, 2, 3 }, false },
+        .{ "select x from t intersect select y from " ++ v, &[_]i64{ 1, 2, 3 }, false },
+        .{ "select x // 2 from t intersect all select y from " ++ v, &[_]i64{ 1, 2, 3, 3 }, false },
+        .{ "select x // 10 from t except select y from " ++ v, &[_]i64{0}, false },
+        .{ "select x // 2 from t where x < 8 except all select y from " ++ v, &[_]i64{ 0, 0, 1, 2 }, false },
+        .{ "select x from t where x < 9 except select 1 except select y from " ++ v ++ " order by 1 desc limit 4", &[_]i64{ 8, 7, 6, 5 }, true },
+        .{ "select x from t union all select 100 order by x desc limit 2", &[_]i64{ 100, 39 }, true },
+    };
+    inline for (cases) |case| {
+        for ([_]usize{ 1, 3, 8192 }) |batch_rows| {
+            var ctx: Context = .init(std.testing.allocator);
+            defer ctx.deinit();
+            ctx.batch_rows = batch_rows;
+            const size: usize = if (batch_rows < 4) 1 else 4;
+            var numbers: Numbers = .{ .batches = 40 / size, .size = size, .arena = .init(std.testing.allocator) };
+            errdefer std.debug.print("{s}: {s}\n", .{ case[0], if (ctx.fault) |f| f.message else "" });
+            var rows = try runTest(&numbers, &ctx, case[0]);
+            defer rows.deinit(std.testing.allocator);
+            var expected = case[1][0..].*;
+            if (!case[2]) {
+                std.mem.sort(i64, &expected, {}, std.sort.asc(i64));
+                std.mem.sort(i64, rows.items, {}, std.sort.asc(i64));
+            }
+            try std.testing.expectEqualSlices(i64, &expected, rows.items);
+            try std.testing.expectEqual(numbers.opened, numbers.closed);
+            try std.testing.expectEqual(0, ctx.memory_used.load(.monotonic));
+        }
+    }
+}
+
+test "the first rows of many need little memory, and all rows are merged in order" {
+    var ctx: Context = .init(std.testing.allocator);
+    defer ctx.deinit();
+    ctx.memory_limit = 4 << 20;
+    var numbers: Numbers = .{ .batches = 0, .size = 4, .arena = .init(std.testing.allocator) };
+    var first = try runTest(&numbers, &ctx, "select range from range(600000) order by range * 7919 % 1000, range desc limit 5");
+    first.deinit(std.testing.allocator);
+    ctx.memory_limit = std.math.maxInt(usize);
+    var rows = try runTest(&numbers, &ctx, "select (range * 7919) % 300007 as k from range(300007) order by k");
+    defer rows.deinit(std.testing.allocator);
+    try std.testing.expectEqual(300007, rows.items.len);
+    for (rows.items, 0..) |found, i| try std.testing.expectEqual(@as(i64, @intCast(i)), found);
+}
+
 test "aggregates that DuckDB does not have or only estimates" {
     const cases = .{
         // The months, days and hours each have their own sum, and an average hands down what is left
@@ -735,11 +831,17 @@ test "aggregates that DuckDB does not have or only estimates" {
 }
 
 test "a query stops at its limit, wherever it is, and gives everything back" {
-    const text = "select x // 3, list(x), string_agg(distinct x || ' and more than twelve'), max(x || ''), approx_count_distinct(x), median(x) from t group by x // 3";
+    try stopsAnywhere("select x // 3, list(x), string_agg(distinct x || ' and more than twelve'), max(x || ''), approx_count_distinct(x), median(x) from t group by x // 3", 14, 1500);
+    try stopsAnywhere("select x from t order by x || ' and more than twelve' desc limit 9", 9, 200);
+    try stopsAnywhere("select x from t except all select range from range(3) intersect select 5", 40, 200);
+}
+
+fn stopsAnywhere(text: []const u8, count: usize, step: usize) !void {
     var limit: usize = 0;
-    while (true) : (limit += 1500) {
+    while (true) : (limit += step) {
         var ctx: Context = .init(std.testing.allocator);
         defer ctx.deinit();
+        ctx.batch_rows = 4;
         ctx.memory_limit = limit;
         var numbers: Numbers = .{ .batches = 10, .size = 4, .arena = .init(std.testing.allocator) };
         const result = runTest(&numbers, &ctx, text);
@@ -748,12 +850,12 @@ test "a query stops at its limit, wherever it is, and gives everything back" {
         if (result) |found| {
             var rows = found;
             defer rows.deinit(std.testing.allocator);
-            try std.testing.expectEqual(14, rows.items.len);
+            try std.testing.expectEqual(count, rows.items.len);
             break;
         } else |err| {
             try std.testing.expectEqual(error.Failed, err);
             try std.testing.expect(std.mem.startsWith(u8, ctx.fault.?.message, "the query needs more memory than its limit"));
         }
     }
-    try std.testing.expect(limit > 10_000);
+    try std.testing.expect(limit > 10 * step);
 }

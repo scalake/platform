@@ -309,11 +309,10 @@ TABLES = "customer lineitem nation orders part partsupp region supplier".split()
 
 
 def on_files(text, folder):
-    """Reads the tables from files, and leaves out the last ORDER BY and LIMIT."""
-    text = re.sub(r"\bORDER BY(?!.*\bORDER BY).*", "", text, flags=re.S | re.I)
+    """Reads the tables from files."""
     name = re.compile(rf"(?<!as )\b({'|'.join(TABLES)})\b(\s+(?:as\s+)?n[12]\b)?", re.I)
     file = lambda m: f"'{folder}/{m[1]}.parquet' {m[2] or 'as ' + m[1]}"
-    return re.sub(r"\bFROM\b.*?(?=\bWHERE\b|\bGROUP BY\b|$)", lambda m: name.sub(file, m[0]), text, flags=re.S | re.I)
+    return re.sub(r"\bFROM\b.*?(?=\bWHERE\b|\bGROUP BY\b|\bORDER BY\b|$)", lambda m: name.sub(file, m[0]), text, flags=re.S | re.I)
 
 
 def queries(folder):
@@ -328,13 +327,10 @@ def queries(folder):
         start = time.monotonic()
         found = session.rows(text)
         seconds = time.monotonic() - start
-        expected.sort(key=repr)
-        found.sort(key=repr)
-        # Floats may not sort alike, but in none of these do they come first
         assert len(found) == len(expected) > 0, (number, len(found), len(expected))
         for a, b in zip(found, expected):
             assert all(map(same, a, b)), (number, a, b)
-        print(f"TPC-H Q{number} at scale 1 has the {len(found)} rows of DuckDB, {seconds:.2f} s on one thread", flush=True)
+        print(f"TPC-H Q{number} at scale 1 has the {len(found)} rows of DuckDB in its order, {seconds:.2f} s on one thread", flush=True)
 
 
 GROUPS = 100_000_000
@@ -376,23 +372,37 @@ def groups():
 
 def cancel(folder):
     session = Session()
-    stopped = []
 
-    def stop():
-        time.sleep(0.3)
-        stopped.append(time.monotonic())
-        session.cancel()
+    def cancelled(text, delay):
+        stopped = []
 
-    threading.Thread(target=stop).start()
-    try:
-        raise AssertionError(session.rows(f"select sum(l_quantity) from '{folder}/lineitem.csv'"))
-    except Failed as e:
-        assert str(e) == "Canceled", e
-    seconds = time.monotonic() - stopped[0]
-    assert seconds < 1, seconds
+        def stop():
+            time.sleep(delay)
+            stopped.append(time.monotonic())
+            session.cancel()
+
+        thread = threading.Thread(target=stop)
+        thread.start()
+        try:
+            raise AssertionError(len(session.rows(text)))
+        except Failed as e:
+            assert str(e) == "Canceled", e
+        seconds = time.monotonic() - stopped[0]
+        thread.join()
+        assert seconds < 1, (text, delay, seconds)
+        return seconds
+
+    seconds = cancelled(f"select sum(l_quantity) from '{folder}/lineitem.csv'", 0.3)
     # And the session still works
     assert len(session.rows(f"select l_orderkey from '{folder}/lineitem.parquet' limit 5")) == 5
     print(f"a cancelled query ends after {seconds * 1000:.0f} ms", flush=True)
+    # While rows are read, sorted and merged
+    text = "select max(k) from (select range * 7919 % 20000003 as k from range(20000000) order by k) as t"
+    start = time.monotonic()
+    assert session.rows(text) == [(20000002,)]
+    whole = time.monotonic() - start
+    seconds = max(cancelled(text, whole * share) for share in (0.2, 0.5, 0.7))
+    print(f"20 million rows are sorted in {whole:.1f} s, and a cancelled sort ends after {seconds * 1000:.0f} ms", flush=True)
 
 
 failures = []
