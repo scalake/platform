@@ -35,7 +35,7 @@ jobs:
           - { package: exec, parts: order order-1 }
           - { package: exec, parts: order-2 }
           - { package: exec, parts: selects windows }
-          - { package: exec, parts: subqueries optimizer threads }
+          - { package: exec, parts: subqueries optimizer threads spill }
           - { package: files, parts: random-1 }
           - { package: files, parts: random-2 }
           - { package: files, parts: tpch s3 cancel }

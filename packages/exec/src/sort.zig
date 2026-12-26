@@ -16,6 +16,7 @@ const Error = operators.Error;
 const Operator = operators.Operator;
 const Order = plan.logical.Order;
 const Pick = columnar.Pick;
+const spill = @import("spill.zig");
 
 /// Rows that are equal keep the order in which they came.
 pub const Sort = struct {
@@ -35,6 +36,8 @@ pub const Sort = struct {
     last: ?[]u8 = null,
     /// The next entry to hand out. Null until all rows came.
     at: ?usize = null,
+    /// Sorted rows that did not fit into memory
+    runs: ?Runs = null,
 
     pub fn init(ctx: *Context, arena: Allocator, input: Operator, by: []const Order, column_types: []const DataType, keep: ?usize) Allocator.Error!Sort {
         const columns = try arena.alloc(std.ArrayList(Array), column_types.len);
@@ -57,6 +60,7 @@ pub const Sort = struct {
         op.sorter.deinit();
         if (op.last) |last| gpa.free(last);
         op.kept.deinit();
+        if (op.runs) |*runs| runs.close();
         op.input.close();
     }
 
@@ -65,17 +69,26 @@ pub const Sort = struct {
         if (op.at == null) {
             while (try op.input.next()) |chunk| {
                 try ctx.check();
-                _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+                _ = op.base.arena.reset(op.base.ctx.retained());
                 if (chunk.length > 0) try op.add(chunk);
                 // Seldom enough that sorting them costs little for each row
                 if (op.keep) |keep| if (op.sorter.entries.items.len >= 2 *| @max(keep, ctx.batch_rows)) try op.shrink(keep);
+                if (ctx.isCrowded(op.held())) try op.write();
             }
-            try op.sorter.sort();
+            if (op.runs) |*runs| {
+                try op.write();
+                try runs.start();
+            } else try op.sorter.sort();
             op.sorter.keys.deinit(ctx.allocator());
             op.sorter.keys = .{ .stride = 0 };
             op.at = 0;
         }
         const from = op.at.?;
+        if (op.runs) |*runs| {
+            const chunk = try runs.next(op.base.arena.allocator(), @min(ctx.batch_rows, (op.keep orelse std.math.maxInt(usize)) - from)) orelse return null;
+            op.at = from + chunk.length;
+            return .{ .columns = chunk.columns[0..op.columns.len], .length = chunk.length };
+        }
         const n = @min(@min(op.sorter.entries.items.len, op.keep orelse std.math.maxInt(usize)) - from, ctx.batch_rows);
         if (n == 0) return null;
         op.at = from + n;
@@ -109,6 +122,44 @@ pub const Sort = struct {
         for (op.columns, op.column_types, chunk.columns) |*parts, t, column| {
             try parts.append(gpa, try op.checked(columnar.copy(op.kept.allocator(), t, &.{column}, picks.items)));
         }
+    }
+
+    /// About how many bytes it would give back
+    fn held(op: *const Sort) usize {
+        return op.kept.queryCapacity() + op.sorter.entries.capacity * @sizeOf(Entry) + op.sorter.keys.bytes.capacity + op.sorter.keys.ends.capacity * 8;
+    }
+
+    /// Sorts the rows that are there, and moves them to disk.
+    fn write(op: *Sort) Error!void {
+        const ctx = op.base.ctx;
+        const gpa = ctx.allocator();
+        const s = &op.sorter;
+        if (s.entries.items.len == 0) return;
+        if (op.runs == null) op.runs = try .init(ctx, op.column_types);
+        try s.sort();
+        const all = s.entries.items[0..@min(s.entries.items.len, op.keep orelse std.math.maxInt(usize))];
+        const runs = &op.runs.?;
+        var from: usize = 0;
+        while (from < all.len) {
+            try ctx.check();
+            _ = op.base.arena.reset(op.base.ctx.retained());
+            const arena = op.base.arena.allocator();
+            const some = all[from..@min(all.len, from + ctx.batch_rows)];
+            const out = try arena.alloc(Array, op.columns.len + 1);
+            try op.pick(arena, some, out[0..op.columns.len], columnar.copy);
+            var by: columnar.ValueBuilder = try .init(arena, .binary);
+            for (some) |e| try op.fits(by.append(.{ .bytes = s.keyOf(e) }));
+            out[op.columns.len] = try by.finish();
+            try runs.file.write(ctx, arena, out, some.len);
+            from += some.len;
+        }
+        try runs.end();
+
+        for (op.columns) |*parts| parts.clearAndFree(gpa);
+        const stride = s.keys.stride;
+        s.deinit();
+        s.* = .init(ctx, stride);
+        _ = op.kept.reset(.free_all);
     }
 
     /// Drops all but the first `keep` rows.
@@ -149,11 +200,210 @@ pub const Sort = struct {
         for (out, op.columns, op.column_types) |*o, parts, t| o.* = try op.checked(how(arena, t, parts.items, picks));
     }
 
+    fn fits(op: *Sort, result: anytype) Error!void {
+        result catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ValueTooLong => return op.base.ctx.fail(.{ .start = 0, .end = 0 }, "the keys of a sort have more than 2 GB in one batch", .{}),
+            error.TypeMismatch, error.UnexpectedNull => unreachable,
+        };
+    }
+
     fn checked(op: *Sort, result: (Allocator.Error || error{ValueTooLong})!Array) Error!Array {
         return result catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.ValueTooLong => op.base.ctx.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),
         };
+    }
+};
+
+/// Sorted rows on disk, with their keys as the last column. Rows that are equal
+/// come from the earlier run first.
+const Runs = struct {
+    ctx: *Context,
+    column_types: []const DataType,
+    file: spill.File,
+    /// After the last chunk of each run
+    ends: std.ArrayList(usize) = .empty,
+    /// One for each run that is being merged
+    cursors: []Cursor = &.{},
+    /// Those that have rows left, the one with the first row at the top
+    heap: std.ArrayList(u32) = .empty,
+    /// Its rows are used up. The rows given last may point into them, so it goes
+    /// on with the next call.
+    empty: ?u32 = null,
+
+    const Cursor = struct {
+        arena: std.heap.ArenaAllocator,
+        next: usize,
+        end: usize,
+        rows: Chunk = .{ .columns = &.{}, .length = 0 },
+        row: u32 = 0,
+
+        fn key(c: *const Cursor) []const u8 {
+            return c.rows.columns[c.rows.columns.len - 1].value(.binary, c.row);
+        }
+    };
+
+    fn init(ctx: *Context, column_types: []const DataType) Error!Runs {
+        const gpa = ctx.allocator();
+        const all = try gpa.alloc(DataType, column_types.len + 1);
+        errdefer gpa.free(all);
+        @memcpy(all[0..column_types.len], column_types);
+        all[column_types.len] = .binary;
+        return .{ .ctx = ctx, .column_types = all, .file = try .create(ctx, ctx.spill.?) };
+    }
+
+    fn close(r: *Runs) void {
+        const gpa = r.ctx.allocator();
+        r.forget();
+        r.heap.deinit(gpa);
+        r.ends.deinit(gpa);
+        r.file.close(gpa);
+        gpa.free(r.column_types);
+    }
+
+    fn forget(r: *Runs) void {
+        for (r.cursors) |*c| c.arena.deinit();
+        r.ctx.allocator().free(r.cursors);
+        r.cursors = &.{};
+        r.heap.clearRetainingCapacity();
+        r.empty = null;
+    }
+
+    /// The chunks written since the last call are one run.
+    fn end(r: *Runs) Error!void {
+        try r.ends.append(r.ctx.allocator(), r.file.chunks.items.len);
+    }
+
+    /// How many runs may be merged at a time. Each holds a chunk in memory, and
+    /// an arena may be half as large again.
+    fn most(r: *const Runs) usize {
+        var largest: usize = 1;
+        for (r.file.chunks.items) |c| largest = @max(largest, c.bytes);
+        const limit = (r.ctx.whole orelse r.ctx).memory_limit;
+        return std.math.clamp(limit / 4 / (largest + largest / 2), 2, 64);
+    }
+
+    /// No more rows come. Merges runs until few enough are left.
+    fn start(r: *Runs) Error!void {
+        const gpa = r.ctx.allocator();
+        while (r.ends.items.len > r.most()) {
+            const at_once = r.most();
+            var fewer: Runs = try .init(r.ctx, r.column_types[0 .. r.column_types.len - 1]);
+            errdefer fewer.close();
+            var from: usize = 0;
+            while (from < r.ends.items.len) : (from += at_once) {
+                try r.open(from, @min(r.ends.items.len, from + at_once));
+                var arena_state: std.heap.ArenaAllocator = .init(gpa);
+                defer arena_state.deinit();
+                while (true) {
+                    try r.ctx.check();
+                    _ = arena_state.reset(r.ctx.retained());
+                    const arena = arena_state.allocator();
+                    const chunk = try r.nextBy(arena, r.ctx.batch_rows, columnar.copy) orelse break;
+                    try fewer.file.write(r.ctx, arena, chunk.columns, chunk.length);
+                }
+                r.forget();
+                try fewer.end();
+            }
+            r.close();
+            r.* = fewer;
+        }
+        try r.open(0, r.ends.items.len);
+    }
+
+    fn open(r: *Runs, from: usize, to: usize) Error!void {
+        const gpa = r.ctx.allocator();
+        try r.heap.ensureTotalCapacity(gpa, to - from);
+        r.cursors = try gpa.alloc(Cursor, to - from);
+        for (r.cursors, from..) |*c, i| c.* = .{ .arena = .init(gpa), .next = if (i == 0) 0 else r.ends.items[i - 1], .end = r.ends.items[i] };
+        for (0..r.cursors.len) |i| if (try r.load(@intCast(i))) r.push(@intCast(i));
+    }
+
+    /// Whether there was another chunk
+    fn load(r: *Runs, i: u32) Error!bool {
+        const c = &r.cursors[i];
+        _ = c.arena.reset(.retain_capacity);
+        c.rows = .{ .columns = &.{}, .length = 0 };
+        if (c.next == c.end) return false;
+        c.rows = try r.file.read(r.ctx, c.arena.allocator(), c.next, r.column_types);
+        c.next += 1;
+        c.row = 0;
+        return true;
+    }
+
+    fn next(r: *Runs, arena: Allocator, max: usize) Error!?Chunk {
+        return r.nextBy(arena, max, columnar.gather);
+    }
+
+    fn nextBy(r: *Runs, arena: Allocator, max: usize, comptime how: anytype) Error!?Chunk {
+        if (r.empty) |i| {
+            r.empty = null;
+            if (try r.load(i)) r.push(i);
+        }
+        var picks: std.ArrayList(Pick) = .empty;
+        while (picks.items.len < max and r.heap.items.len > 0) {
+            const i = r.heap.items[0];
+            const c = &r.cursors[i];
+            try picks.append(arena, .{ .part = i, .row = c.row });
+            c.row += 1;
+            if (c.row == c.rows.length) {
+                r.heap.items[0] = r.heap.items[r.heap.items.len - 1];
+                r.heap.items.len -= 1;
+                r.empty = i;
+            }
+            r.sink();
+            if (r.empty != null) break;
+        }
+        if (picks.items.len == 0) return null;
+        const out = try arena.alloc(Array, r.column_types.len);
+        // Runs that have ended have no columns
+        var live: std.ArrayList(*const Cursor) = .empty;
+        const places = try arena.alloc(u32, r.cursors.len);
+        for (r.cursors, places) |*c, *place| if (c.rows.length > 0) {
+            place.* = @intCast(live.items.len);
+            try live.append(arena, c);
+        };
+        for (picks.items) |*p| p.part = places[p.part];
+        const parts = try arena.alloc(Array, live.items.len);
+        for (out, r.column_types, 0..) |*o, t, k| {
+            for (parts, live.items) |*p, c| p.* = c.rows.columns[k];
+            o.* = how(arena, t, parts, picks.items) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.ValueTooLong => return r.ctx.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),
+            };
+        }
+        return .{ .columns = out, .length = picks.items.len };
+    }
+
+    fn isBefore(r: *const Runs, a: u32, b: u32) bool {
+        return switch (std.mem.order(u8, r.cursors[a].key(), r.cursors[b].key())) {
+            .lt => true,
+            .gt => false,
+            .eq => a < b,
+        };
+    }
+
+    fn push(r: *Runs, i: u32) void {
+        r.heap.appendAssumeCapacity(i);
+        const h = r.heap.items;
+        var at = h.len - 1;
+        while (at > 0 and r.isBefore(h[at], h[(at - 1) / 2])) : (at = (at - 1) / 2) std.mem.swap(u32, &h[at], &h[(at - 1) / 2]);
+    }
+
+    /// Puts the one at the top where it belongs
+    fn sink(r: *Runs) void {
+        const h = r.heap.items;
+        var at: usize = 0;
+        while (true) {
+            var first = at;
+            for ([_]usize{ 2 * at + 1, 2 * at + 2 }) |child| {
+                if (child < h.len and r.isBefore(h[child], h[first])) first = child;
+            }
+            if (first == at) return;
+            std.mem.swap(u32, &h[at], &h[first]);
+            at = first;
+        }
     }
 };
 

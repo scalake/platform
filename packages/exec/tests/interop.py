@@ -10,6 +10,7 @@ import random
 import re
 import sys
 import tarfile
+import tempfile
 import urllib.request
 import zlib
 from collections import Counter
@@ -28,6 +29,9 @@ lib = ctypes.CDLL(str(PACKAGE / "zig-out/lib/libinterop.so"))
 lib.open.restype = ctypes.c_void_p
 lib.load.restype = ctypes.c_bool
 lib.run.restype = ctypes.c_char_p
+lib.spilled.restype = ctypes.c_uint64
+# Where rows go that do not fit into memory. The files have no name.
+SPILL = f"{tempfile.gettempdir()}/scalake-interop"
 
 
 class Session:
@@ -40,14 +44,18 @@ class Session:
             batch._export_to_c(ctypes.addressof(array), ctypes.addressof(schema))
             assert lib.load(self.handle, name.encode(), schema, array), name
 
-    def run(self, text, batch_rows=8192, optimize=True, threads=None):
-        """A batch, or the message. Without `threads` the text decides, so that a failure happens again."""
+    def run(self, text, batch_rows=8192, optimize=True, threads=None, limit=0):
+        """A batch, or the message. Without `threads` the text decides, so that a failure happens again. `limit`: bytes of memory, 0 for all."""
         # Which row any_value takes depends on the threads, and is compared here
         threads = threads or (1 if "any_value" in text else [1, 2, 3, 8][zlib.crc32(text.encode()) % 4])
         schema, array = ctypes.create_string_buffer(72), ctypes.create_string_buffer(80)
-        if error := lib.run(self.handle, text.encode(), ctypes.c_size_t(batch_rows), ctypes.c_bool(optimize), ctypes.c_size_t(threads), schema, array):
+        if error := lib.run(self.handle, text.encode(), ctypes.c_size_t(batch_rows), ctypes.c_bool(optimize), ctypes.c_size_t(threads), ctypes.c_size_t(limit), SPILL.encode(), schema, array):
             return error.decode()
         return pa.RecordBatch._import_from_c(ctypes.addressof(array), ctypes.addressof(schema))
+
+    def spilled(self):
+        """Bytes that the last query wrote to disk"""
+        return lib.spilled(self.handle)
 
 
 # sqllogictest
@@ -660,7 +668,7 @@ def sets_text(r):
     return text
 
 
-def on_one_table(seed, start, sizes, write, queries=1000):
+def on_one_table(seed, start, sizes, write, queries=1000, batches=(1, 7, 64, 8192), limits=None):
     r = random.Random(start + seed)
     t = random_table(r, sizes[seed % len(sizes)])
     t = t.append_column(ROW, pa.array(range(len(t)), pa.int32()))
@@ -675,7 +683,11 @@ def on_one_table(seed, start, sizes, write, queries=1000):
     counts, failures = Counter(), []
     for i in range(queries):
         what, is_sort, text = write(r, i)
-        mine = session.run(text, r.choice([1, 7, 64, 8192]))
+        # Each thread needs some memory
+        threads = r.choice([1, 2, 3, 8]) if limits else None
+        mine = session.run(text, r.choice(batches), limit=r.choice(limits) * threads if limits else 0, threads=threads)
+        if session.spilled():
+            what += " on disk"
         try:
             expected = connection.sql(text).to_arrow_table()
             expected = list(zip(*[c.to_pylist() for c in expected.columns]))
@@ -713,6 +725,14 @@ def order_run(seed):
         return ("sorted", True, order_text(r)) if i % 3 > 0 else ("sets", False, sets_text(r))
 
     return on_one_table(seed, 3000, [0, 20, 150, 1000, 150, 1000], write)
+
+
+def spill_run(seed):
+    """Queries whose rows do not fit into memory"""
+    counts, failures = on_one_table(seed, 14000, [20000], lambda r, i: ("sorted", True, order_text(r)), 60, (64, 512), (3 << 19, 2 << 20))
+    if not any("on disk" in c for c in counts):
+        failures.append(("nothing went to disk", dict(counts)))
+    return counts, failures
 
 
 # Random subqueries
@@ -1285,7 +1305,7 @@ SEED = int(os.environ.get("SEED", 0))
 
 
 def main():
-    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2", "selects", "subqueries", "windows", "regex", "optimizer", "threads"]
+    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2", "selects", "subqueries", "windows", "regex", "optimizer", "threads", "spill"]
     failed = check_values() if "values" in parts else 0
     with Pool() as pool:
         for name in parts:
@@ -1294,7 +1314,7 @@ def main():
             if name in SUITES:
                 results = pool.imap_unordered(logic_file, corpus(name))
             else:
-                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "windows": windows_run, "regex": regex_run, "optimizer": optimizer_run, "threads": threads_run}[name], range(SEED, SEED + 12))
+                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "windows": windows_run, "regex": regex_run, "optimizer": optimizer_run, "threads": threads_run, "spill": spill_run}[name], range(SEED, SEED + 12))
             counts, shown = Counter(), 0
             for count, failures in results:
                 counts += count

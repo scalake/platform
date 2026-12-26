@@ -192,7 +192,7 @@ pub const Group = struct {
     fn collect(op: *Group) Error!void {
         while (try op.input.?.next()) |chunk| {
             try op.base.ctx.check();
-            _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+            _ = op.base.arena.reset(op.base.ctx.retained());
             if (chunk.length > 0) try op.add(chunk);
         }
     }
@@ -225,7 +225,7 @@ pub const Group = struct {
     /// Adds these groups of another one for the same node
     fn merge(op: *Group, other: *const Group, from: []const u32) Error!void {
         const ctx = op.base.ctx;
-        _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+        _ = op.base.arena.reset(op.base.ctx.retained());
         const arena = op.base.arena.allocator();
         const into = try arena.alloc(u32, from.len);
         if (op.isTotal()) {
@@ -621,7 +621,7 @@ pub const Distinct = struct {
     pub fn next(op: *Distinct) Error!?Chunk {
         while (try op.input.next()) |chunk| {
             try op.base.ctx.check();
-            _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+            _ = op.base.arena.reset(op.base.ctx.retained());
             const arena = op.base.arena.allocator();
             var ev = op.base.evaluator();
             var input = try op.base.input(op.input.ids, chunk);

@@ -16,6 +16,7 @@ const rewrite = @import("rewrite.zig");
 const aggregates = @import("aggregates.zig");
 const sets = @import("sets.zig");
 const shared = @import("shared.zig");
+const spills = @import("spill.zig");
 const sort = @import("sort.zig");
 const unnest = @import("unnest.zig");
 const window = @import("window.zig");
@@ -50,12 +51,16 @@ pub const Context = struct {
     memory_used: std.atomic.Value(usize) = .init(0),
     /// Whether the limit was the reason for `error.OutOfMemory`
     over_limit: std.atomic.Value(bool) = .init(false),
+    /// Where rows go that do not fit. Without it the query ends at the limit.
+    spill: ?*spills.Spill = null,
     /// How many threads the query may use. More than one need `io`.
     threads: usize = 1,
     io: ?std.Io = null,
     // The context of one thread of a crew:
     /// The memory is counted by the context of the query
     is_part: bool = false,
+    /// The context of the query
+    whole: ?*const Context = null,
     /// Set when the others have no use for its rows
     stop: ?*const Stop = null,
     /// `rows_read` of the query
@@ -113,6 +118,20 @@ pub const Context = struct {
         const ctx: *Context = @ptrCast(@alignCast(context));
         ctx.blocks.allocator().rawFree(memory, alignment, ra);
         ctx.give(memory.len);
+    }
+
+    /// What a thread may keep of the memory for one chunk, for the next
+    pub fn retained(ctx: *const Context) std.heap.ArenaAllocator.ResetMode {
+        return .{ .retain_with_limit = @min(16 << 20, (ctx.whole orelse ctx).memory_limit / 64) };
+    }
+
+    /// Whether an operator that holds this many bytes should write them to disk.
+    /// Half of the limit stays free for what others need, and for sorting. Few
+    /// bytes are not worth it.
+    pub fn isCrowded(ctx: *const Context, held: usize) bool {
+        if (ctx.spill == null) return false;
+        const all = ctx.whole orelse ctx;
+        return all.memory_used.load(.monotonic) > all.memory_limit / 2 and held > all.memory_limit / 64;
     }
 
     /// Says why there is no memory, if it was the limit
@@ -239,7 +258,7 @@ pub const Operator = struct {
                 fn f(context: *anyopaque) Error!?Chunk {
                     const op: *T = @ptrCast(@alignCast(context));
                     try op.base.ctx.check();
-                    _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+                    _ = op.base.arena.reset(op.base.ctx.retained());
                     return op.next();
                 }
             }.f,
@@ -1365,4 +1384,63 @@ test "threads give the rows of one thread, and give everything back" {
         defer for (&answers) |*answer| answer.deinit(std.testing.allocator);
         try std.testing.expectEqualSlices(i64, answers[0].items, answers[1].items);
     }
+}
+
+test "a sort that does not fit goes to disk, in the same order" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/spill", .{tmp.sub_path});
+    defer gpa.free(path);
+    const cases = [_][]const u8{
+        // Equal ones keep their order
+        "select range from range(8000) order by range % 10",
+        "select range from range(8000) order by (range * 7919 % 8000) || ' and more than twelve' desc",
+        "select range from range(8000) order by range * 7919 % 1000, range desc limit 3000",
+        "select cast(l[1] as bigint) from (select range as r, [range, 1] as l from range(8000)) order by r * 7919 % 8000",
+    };
+    for (cases) |text| {
+        var answers: [3]std.ArrayList(i64) = undefined;
+        // With the last, too many runs to merge at once
+        for (&answers, [_]usize{ std.math.maxInt(usize), 512 << 10, 160 << 10 }) |*answer, limit| {
+            var ctx: Context = .init(gpa);
+            defer ctx.deinit();
+            ctx.batch_rows = 32;
+            ctx.memory_limit = limit;
+            var spill: spills.Spill = .{ .io = std.testing.io, .path = path };
+            ctx.spill = &spill;
+            errdefer std.debug.print("{s} with {d}: {s}\n", .{ text, limit, if (ctx.fault) |f| f.message else "" });
+            var numbers: Numbers = .{ .batches = 0, .size = 0, .arena = .init(gpa) };
+            answer.* = try runTest(&numbers, &ctx, text);
+            try std.testing.expectEqual(limit < 1 << 40, spill.written.load(.monotonic) > 0);
+            try std.testing.expectEqual(0, spill.used.load(.monotonic));
+            try std.testing.expectEqual(0, ctx.memory_used.load(.monotonic));
+        }
+        defer for (&answers) |*answer| answer.deinit(gpa);
+        try std.testing.expectEqualSlices(i64, answers[0].items, answers[1].items);
+        try std.testing.expectEqualSlices(i64, answers[0].items, answers[2].items);
+    }
+    // Each read and write fails once
+    var at: usize = 0;
+    while (true) : (at += 1) {
+        var ctx: Context = .init(gpa);
+        defer ctx.deinit();
+        ctx.batch_rows = 256;
+        ctx.memory_limit = 256 << 10;
+        var spill: spills.Spill = .{ .io = std.testing.io, .path = path, .fail_at = at };
+        ctx.spill = &spill;
+        var numbers: Numbers = .{ .batches = 0, .size = 0, .arena = .init(gpa) };
+        const result = runTest(&numbers, &ctx, cases[0]);
+        try std.testing.expectEqual(0, spill.used.load(.monotonic));
+        try std.testing.expectEqual(0, ctx.memory_used.load(.monotonic));
+        if (result) |found| {
+            var rows = found;
+            rows.deinit(gpa);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.Failed, err);
+            try std.testing.expect(std.mem.endsWith(u8, ctx.fault.?.message, "the disk failed"));
+        }
+    }
+    try std.testing.expect(at > 50);
 }

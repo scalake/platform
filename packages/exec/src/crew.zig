@@ -45,6 +45,8 @@ pub const Crew = struct {
             crew.all.appendAssumeCapacity(c);
             c.* = .init(ctx.allocator());
             c.is_part = true;
+            c.whole = ctx.whole orelse ctx;
+            c.spill = ctx.spill;
             c.zone = ctx.zone;
             c.now = ctx.now;
             c.io = ctx.io;
@@ -189,6 +191,8 @@ pub const Gather = struct {
         items: [room]Item = undefined,
         first: usize = 0,
         count: usize = 0,
+        /// The memory of the items
+        bytes: usize = 0,
         done: bool = false,
         err: ?Error = null,
         /// Of the reader alone: the next chunk
@@ -207,25 +211,30 @@ pub const Gather = struct {
                 if (q.done) return null;
                 q.came.waitUncancelable(io, &q.mutex);
             }
-            defer {
-                q.first = (q.first + 1) % room;
-                q.count -= 1;
-                // The thread sleeps until there is enough to do
-                if (q.count == room / 2) q.taken.signal(io);
-            }
-            return q.items[q.first];
+            const item = q.items[q.first];
+            q.first = (q.first + 1) % room;
+            q.count -= 1;
+            q.bytes -= item.arena.queryCapacity();
+            // The thread sleeps until there is enough to do. If its chunks are
+            // large, that may be one.
+            if (q.count == room / 2 or q.count == 0) q.taken.signal(io);
+            return item;
         }
 
-        fn put(q: *Queue, io: Io, ctx: *const Context, item: Item) error{Canceled}!void {
+        /// `most`: bytes that may wait
+        fn put(q: *Queue, io: Io, ctx: *const Context, item: Item, most: usize) error{Canceled}!void {
             q.mutex.lockUncancelable(io);
             defer q.mutex.unlock(io);
-            while (q.count == room) {
+            const bytes = item.arena.queryCapacity();
+            // One always has room, or nothing would go on
+            while (q.count == room or (q.count > 0 and q.bytes + bytes > most)) {
                 // First, as `close` signals only once after it has set the flag
                 try ctx.check();
                 q.taken.waitUncancelable(io, &q.mutex);
             }
             q.items[(q.first + q.count) % room] = item;
             q.count += 1;
+            q.bytes += bytes;
             if (q.count == 1) q.came.signal(io);
         }
 
@@ -324,13 +333,15 @@ pub const Gather = struct {
 
     fn fill(op: *Gather, i: usize) Error!void {
         const ctx = op.pipe.contexts[i];
+        // All that waits together takes an eighth of the memory at most
+        const most = ctx.whole.?.memory_limit / 8 / op.queues.len;
         while (try op.pipe.operators[i].next()) |chunk| {
             if (chunk.length == 0) continue;
             // The operator uses its memory again
             var item: Item = .{ .arena = .init(ctx.allocator()), .chunk = undefined };
             errdefer item.arena.deinit();
             item.chunk = try copied(ctx, item.arena.allocator(), chunk);
-            try op.queues[i].put(op.base.ctx.io.?, ctx, item);
+            try op.queues[i].put(op.base.ctx.io.?, ctx, item, most);
         }
     }
 };

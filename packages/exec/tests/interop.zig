@@ -16,6 +16,8 @@ const Session = struct {
     tables: std.StringHashMapUnmanaged(*columnar.Batch) = .empty,
     zone: types.Zone,
     threaded: std.Io.Threaded,
+    /// What the last query wrote to disk
+    spilled: u64 = 0,
     /// Of the last query
     arena: std.heap.ArenaAllocator = .init(gpa),
 };
@@ -35,8 +37,9 @@ export fn load(s: *Session, name: [*:0]const u8, schema: *c.ArrowSchema, array: 
     return true;
 }
 
-/// Null, or why there is no result. The text lives until the next call.
-export fn run(s: *Session, source: [*:0]const u8, batch_rows: usize, optimize: bool, threads: usize, schema: *c.ArrowSchema, array: *c.ArrowArray) ?[*:0]const u8 {
+/// Null, or why there is no result. The text lives until the next call. A limit
+/// of 0 is none; what does not fit goes to files in `folder`.
+export fn run(s: *Session, source: [*:0]const u8, batch_rows: usize, optimize: bool, threads: usize, limit: usize, folder: [*:0]const u8, schema: *c.ArrowSchema, array: *c.ArrowArray) ?[*:0]const u8 {
     _ = s.arena.reset(.retain_capacity);
     const arena = s.arena.allocator();
     var ctx: exec.Context = .init(gpa);
@@ -46,6 +49,12 @@ export fn run(s: *Session, source: [*:0]const u8, batch_rows: usize, optimize: b
     ctx.optimize = optimize;
     ctx.threads = threads;
     ctx.io = s.threaded.io();
+    var spill: exec.Spill = .{ .io = s.threaded.io(), .path = std.mem.span(folder) };
+    if (limit > 0) {
+        ctx.memory_limit = limit;
+        ctx.spill = &spill;
+    }
+    defer s.spilled = spill.written.load(.monotonic);
     runInner(s, arena, &ctx, std.mem.span(source), schema, array) catch |err| {
         const why = if (err == error.Failed or err == error.Refused) ctx.fault.?.message else @errorName(err);
         if (err == error.Failed and std.mem.endsWith(u8, why, "is not supported yet")) return "not yet";
@@ -58,7 +67,13 @@ export fn run(s: *Session, source: [*:0]const u8, batch_rows: usize, optimize: b
     };
     // All has been given back
     std.debug.assert(ctx.memory_used.load(.monotonic) == 0);
+    std.debug.assert(spill.used.load(.monotonic) == 0);
     return null;
+}
+
+/// Bytes that the last query wrote to disk
+export fn spilled(s: *const Session) u64 {
+    return s.spilled;
 }
 
 const Catalog = struct {
