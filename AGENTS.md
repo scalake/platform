@@ -25,7 +25,8 @@ moon run :interop      # compare with other implementations, needs uv
 moon run :build        # build every project
 ```
 
-Run `moon run :check :test :build` before a commit.
+Run `moon run :check :test :build` before a commit. A push runs the same in CI. The
+interop comparisons run there only when started: `gh workflow run interop.yml`.
 
 ## Reference data
 
