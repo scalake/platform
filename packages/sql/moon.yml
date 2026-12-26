@@ -1,0 +1,21 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: zig
+layer: library
+tags: [zig]
+
+project:
+  title: Scalake SQL
+  description: Lexer, parser and printer for SQL.
+
+tasks:
+  # DuckDB and sqlglot are test tools and never ship.
+  interop:
+    description: Compare our reading of TPC-H, TPC-DS and random statements with DuckDB and sqlglot. Needs uv
+    script: >-
+      zig build interop fuzz-install &&
+      uv run --no-project --with duckdb==2.0.1 --with sqlglot==30.41.0 python tests/interop.py
+    toolchains: system
+    inputs:
+      - group://zig
+      - /.prototools

@@ -36,5 +36,5 @@ jobs:
         with:
           path: ~/.cache/scalake
           key: test-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/storage/tests/interop.py', 'packages/parquet/tests/interop.py', 'packages/textfile/tests/interop.py', 'packages/markdown/tests/interop.py') }}
-      # Against DuckDB, pyarrow, zoneinfo, botocore and MinIO
+      # Against DuckDB, pyarrow, zoneinfo, botocore, MinIO and others
       - run: moon run :interop

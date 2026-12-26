@@ -18,6 +18,7 @@ SDK.
 | `packages/compress` | Snappy, LZ4, gzip and Zstandard |
 | `packages/parquet` | Reads and writes Parquet files |
 | `packages/textfile` | Reads and writes CSV and JSON files |
+| `packages/sql` | Reads and writes SQL, and points at the mistakes in it |
 | `packages/markdown` | Reads Markdown files as a table, with their front matter |
 | `packages/storage` | One interface over object storage: local files and S3 |
 | `packages/types` | SQL types, casts, and a time zone database that is part of the binary |
