@@ -1,55 +1,103 @@
-# Scalake
+<h1 align="center">Scalake</h1>
 
-An open source alternative to Databricks: a lakehouse you run yourself, on open
-formats, in storage you own.
+<p align="center">
+<b>The lakehouse you run yourself.</b>
+</p>
 
-Scalake is at the start. The engine is not written yet; this repository holds
-the workspace, a `scalake` binary that reports its version, and the website. The platform will be written in
-[Zig](https://ziglang.org/) and its web interface in [Svelte](https://svelte.dev/). Python support will come as an
-SDK.
+<p align="center">
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-blue.svg" /></a>
+  <a href="https://ziglang.org/download/"><img alt="Zig 0.16.0" src="https://img.shields.io/badge/zig-0.16.0-f7a41d.svg" /></a>
+  <a href="https://github.com/scalake/platform/actions/workflows/ci.yml"><img alt="Tests" src="https://img.shields.io/github/actions/workflow/status/scalake/platform/ci.yml?branch=main&label=tests" /></a>
+</p>
 
-## Layout
+<p align="center">
+  <a href="https://scalake.github.io/platform/">Website</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#build-from-source">Build from source</a> ·
+  <a href="#license">License</a>
+</p>
 
-| Path | What it is |
-| :-- | :-- |
-| `apps/site` | The website, a static SvelteKit build |
-| `apps/scalake` | The `scalake` binary |
-| `packages/core` | The Zig library the binary is built from |
-| `packages/compress` | Snappy, LZ4, gzip and Zstandard |
-| `packages/parquet` | Reads and writes Parquet files |
-| `packages/textfile` | Reads and writes CSV and JSON files |
-| `packages/sql` | Reads and writes SQL, and points at the mistakes in it |
-| `packages/markdown` | Reads Markdown files as a table, with their front matter |
-| `packages/storage` | One interface over object storage: local files and S3 |
-| `packages/types` | SQL types, casts, and a time zone database that is part of the binary |
-| `packages/columnar` | Columns in memory, in the [Arrow](https://arrow.apache.org/) layout |
-| `.moon` | [moon](https://moonrepo.dev/) workspace configuration |
-| `.specify` | [Spec Kit](https://github.com/github/spec-kit) templates and the project constitution |
+```console
+$ scalake version
+scalake 0.0.1
+commit  d6f7d08
+zig     0.16.0
+target  x86_64-linux
+```
 
-## Development
+Scalake is an open source alternative to Databricks. It is at the start: it
+cannot run a query yet, and there is no release.
+
+## Features
+
+These parts work today, as Zig libraries:
+
+- Read and write Parquet, CSV and JSON files.
+- Read a folder of Markdown files as a table, with their front matter as columns.
+- Keep files on a local disk or in S3 storage, tested with MinIO.
+- Parse SQL, and point at the mistakes in it.
+- Hand data to other tools in the [Arrow](https://arrow.apache.org/) layout.
+
+## Architecture
+
+This is a prototype of the design. Solid boxes are built, dashed boxes are planned.
+
+```mermaid
+flowchart TB
+    subgraph clients["Clients"]
+        direction LR
+        console["Web console"] ~~~ shell["SQL shell"] ~~~ sdk["Python SDK"] ~~~ bi["BI tools"]
+    end
+    subgraph server["Server"]
+        direction LR
+        api["HTTP, Postgres,<br/>Flight SQL"] ~~~ catalog["Catalog and<br/>permissions"] ~~~ jobs["Pipelines"]
+    end
+    subgraph engine["SQL engine"]
+        direction LR
+        parser["Parser"] --> planner["Planner"] --> executor["Execution"]
+    end
+    subgraph lake["Tables and files"]
+        direction LR
+        tables["Iceberg,<br/>Delta Lake"] --> files["Parquet, CSV,<br/>JSON, Markdown"] --> columns["Columns in memory,<br/>Arrow layout"]
+    end
+    subgraph storage["Storage you own"]
+        direction LR
+        disk[("Local disk")] ~~~ s3[("S3")]
+    end
+
+    clients --> server --> engine --> lake --> storage
+
+    classDef planned stroke-dasharray: 5 5
+    class console,shell,sdk,bi,api,catalog,jobs,planner,executor,tables planned
+```
+
+The server, the engine and the tables layer are one binary, written in Zig.
+The web console is written in Svelte. Python code runs in your own process
+through the SDK, never inside the platform.
+
+## Build from source
 
 You need [moon](https://moonrepo.dev/docs/install), [Bun](https://bun.sh/) and
 [Zig](https://ziglang.org/download/) 0.16.0. `.prototools` pins the versions.
 
 ```sh
+git clone https://github.com/scalake/platform.git
+cd platform
 bun install
-moon run :check        # check formatting and types in every project
-moon run :test         # run the tests
-moon run :interop      # compare with DuckDB, pyarrow, zoneinfo and MinIO, needs uv and Go
-moon run :build        # build every project
+moon run scalake:build
 apps/scalake/zig-out/bin/scalake version
-moon run site:dev      # the website on http://localhost:5173
 ```
 
-## Publishing the website
-
-A push to `main` that changes the site publishes it to
-[GitHub Pages](https://scalake.github.io/platform/).
-
-`moon run site:deploy` publishes it to Cloudflare Workers on `scalake.com` and
-`www.scalake.com`. It needs `bunx wrangler login` with access to the
-`scalake.com` zone and permission to edit DNS.
+| Task | Description |
+| :-- | :-- |
+| `moon run :check` | Check formatting and types |
+| `moon run :test` | Run the tests |
+| `moon run :interop` | Compare with DuckDB, pyarrow, MinIO and others. Needs uv and Go |
+| `moon run :build` | Build every project |
+| `moon run site:dev` | Serve the website on `localhost:5173` |
+| `moon run site:deploy` | Publish the website to `scalake.com`. Needs `bunx wrangler login` with access to that zone and its DNS |
 
 ## License
 
-[Apache License 2.0](LICENSE)
+[Apache-2.0](LICENSE). Contributions submitted for inclusion in Scalake are licensed as Apache-2.0, with no additional terms.
