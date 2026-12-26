@@ -191,6 +191,11 @@ pub const Stop = struct {
 pub const Pruned = struct {
     groups: std.atomic.Value(u64) = .init(0),
     groups_skipped: std.atomic.Value(u64) = .init(0),
+    /// Of groups with a page index that were not skipped
+    rows: std.atomic.Value(u64) = .init(0),
+    rows_skipped: std.atomic.Value(u64) = .init(0),
+    /// Fetched, without footers
+    bytes: std.atomic.Value(u64) = .init(0),
 };
 
 pub const Source = struct {

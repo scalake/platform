@@ -1,7 +1,7 @@
 """Runs queries on files and compares the rows with DuckDB's.
 
 Parts, all by default: random, prune, tpch, s3, cancel, groups, queries. random-1 and random-2 are the
-halves of random, for two machines."""
+halves of random, for two machines, as prune-1 and prune-2 are of prune."""
 
 import ctypes
 import json
@@ -66,9 +66,9 @@ class Session:
         lib.optimize(self.handle, ctypes.c_bool(on))
 
     def pruned(self):
-        groups, skipped = ctypes.c_uint64(), ctypes.c_uint64()
-        lib.pruned(self.handle, ctypes.byref(groups), ctypes.byref(skipped))
-        return groups.value, skipped.value
+        out = (ctypes.c_uint64 * 5)()
+        lib.pruned(self.handle, out)
+        return list(out)
 
     def cancel(self):
         lib.cancel(self.handle)
@@ -515,7 +515,11 @@ def scattered(rnd, rows):
         "ms": (pa.timestamp("ms"), moment), "us": (pa.timestamp("us"), moment), "ns": (pa.timestamp("ns"), moment),
         "tz": (pa.timestamp("us", "UTC"), moment), "b": (pa.bool_(), lambda n: n > 0),
     }
-    return pa.table({name: column(kind, make, nulls=rnd.random() < 0.7) for name, (kind, make) in makers.items()} | {"id": pa.array(range(rows), pa.int32())})
+    # Only read: their pages must stay beside those of the others
+    lists = [None if rnd.random() < 0.1 else [i] * rnd.choice([0, 1, 2, 30]) for i in range(rows)]
+    structs = [None if rnd.random() < 0.1 else {"a": i, "b": rnd.choice([None, f"text {i % 50}"])} for i in range(rows)]
+    more = {"id": pa.array(range(rows), pa.int32()), "l": pa.array(lists, pa.list_(pa.int64())), "st": pa.array(structs, pa.struct({"a": pa.int32(), "b": pa.string()}))}
+    return pa.table({name: column(kind, make, nulls=rnd.random() < 0.7) for name, (kind, make) in makers.items()} | more)
 
 
 def literal(name, value):
@@ -535,7 +539,7 @@ def pruning_condition(rnd, table, depth=0):
         return "(" + rnd.choice([" and ", " or "]).join(parts) + ")"
     if rnd.random() < 0.15:
         return f"not ({pruning_condition(rnd, table, depth + 1)})"
-    name = rnd.choice(table.column_names)
+    name = rnd.choice([n for n in table.column_names if n not in ("l", "st")])
     column = table[name]
     some = lambda: next((v for v in (column[rnd.randrange(len(column))].as_py() for _ in range(20)) if v is not None), None)
     kind = rnd.random()
@@ -564,29 +568,32 @@ def pruning(seed):
             table = scattered(rnd, rnd.randint(1, 3000))
             db.register("t", table)
             path = f"{folder}/{round}.parquet"
-            size = rnd.choice([20, 100, 700])
+            size = rnd.choice([20, 100, 700, 3000])
             if rnd.random() < 0.7:
-                pa.parquet.write_table(table, path, row_group_size=size, version=rnd.choice(["2.4", "2.6"]), write_page_index=rnd.random() < 0.5,
-                                       store_decimal_as_integer=rnd.random() < 0.5, write_statistics=rnd.random() < 0.9, coerce_timestamps=None)
+                pa.parquet.write_table(table, path, row_group_size=size, version=rnd.choice(["2.4", "2.6"]), write_page_index=rnd.random() < 0.8,
+                                       store_decimal_as_integer=rnd.random() < 0.5, write_statistics=rnd.random() < 0.9,
+                                       data_page_size=rnd.choice([50, 500, 1 << 20]), write_batch_size=rnd.choice([1, 7, 64, 1024]), data_page_version=rnd.choice(["1.0", "2.0"]),
+                                       use_dictionary=rnd.random() < 0.6, compression=rnd.choice(["none", "snappy", "zstd"]))
             else:
                 # Its own limit is 2,048 rows
                 db.sql(f"copy t to '{path}' (format parquet, row_group_size {size})")
             for _ in range(100):
                 condition = pruning_condition(rnd, table)
+                columns = ", ".join(["id", *rnd.sample(["l", "st", "s", "i64", "day", "b", "d30"], rnd.randint(0, 4))])
                 try:
-                    expected = sorted(db.sql(f"select id from t where {condition}").fetchall())
+                    expected = sorted(db.sql(f"select {columns} from t where {condition}").fetchall(), key=lambda r: r[0])
                 except duckdb.Error as e:
                     expected = str(e)
-                query = f"select id from read_parquet('{path}') where {condition}"
+                query = f"select {columns} from read_parquet('{path}') where {condition}"
                 found = []
                 for on in (True, False):
                     ours.optimize(on)
                     try:
-                        found.append(sorted(ours.rows(query)))
+                        found.append(sorted(ours.rows(query, rnd.choice([13, 300, 1000, 8192])), key=lambda r: r[0]))
                     except Failed as e:
                         found.append(str(e))
                     if on:
-                        groups, skipped = ours.pruned()
+                        groups, skipped, rows, rows_skipped, _ = ours.pruned()
                 if isinstance(expected, str) or isinstance(found[1], str):
                     counts["fails"] += 1
                     continue
@@ -596,6 +603,8 @@ def pruning(seed):
                 counts["the same"] += 1
                 counts["row groups"] += groups
                 counts["skipped"] += skipped
+                counts["rows with a page index"] += rows
+                counts["rows skipped by it"] += rows_skipped
                 counts["queries that skip"] += skipped > 0
             db.unregister("t")
     return counts
@@ -618,16 +627,16 @@ def planted_bound():
         assert ours.rows(query) == [(value,)]
 
 
-def prune_part():
+def prune_part(half):
     from multiprocessing import Pool
 
     planted_bound()
     first, counts = int(os.environ.get("SEED", "0")), Counter()
     with Pool(min(8, os.cpu_count())) as pool:
-        for c in pool.imap_unordered(pruning, range(first, first + 40)):
+        for c in pool.imap_unordered(pruning, [first + s for s in {None: range(40), 1: range(20), 2: range(20, 40)}[half]]):
             counts += c
     print("prune:", json.dumps(dict(counts)), flush=True)
-    assert counts["the same"] > 10000 and counts["skipped"] > counts["row groups"] / 5 and counts["fails"] < counts["the same"] / 20, counts
+    assert counts["the same"] > (10000 if half is None else 5000) and counts["skipped"] > counts["row groups"] / 5 and counts["rows skipped by it"] > counts["rows with a page index"] / 50 and counts["fails"] < counts["the same"] / 20, counts
 
 
 def random_part(half):
@@ -646,12 +655,13 @@ def random_part(half):
 
 def main():
     parts = sys.argv[1:] or ["random", "prune", "tpch", "s3", "cancel", "groups", "queries", "clickbench"]
-    assert set(parts) <= {"random", "prune", "random-1", "random-2", "tpch", "s3", "cancel", "groups", "queries", "clickbench"}, parts
+    assert set(parts) <= {"random", "prune", "prune-1", "prune-2", "random-1", "random-2", "tpch", "s3", "cancel", "groups", "queries", "clickbench"}, parts
     for name, half in {"random": None, "random-1": 1, "random-2": 2}.items():
         if name in parts:
             random_part(half)
-    if "prune" in parts:
-        prune_part()
+    for name, half in {"prune": None, "prune-1": 1, "prune-2": 2}.items():
+        if name in parts:
+            prune_part(half)
     if "groups" in parts:
         groups()
     if "clickbench" in parts:

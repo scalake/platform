@@ -96,10 +96,11 @@ export fn optimize(s: *Session, on: bool) void {
     s.optimize = on;
 }
 
-/// Row groups that the last query came to, and those of them it skipped
-export fn pruned(s: *Session, groups: *u64, skipped: *u64) void {
-    groups.* = s.pruned.groups.load(.monotonic);
-    skipped.* = s.pruned.groups_skipped.load(.monotonic);
+/// Row groups that the last query came to, and those of them it skipped,
+/// and rows and skipped rows of the others by their pages, and bytes fetched
+export fn pruned(s: *Session, out: *[5]u64) void {
+    const p = &s.pruned;
+    for (out, [_]*std.atomic.Value(u64){ &p.groups, &p.groups_skipped, &p.rows, &p.rows_skipped, &p.bytes }) |*n, from| n.* = from.load(.monotonic);
 }
 
 /// From any thread

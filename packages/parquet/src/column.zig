@@ -126,6 +126,11 @@ pub const Reader = struct {
     has_dictionary: bool = false,
     dictionary: Dictionary = .{},
     batch: u32 = 0,
+    /// Rows of each page, if only some pages are there
+    page_rows: ?[]const u64 = null,
+    /// Pages with data that were begun, and rows of the last
+    page: usize = 0,
+    page_started: u64 = 0,
     scratch: encodings.Scratch,
     last: encodings.Scratch,
 
@@ -191,6 +196,7 @@ pub const Reader = struct {
                 if (rep != 0) continue;
                 if (started == rows) break i;
                 started += 1;
+                self.page_started += 1;
             } else ahead.len;
             if (n > 0) {
                 if (started == 0) return error.Corrupt;
@@ -259,6 +265,11 @@ pub const Reader = struct {
 
     /// Goes to the next page with data. False at the end of the column.
     fn nextPage(self: *Reader) Error!bool {
+        if (self.page_rows) |rows| {
+            // The row numbers of the index must be those of the pages
+            if (self.page > 0 and self.leaf.max_rep > 0 and self.page_started != rows[self.page - 1]) return error.RowCountMismatch;
+            if (self.page == rows.len) return false;
+        }
         while (self.places_left > 0) {
             // The structs of a page header have no lists
             const header = try self.pages.read(std.testing.failing_allocator, format.PageHeader);
@@ -284,6 +295,11 @@ pub const Reader = struct {
         if (n > self.places_left) return error.Corrupt;
         self.places_left -= n;
         self.page_left = n;
+        if (self.page_rows) |rows| {
+            if (self.page == rows.len or (self.leaf.max_rep == 0 and n != rows[self.page])) return error.Corrupt;
+        }
+        self.page += 1;
+        self.page_started = 0;
         self.ahead_start = 0;
         self.ahead_end = 0;
     }

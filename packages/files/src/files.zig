@@ -317,8 +317,9 @@ const TableReader = struct {
                 if (p.reader == null) {
                     p.group = nextGroup(ctx, &p.file, p.columns, self.check, p.group);
                     if (p.group == p.file.row_groups.len) return null;
-                    p.reader = try p.file.rowGroup(self.gpa, p.group, .{ .columns = p.columns });
+                    p.reader = try openGroup(ctx, self.gpa, &p.file, p.columns, self.check, p.group);
                     p.group += 1;
+                    if (p.reader == null) continue;
                 }
                 if (try p.reader.?.next(max_rows)) |batch| return batch;
                 p.reader.?.deinit();
@@ -453,6 +454,47 @@ fn nextGroup(ctx: *exec.Context, file: *const parquet.File, columns: []const usi
         if (wanted) break;
     }
     return i;
+}
+
+/// The rows of a group that may be wanted. Null if the page index says that there
+/// are none.
+fn openGroup(ctx: *exec.Context, gpa: Allocator, file: *const parquet.File, columns: []const usize, check: ?exec.prune.Check, group: usize) parquet.Error!?parquet.RowGroup {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var options: parquet.File.Options = .{ .columns = columns };
+    var index: parquet.Index = undefined;
+    if (check) |c| if (try parquet.Index.open(arena, file, group, columns)) |found| {
+        index = found;
+        const Wanted = struct {
+            check: exec.prune.Check,
+
+            const Page = struct {
+                index: *const parquet.Index,
+                row: u64,
+                pub fn facts(p: @This(), column: usize) exec.prune.Facts {
+                    const f = p.index.facts(column, p.row);
+                    return .{ .rows = f.rows, .nulls = f.nulls, .bounds = f.bounds };
+                }
+            };
+            pub fn may(w: @This(), i: *const parquet.Index, row: u64) bool {
+                return exec.prune.mayBeTrue(w.check, Page{ .index = i, .row = row });
+            }
+        };
+        const rows = try index.select(arena, Wanted{ .check = c });
+        if (ctx.pruned) |p| {
+            _ = p.bytes.fetchAdd(index.bytes, .monotonic);
+            _ = p.rows.fetchAdd(index.rows, .monotonic);
+            var left = index.rows;
+            for (rows) |r| left -= r.to - r.from;
+            _ = p.rows_skipped.fetchAdd(left, .monotonic);
+        }
+        if (rows.len == 0) return null;
+        if (rows.len > 1 or rows[0].from > 0 or rows[0].to < index.rows) options.some = .{ .index = &index, .rows = rows };
+    };
+    const out = try file.rowGroup(gpa, group, options);
+    if (ctx.pruned) |p| _ = p.bytes.fetchAdd(out.bytes, .monotonic);
+    return out;
 }
 
 /// Where the columns at `positions` of the table are in a file
@@ -600,7 +642,11 @@ const PieceReader = struct {
             ctx.order = order;
             if (self.rows == null) {
                 try ctx.check();
-                self.rows = p.opened.file.rowGroup(self.gpa, p.group, .{ .columns = p.opened.columns }) catch |err| return unreadable(ctx, file, null, err);
+                self.rows = openGroup(ctx, self.gpa, &p.opened.file, p.opened.columns, self.pieces.check, p.group) catch |err| return unreadable(ctx, file, null, err);
+                if (self.rows == null) {
+                    self.done();
+                    continue;
+                }
             }
             self.batch = self.rows.?.next(max_rows) catch |err| return unreadable(ctx, file, self.rows.?.failed, err);
             if (self.batch) |batch| return .{ .columns = batch.columns, .length = batch.length, .order = order };

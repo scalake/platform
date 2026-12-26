@@ -105,7 +105,15 @@ pub const Reader = struct {
                 const n, const element = try r.listHeader();
                 // Grown step by step: the stated length may be a lie
                 var list: std.ArrayList(info.child) = .empty;
-                for (0..n) |_| try list.append(arena, try r.one(arena, info.child, element));
+                for (0..n) |_| try list.append(arena, if (info.child == bool) switch (element) {
+                    // Here the value is not in the type
+                    .true, .false => switch (try r.byte()) {
+                        1 => true,
+                        0, 2 => false,
+                        else => return error.Corrupt,
+                    },
+                    else => return error.Corrupt,
+                } else try r.one(arena, info.child, element));
                 return list.toOwnedSlice(arena);
             },
             else => comptime unreachable,

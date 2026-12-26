@@ -5,6 +5,8 @@ const types = @import("types");
 const bounds = @import("bounds.zig");
 const storage = @import("storage");
 const assemble = @import("assemble.zig");
+const Index = @import("index.zig").Index;
+const Range = @import("index.zig").Range;
 const column = @import("column.zig");
 const format = @import("format.zig");
 const schema = @import("schema.zig");
@@ -101,16 +103,23 @@ pub const File = struct {
     /// Lists and structs have none.
     pub fn facts(self: *const File, group: usize, index: usize) Facts {
         const g = self.row_groups[group];
-        var out: Facts = .{ .rows = @intCast(g.num_rows) };
+        const rows: u64 = @intCast(g.num_rows);
+        const from = self.columns[index];
+        if (from.leaf_count != 1) return .{ .rows = rows };
+        const meta = g.columns[from.first_leaf].meta_data orelse return .{ .rows = rows };
+        if (from.leaves.len != 1 or meta.type != from.leaves[0].physical) return .{ .rows = rows };
+        return self.factsOf(index, rows, meta.statistics orelse return .{ .rows = rows });
+    }
+
+    /// The same for some of the rows, for which the file says this
+    pub fn factsOf(self: *const File, index: usize, rows: u64, s: format.Statistics) Facts {
+        var out: Facts = .{ .rows = rows };
         const from = self.columns[index];
         const node = from.node catch return out;
         if (from.leaves.len != 1) return out;
         const leaf = from.leaves[0];
         if (leaf.max_rep > 0 or leaf.max_def > 1 or !node.type.eql(leaf.type)) return out;
-        const meta = g.columns[from.first_leaf].meta_data orelse return out;
-        if (meta.type != leaf.physical) return out;
-        const s = meta.statistics orelse return out;
-        if (s.null_count) |n| if (n >= 0 and n <= g.num_rows) {
+        if (s.null_count) |n| if (n >= 0 and n <= rows) {
             out.nulls = @intCast(n);
         };
         if (!self.ordered[from.first_leaf]) return out;
@@ -133,6 +142,9 @@ pub const File = struct {
         /// Columns of the file, by position
         columns: []const usize,
         verify_checksums: bool = true,
+        /// Only these rows, with the pages that have them. The index is of the
+        /// same columns.
+        some: ?struct { index: *const Index, rows: []const Range } = null,
     };
 
     /// Fetches the chosen columns of a row group. The file must outlive the
@@ -159,13 +171,19 @@ pub const File = struct {
             const from = &self.columns[c];
             _ = try from.node;
             p.* = .{ .from = from, .leaves = try gpa.alloc(Picked.Leaf, from.leaf_count) };
+            const nth = count;
             count += 1;
             const leaves = p.leaves;
             p.leaves.len = 0;
             // The slice grows with what is ready, so that an error frees just that
-            for (from.leaves, leaves, group.columns[from.first_leaf..][0..from.leaf_count]) |leaf, *ready, chunk| {
+            for (from.leaves, leaves, group.columns[from.first_leaf..][0..from.leaf_count], 0..) |leaf, *ready, chunk, l| {
                 const meta, const offset, const size = try self.locate(chunk);
                 if (meta.type != leaf.physical) return error.Corrupt;
+                if (options.some) |some| {
+                    ready.* = try pickPages(gpa, context, leaf, meta, offset, some.index, some.index.columns[nth][l], some.rows, &ranges, options.verify_checksums);
+                    p.leaves.len += 1;
+                    continue;
+                }
                 const bytes = try gpa.alloc(u8, size);
                 errdefer gpa.free(bytes);
                 try ranges.append(gpa, .{ .offset = offset, .buffer = bytes });
@@ -177,11 +195,62 @@ pub const File = struct {
                 p.leaves.len += 1;
             }
         }
+        const wanted = try gpa.dupe(Range, if (options.some) |some| some.rows else &.{.{ .from = 0, .to = rows }});
+        errdefer gpa.free(wanted);
+        var bytes: u64 = 0;
+        for (ranges.items) |r| bytes += r.buffer.len;
         try self.object.read(ranges.items);
-        return .{ .gpa = gpa, .context = context, .columns = picked, .rows_left = rows };
+        return .{ .gpa = gpa, .context = context, .columns = picked, .wanted = wanted, .is_whole = options.some == null, .bytes = bytes };
     }
 
-    fn locate(self: *const File, chunk: format.ColumnChunk) Error!struct { format.ColumnMetaData, u64, usize } {
+    /// The dictionary, and the pages that have one of the rows, one after the
+    /// other
+    fn pickPages(gpa: Allocator, context: *compress.Context, leaf: schema.Leaf, meta: format.ColumnMetaData, start: u64, index: *const Index, pages: []const format.PageLocation, wanted: []const Range, ranges: *std.ArrayList(storage.Range), verify: bool) Error!Picked.Leaf {
+        const before: usize = if (pages.len == 0) 0 else @intCast(@as(u64, @intCast(pages[0].offset)) - start);
+        var chosen: std.ArrayList(usize) = .empty;
+        defer chosen.deinit(gpa);
+        var size = before;
+        var r: usize = 0;
+        for (pages, 0..) |page, i| {
+            const has = index.rowsOf(pages, i);
+            while (r < wanted.len and wanted[r].to <= has.from) r += 1;
+            if (r == wanted.len) break;
+            if (wanted[r].from >= has.to) continue;
+            try chosen.append(gpa, i);
+            size += @intCast(page.compressed_page_size);
+        }
+        const bytes = try gpa.alloc(u8, size);
+        errdefer gpa.free(bytes);
+        const page_rows = try gpa.alloc(u64, chosen.items.len);
+        errdefer gpa.free(page_rows);
+        // Rows of those pages that come before each range and after the one before it
+        const skips = try gpa.alloc(u64, wanted.len);
+        errdefer gpa.free(skips);
+        @memset(skips, 0);
+
+        if (before > 0) try ranges.append(gpa, .{ .offset = start, .buffer = bytes[0..before] });
+        var at = before;
+        for (chosen.items, page_rows) |i, *n| {
+            const length: usize = @intCast(pages[i].compressed_page_size);
+            try ranges.append(gpa, .{ .offset = @intCast(pages[i].offset), .buffer = bytes[at..][0..length] });
+            at += length;
+            const has = index.rowsOf(pages, i);
+            n.* = has.to - has.from;
+            var done: u64 = 0;
+            for (wanted, skips) |w, *skip| {
+                const from = @max(has.from, done);
+                const to = @min(has.to, w.from);
+                if (to > from) skip.* += to - from;
+                done = w.to;
+                if (done >= has.to) break;
+            }
+        }
+        var reader: column.Reader = try .init(gpa, context, leaf, meta, bytes, verify);
+        reader.page_rows = page_rows;
+        return .{ .chunk = bytes, .reader = reader, .output = .{ .gpa = gpa, .arena = gpa }, .page_rows = page_rows, .skips = skips };
+    }
+
+    pub fn locate(self: *const File, chunk: format.ColumnChunk) Error!struct { format.ColumnMetaData, u64, usize } {
         if (chunk.crypto_metadata != null) return error.Encrypted;
         if (chunk.file_path != null) return error.UnsupportedExternalFile;
         const meta = chunk.meta_data orelse return error.Corrupt;
@@ -223,11 +292,17 @@ const Picked = struct {
         chunk: []u8,
         reader: column.Reader,
         output: column.Output,
+        // If only some pages were fetched:
+        page_rows: []const u64 = &.{},
+        /// Rows to leave out before each range
+        skips: []const u64 = &.{},
     };
 
     fn deinit(self: *Picked, gpa: Allocator) void {
         for (self.leaves) |*leaf| {
             gpa.free(leaf.chunk);
+            gpa.free(leaf.page_rows);
+            gpa.free(leaf.skips);
             leaf.reader.deinit();
             leaf.output.deinit();
         }
@@ -241,13 +316,21 @@ pub const RowGroup = struct {
     gpa: Allocator,
     context: *compress.Context,
     columns: []Picked,
-    rows_left: usize,
+    /// The ranges that are left
+    wanted: []Range,
+    /// The range that is read, and rows of it that were
+    range: usize = 0,
+    at: u64 = 0,
+    is_whole: bool,
+    /// That were fetched
+    bytes: u64,
     /// After an error of `next`: the column it is about
     failed: ?[]const u8 = null,
 
     pub fn deinit(self: *RowGroup) void {
         for (self.columns) |*p| p.deinit(self.gpa);
         self.gpa.free(self.columns);
+        self.gpa.free(self.wanted);
         self.context.deinit();
         self.gpa.destroy(self.context);
     }
@@ -256,8 +339,14 @@ pub const RowGroup = struct {
     /// releases the batch. After an error there is nothing more to read.
     pub fn next(self: *RowGroup, max_rows: usize) (Error || Batch.FinishError)!?*Batch {
         std.debug.assert(max_rows > 0);
-        if (self.rows_left == 0) return null;
-        const rows = @min(self.rows_left, max_rows);
+        while (self.range < self.wanted.len and self.at == self.wanted[self.range].to - self.wanted[self.range].from) {
+            self.range += 1;
+            self.at = 0;
+        }
+        if (self.range == self.wanted.len) return null;
+        const range = self.wanted[self.range];
+        const left: usize = @intCast(range.to - range.from - self.at);
+        const rows = @min(left, max_rows);
         const batch: *Batch = try .create(self.gpa);
         errdefer batch.release();
         const arena = batch.allocator();
@@ -265,13 +354,28 @@ pub const RowGroup = struct {
         const arrays = try arena.alloc(columnar.Array, self.columns.len);
         for (self.columns, fields, arrays) |*p, *field, *array| {
             errdefer self.failed = p.from.name;
-            array.* = try readColumn(self.gpa, arena, p, rows, rows == self.rows_left);
+            if (self.at == 0) for (p.leaves) |*leaf| if (leaf.skips.len > 0) try skipRows(self.gpa, leaf, leaf.skips[self.range], max_rows);
+            array.* = try readColumn(self.gpa, arena, p, rows, self.is_whole and rows == left);
             const node = &(p.from.node catch unreachable);
             field.* = .{ .name = p.from.name, .type = node.type, .nullable = node.nullable };
         }
         try batch.finish(fields, arrays, rows);
-        self.rows_left -= rows;
+        self.at += rows;
         return batch;
+    }
+
+    fn skipRows(gpa: Allocator, leaf: *Picked.Leaf, count: u64, max_rows: usize) Error!void {
+        if (count == 0) return;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var left = count;
+        while (left > 0) {
+            const n: usize = @intCast(@min(left, @max(max_rows, 1024)));
+            leaf.output.reset(arena.allocator());
+            try leaf.reader.read(n, &leaf.output);
+            _ = arena.reset(.retain_capacity);
+            left -= n;
+        }
     }
 
     fn readColumn(gpa: Allocator, arena: Allocator, p: *Picked, rows: usize, last: bool) Error!columnar.Array {
