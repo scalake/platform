@@ -1,0 +1,13 @@
+.{
+    .name = .markdown,
+    .version = "0.0.1",
+    .fingerprint = 0x96be88e342d8b718,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .types = .{ .path = "../types" },
+        .columnar = .{ .path = "../columnar" },
+        .storage = .{ .path = "../storage" },
+        .textfile = .{ .path = "../textfile" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

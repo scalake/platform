@@ -1,0 +1,34 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: zig
+layer: library
+tags: [zig]
+dependsOn: [types, columnar, storage, textfile]
+
+project:
+  title: Scalake Markdown
+  description: Reads Markdown files as a table.
+
+fileGroups:
+  dependencies:
+    - /packages/{types,columnar,storage,textfile}/src/**/*
+    - /packages/{types,columnar,storage,textfile}/build.zig
+    - /packages/{types,columnar,storage,textfile}/build.zig.zon
+
+tasks:
+  test:
+    inputs:
+      - group://dependencies
+
+  # Python, commonmark.js and the others are test tools and never ship.
+  interop:
+    description: Compare with the CommonMark examples, markdown-it-py, commonmark.js and ruamel.yaml, and scan 100,000 files. Needs uv
+    script: >-
+      zig build interop fuzz-install &&
+      uv run --no-project --with markdown-it-py==4.2.0 --with ruamel.yaml==0.19.1 python tests/interop.py
+    toolchains: [bun, system]
+    inputs:
+      - group://zig
+      - group://dependencies
+      - /.prototools
+      - /bun.lock

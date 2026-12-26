@@ -13,5 +13,8 @@
     "build": "moon run :build",
     "check": "moon run :check",
     "deploy": "moon run site:deploy"
+  },
+  "devDependencies": {
+    "commonmark": "0.31.2"
   }
 }

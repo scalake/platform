@@ -189,7 +189,8 @@ pub const Reader = struct {
     }
 };
 
-fn guessNode(arena: Allocator, guess: *infer.Guess, nodes: []const Node, at: usize, source: []const u8) Allocator.Error!void {
+/// Widens `guess` so that it holds the node at `at`.
+pub fn guessNode(arena: Allocator, guess: *infer.Guess, nodes: []const Node, at: usize, source: []const u8) Allocator.Error!void {
     const node = nodes[at];
     const s = source[node.start..node.end];
     switch (node.kind) {
@@ -244,15 +245,16 @@ fn checkNames(gpa: Allocator, t: DataType) error{ DuplicateName, OutOfMemory }!v
     }
 }
 
-const ConvertError = error{UnknownKey} || types.CastError;
+pub const ConvertError = error{UnknownKey} || types.CastError;
 
-const Converter = struct {
+/// Turns nodes into values of a type. The values may point into `source`.
+pub const Converter = struct {
     arena: Allocator,
     nodes: []const Node,
     source: []const u8,
     options: *const Options,
 
-    fn value(c: Converter, at: usize, t: DataType) ConvertError!Value {
+    pub fn value(c: Converter, at: usize, t: DataType) ConvertError!Value {
         const node = c.nodes[at];
         const raw = c.source[node.start..node.end];
         if (node.kind == .null) return .null;
