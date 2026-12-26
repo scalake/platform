@@ -188,7 +188,7 @@ pub fn columns(arena: Allocator, node: *const Node) Allocator.Error![]const Colu
 fn addColumns(arena: Allocator, node: *const Node, out: *std.ArrayList(Column)) Allocator.Error!void {
     switch (node.*) {
         .one => {},
-        inline .scan, .values, .cte, .set => |x| try out.appendSlice(arena, x.columns),
+        inline .scan, .values, .cte, .set, .recursive => |x| try out.appendSlice(arena, x.columns),
         inline .filter, .sort, .limit, .distinct, .with => |x| try addColumns(arena, x.input, out),
         .project => |p| for (p.items) |i| try out.append(arena, i.column),
         .aggregate => |a| {

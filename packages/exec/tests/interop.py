@@ -1,6 +1,7 @@
 """Compares values with DuckDB's, and with the answers of sqllogictest."""
 
 import ctypes
+import functools
 import hashlib
 import io
 import math
@@ -56,6 +57,7 @@ SUITES = {
     "joins-2": ["random/aggregates/"],
     "order-1": ["index/orderby/"],
     "order-2": ["index/orderby_nosort/"],
+    "selects": ["select1.test", "select2.test", "select3.test", "index/in/", "index/between/", "index/commute/", "index/random/"],
 }
 
 
@@ -80,6 +82,9 @@ def corpus(part):
 def shown(value, kind):
     if value is None:
         return "NULL"
+    if kind == "I" and isinstance(value, str):
+        # As in SQLite: the number that the text starts with
+        return str(int(re.match(r"\s*([+-]?\d+)?", value)[1] or 0))
     if kind == "I":
         return str(int(value))
     return f"{value:.3f}" if kind == "R" else str(value) or "(empty)"
@@ -98,6 +103,14 @@ def answer(columns, head, threshold):
     return values
 
 
+@functools.lru_cache(1)
+def empty_tables(tables):
+    db = duckdb.connect()
+    for name, *columns in tables:
+        db.execute(f"CREATE TABLE {name} ({', '.join(columns)})")
+    return db
+
+
 def other_rules(text, rows, result, session, judge):
     """The answers come from SQLite and others. Null, or why ours differs from them on purpose."""
     if isinstance(result, str) and result.endswith("is too large for INTEGER"):
@@ -114,7 +127,15 @@ def other_rules(text, rows, result, session, judge):
         except duckdb.BinderException as e:
             if "GROUP BY clause" in str(e):
                 return "a column outside of GROUP BY, which DuckDB refuses too"
-    if not isinstance(result, str) and "//" in text and ("AS REAL" in text or "AVG" in text):
+    if isinstance(result, str) and result.endswith("needs a number, but this is VARCHAR"):
+        db = empty_tables(tuple((name, *(f"{c} {k}" for c, k in columns)) for name, (columns, _) in rows.items()))
+        try:
+            db.execute(text)
+        except duckdb.BinderException as e:
+            if re.search(r"No function matches .*'[+-]\(VARCHAR", str(e)):
+                return "a sign before text, which DuckDB refuses too"
+    has_fractions = any(k == "DOUBLE" for columns, _ in rows.values() for _, k in columns)
+    if not isinstance(result, str) and "//" in text and ("AS REAL" in text or "AVG" in text or has_fractions):
         db = duckdb.connect()
         for name, (columns, values) in rows.items():
             db.execute(f"CREATE TABLE {name} ({', '.join(f'{c} {k}' for c, k in columns)})")
@@ -636,9 +657,9 @@ def sets_text(r):
     return text
 
 
-def order_run(seed):
-    r = random.Random(3000 + seed)
-    t = random_table(r, [0, 20, 150, 1000, 150, 1000][seed % 6])
+def on_one_table(seed, start, sizes, write, queries=1000):
+    r = random.Random(start + seed)
+    t = random_table(r, sizes[seed % len(sizes)])
     t = t.append_column(ROW, pa.array(range(len(t)), pa.int32()))
     kinds = ", ".join(f"{c} {k}" for c, k in {**COLUMNS, ROW: "INTEGER"}.items())
     connection = duckdb.connect()
@@ -649,9 +670,8 @@ def order_run(seed):
     connection.execute("INSERT INTO t SELECT * FROM rows")
     session = Session(f"CREATE TABLE t ({kinds});", {"t": t})
     counts, failures = Counter(), []
-    for i in range(QUERIES // 2):
-        is_sort = i % 3 > 0
-        text = order_text(r) if is_sort else sets_text(r)
+    for i in range(queries):
+        what, is_sort, text = write(r, i)
         mine = session.run(text, r.choice([1, 7, 64, 8192]))
         try:
             expected = connection.sql(text).to_arrow_table()
@@ -673,7 +693,6 @@ def order_run(seed):
                 failures.append((text, f"we: {mine if isinstance(mine, str) else 'rows'}, DuckDB: {expected if isinstance(expected, str) else 'rows'}"))
             continue
         found = list(zip(*[c.to_pylist() for c in mine.columns]))
-        what = "sorted" if is_sort else "sets"
         if not is_sort:
             found.sort(key=sort_key)
             expected.sort(key=sort_key)
@@ -684,6 +703,156 @@ def order_run(seed):
             bad = [(a, b) for a, b in zip(found, expected) if not all(map(near, a, b))]
             failures.append((text, f"{len(found)} rows, DuckDB has {len(expected)}: {bad[:1]}"))
     return counts, failures
+
+
+def order_run(seed):
+    def write(r, i):
+        return ("sorted", True, order_text(r)) if i % 3 > 0 else ("sets", False, sets_text(r))
+
+    return on_one_table(seed, 3000, [0, 20, 150, 1000, 150, 1000], write)
+
+
+# Random subqueries
+
+ALIKE = [["i8", "i32", "u8"], ["i8", "u8"], ["s", "s2"], ["d", "d2"], ["b", "b2"], ["d9", "i8"], ["f64", "i8"]]
+
+
+def tie(r, inner, outer):
+    """How rows of a subquery belong to a row around it"""
+    x, y = (r.choice(k) for k in [r.choice(ALIKE)] * 2)
+    a, b = f"{inner}.{x}", f"{r.choice(outer)}.{y}"
+    return r.choice([f"{a} = {b}"] * 5 + [f"{a} IS NOT DISTINCT FROM {b}", f"{a} < {b}", f"{a} <> {b}", f"{b} IS NULL", f"({a} = {b} OR {inner}.id = {r.choice(outer)}.id)", f"{inner}.i8 % 3 = {r.choice(outer)}.u8 % 3"])
+
+
+def rows_text(r, outer, depth, wanted):
+    """FROM ... WHERE ... of a subquery, and the name of its table"""
+    me = f"q{len(outer)}_{r.randrange(1000)}"
+    conditions = [tie(r, me, outer) for _ in range(r.choice([0, 1, 1, 1, 2]))]
+    if r.random() < 0.4:
+        conditions.append(r.choice([f"{me}.id % 3 = 0", f"{me}.i8 > 1", f"{me}.s IS NOT NULL", "false", f"{me}.id < 12"]))
+    if depth > 0 and r.random() < 0.35:
+        conditions.append(condition_text(r, [*outer, me], depth - 1))
+    source = f"t {me}"
+    if r.random() < 0.25:
+        other = me + "j"
+        kind = r.choice(["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "LEFT JOIN"])
+        source += f" {kind} t {other} ON {other}.{r.choice(['id', 'i8'])} = {me}.id"
+        if kind in ("JOIN", "LEFT JOIN") and r.random() < 0.4:
+            source += f" AND {tie(r, other, outer)}"
+    return f"FROM {source}" + (f" WHERE {' AND '.join(conditions)}" if conditions else ""), me
+
+
+def value_text(r, outer, depth):
+    text, me = rows_text(r, outer, depth, 1)
+    x = r.choice(["i8", "i32", "u8"])
+    return r.choice([
+        lambda: f"(SELECT {r.choice(['count(*)', f'count({me}.{x})', f'sum({me}.{x})', f'min({me}.{x})', f'max({me}.{x}) + 1', f'count(DISTINCT {me}.{x})', f'coalesce(sum({me}.{x}), -5)'])} {text})",
+        lambda: f"(SELECT {me}.{x} {text} ORDER BY {me}.id {r.choice(['', 'DESC'])}, {me}.{x} LIMIT 1{r.choice(['', ' OFFSET 1'])})",
+        lambda: f"(SELECT count(*) FROM (SELECT {me}.{x} {text} GROUP BY {me}.{x} HAVING count(*) > 1) g)",
+        lambda: f"(SELECT count(*) FROM (SELECT DISTINCT {me}.{x}, {me}.s {text}) g)",
+        lambda: f"(SELECT sum(n) FROM (SELECT row_number() OVER (PARTITION BY {me}.b ORDER BY {me}.{x}, {me}.id) AS n {text}) g WHERE n < 3)",
+        lambda: f"(SELECT {r.choice(outer)}.i8 + count(*) {text})",
+    ])()
+
+
+def condition_text(r, outer, depth):
+    kind = r.random()
+    if kind < 0.2:
+        return f"{r.choice(['', 'NOT '])}EXISTS (SELECT 1 {rows_text(r, outer, depth, 1)[0]})"
+    if kind < 0.35:
+        return f"{value_text(r, outer, depth)} {r.choice(['=', '<', '>', '<>'])} {r.choice(outer)}.{r.choice(['i8', 'u8', 'i32'])}"
+    alike = r.choice(ALIKE)
+    text, me = rows_text(r, outer, depth, 1)
+    query = f"SELECT {me}.{r.choice(alike)} {text}"
+    if r.random() < 0.2:
+        text, me = rows_text(r, outer, depth, 1)
+        query += f" {r.choice(['UNION', 'UNION ALL', 'INTERSECT', 'EXCEPT'])} SELECT {me}.{r.choice(alike)} {text}"
+    left = f"{r.choice(outer)}.{r.choice(alike)}"
+    if kind < 0.75:
+        return f"{left} {r.choice(['', '', 'NOT '])}IN ({query})"
+    return f"{left} {r.choice(['=', '<>', '<', '>', '<=', '>='])} {r.choice(['ANY', 'ALL'])} ({query})"
+
+
+def subquery_text(r, i):
+    shape = r.random()
+    if shape < 0.45:
+        c = condition_text(r, ["a"], 2)
+        c = r.choice([c, c, f"({c} OR a.i8 = 1)", f"a.i8 > 0 AND {c}", f"({c}) IS NULL", f"{c} AND {condition_text(r, ['a'], 1)}"])
+        return "conditions", False, f"SELECT a.id FROM t a WHERE {c}"
+    if shape < 0.8:
+        return "values", False, f"SELECT a.id, {r.choice([value_text, condition_text])(r, ['a'], 2)} AS x FROM t a"
+    if shape < 0.85:
+        return "values", False, f"SELECT a.i8, sum({value_text(r, ['a'], 1)}) AS x FROM t a GROUP BY a.i8"
+    if shape < 0.9:
+        return "values", False, f"SELECT a.id, o.id FROM t a LEFT JOIN t o ON a.i8 = o.id AND {condition_text(r, ['o'], 1)}"
+    if shape < 0.95:
+        return "WITH", False, f"WITH w AS (SELECT id, i8, u8, i32, s, s2, d, d2, b, b2, d9, f64 FROM t WHERE i8 > {r.randrange(4)}) SELECT a.id, {value_text(r, ['a'], 1).replace('FROM t ', 'FROM w ')} FROM w a WHERE {condition_text(r, ['a'], 1).replace('FROM t ', 'FROM w ')}"
+    step = r.choice(["n + 1", "n * 2", "(n * 7 + 1) % 50", "n + t.id + 1"])
+    source = "w JOIN t ON t.id = n % 20" if "t.id" in step else "w"
+    all_ = r.choice(["", " ALL"])
+    return "WITH", False, f"WITH RECURSIVE w(n) AS (SELECT id + 1 FROM t WHERE id < {r.randrange(1, 9)} UNION{all_} SELECT {step} FROM {source} WHERE n < {r.randrange(2, 60)}{' AND n < (n * 7 + 1) % 50' if '%' in step and all_ else ''}) SELECT n, count(*) FROM w GROUP BY n"
+
+
+# Random windows
+
+
+def window_text(r, i):
+    def over():
+        partition = r.choice(["", "", "PARTITION BY i8 % 3 ", "PARTITION BY b ", "PARTITION BY s, b2 ", "PARTITION BY f64 "])
+        key = r.choice(["i8", "i32", "d9", "f64", "d", "ts", "u8", "s", "b"])
+        order = f"{key}{r.choice(['', ' DESC'])}{r.choice(['', ' NULLS FIRST'])}"
+        unit = r.choice(["ROWS", "ROWS", "RANGE", "GROUPS"])
+        # Which rows are near is only certain if none are equal.
+        whole = unit == "ROWS" or r.random() < 0.5
+        distance = lambda: str(r.choice([0, 1, 2, 5, 300]))
+        if unit == "RANGE":
+            if key in ("s", "b") or (whole and r.random() < 0.9):
+                distance = None
+            elif key in ("d", "ts"):
+                distance = lambda: f"INTERVAL {r.choice([1, 40, 900])} {r.choice(['DAY', 'MONTH'])}"
+            elif key in ("d9", "f64"):
+                distance = lambda: r.choice(["0.5", "10", "100.25"])
+            else:
+                distance = lambda: str(r.choice([0, 1, 3, 1000]))
+        if whole and not (unit == "RANGE" and distance):
+            order += ", id"
+        else:
+            whole = False
+        points = ["UNBOUNDED PRECEDING", *([f"{distance()} PRECEDING"] * 2 if distance else []), "CURRENT ROW", *([f"{distance()} FOLLOWING"] * 2 if distance else []), "UNBOUNDED FOLLOWING"]
+        rank = lambda p: ["UNBOUNDED P", "PRECEDING", "CURRENT", "FOLLOWING", "UNBOUNDED F"].index("UNBOUNDED " + p[10] if p.startswith("UNB") else "CURRENT" if p[0] == "C" else p.split()[-1])
+        start, end = sorted([r.choice(points[:-1]), r.choice(points[1:])], key=rank)
+        if rank(start) == 4 or rank(end) == 0:
+            start, end = points[0], points[-1]
+        frame = r.choice(["", f" {unit} BETWEEN {start} AND {end}", f" {unit} BETWEEN {start} AND {end}{r.choice(['', ' EXCLUDE CURRENT ROW', ' EXCLUDE GROUP', ' EXCLUDE TIES'])}"])
+        return partition, order, frame, whole
+
+    calls = []
+    for _ in range(r.choice([1, 1, 2])):
+        partition, order, frame, whole = over()
+        x = r.choice(["i8", "i32", "d9", "s", "d", "b", "u8"])
+        n = r.choice(["i8", "i32", "d9", "f64", "u8"])
+        calls.append(r.choice([
+            lambda: f"{r.choice(['rank()', 'dense_rank()', 'percent_rank()', 'cume_dist()'])} OVER ({partition}ORDER BY {order})",
+            lambda: f"{r.choice(['row_number()', f'ntile({r.choice([1, 3, 7, 500])})', f'lag({x})', f'lead({x}, {r.choice([0, 1, 3, -2])})', f'lag({x}, i8, {x})', f'lead({x}, 2 IGNORE NULLS)'])} OVER ({partition}ORDER BY {order}{'' if whole else ', id'})",
+            lambda: f"{r.choice([f'first_value({x})', f'last_value({x})', f'nth_value({x}, 2)', f'first_value({x} IGNORE NULLS)', f'last_value({x} IGNORE NULLS)', f'nth_value({x}, 3 IGNORE NULLS)', f'list({x})', f'string_agg(s, chr(45))'])} OVER ({partition}ORDER BY {order}{'' if whole or 'RANGE' in frame and ('INTERVAL' in frame or any(c.isdigit() for c in frame)) else ', id'}{frame})",
+            lambda: f"{r.choice(['count(*)', f'count({x})', f'sum({n})', f'avg({n})', f'min({x})', f'max({x})', f'count(DISTINCT {x})', f'median({n}::DOUBLE)', f'sum({n}) FILTER (WHERE b)', 'bool_or(b)', f'stddev_pop(i8)'])} OVER ({partition}ORDER BY {order}{frame})",
+            lambda: f"sum({n}) OVER ({partition.strip()})",
+        ])())
+    text = ", ".join(calls)
+    # Equal rows have no order of their own
+    kind = "order of equal rows" if re.search(r"(first_value|last_value|nth_value|list|string_agg)\(", text) and not all(", id" in c for c in calls if re.match(r"(first_value|last_value|nth_value|list|string_agg)\(", c)) else None
+    if kind:
+        return window_text(r, i)
+    where = r.choice(["", "", " WHERE i8 > 0"])
+    return "windows", False, f"SELECT id, {text} FROM t{where}"
+
+
+def subqueries_run(seed):
+    return on_one_table(seed, 5000, [0, 12, 40, 70], subquery_text, 400)
+
+
+def windows_run(seed):
+    return on_one_table(seed, 6000, [0, 20, 150, 400], window_text)
 
 
 # Random joins
@@ -794,7 +963,7 @@ SEED = int(os.environ.get("SEED", 0))
 
 
 def main():
-    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2"]
+    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2", "selects", "subqueries", "windows"]
     failed = check_values() if "values" in parts else 0
     with Pool() as pool:
         for name in parts:
@@ -803,7 +972,7 @@ def main():
             if name in SUITES:
                 results = pool.imap_unordered(logic_file, corpus(name))
             else:
-                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run}[name], range(SEED, SEED + 12))
+                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "windows": windows_run}[name], range(SEED, SEED + 12))
             counts, shown = Counter(), 0
             for count, failures in results:
                 counts += count

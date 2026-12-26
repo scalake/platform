@@ -191,6 +191,18 @@ fn node(w: *Writer, n: *const Node, depth: usize) Error!void {
             try node(w, x.plan, depth + 2);
             try node(w, x.input, depth + 1);
         },
+        .recursive => |r| {
+            try w.print("Repeat {s} (cte {d}){s} [", .{ r.name, r.index, if (r.all) " all" else "" });
+            try columns(w, r.columns);
+            try w.writeAll("]\n");
+            for ([_]Node.Input{ r.first, r.step }) |i| {
+                try w.splatByteAll(' ', depth * 2 + 2);
+                try w.writeAll("Input [");
+                try columns(w, i.columns);
+                try w.writeAll("]\n");
+                try node(w, i.node, depth + 2);
+            }
+        },
         .cte => |c| {
             try w.print("Read {s} (cte {d}) [", .{ c.name, c.index });
             try columns(w, c.columns);

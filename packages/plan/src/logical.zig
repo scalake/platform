@@ -97,7 +97,11 @@ pub const WindowCall = struct {
         start: Bound,
         end: Bound,
         exclude: enum { none, current, group, ties } = .none,
+        range: ?Range = null,
     };
+    /// RANGE with a distance: the frame has the rows whose `key` is from `start`
+    /// to `end`. All are of one type.
+    pub const Range = struct { key: Expr, start: ?Expr, end: ?Expr };
     pub const Bound = union(enum) { unbounded_preceding, preceding: Expr, current, following: Expr, unbounded_following };
 };
 
@@ -125,10 +129,15 @@ pub const Node = union(enum) {
     /// Computes `plan` once for all `cte` nodes with this index in `input`
     with: struct { index: usize, name: []const u8, plan: *const Node, columns: []const Column, input: *const Node },
     cte: struct { index: usize, name: []const u8, columns: []const Column },
+    /// WITH RECURSIVE: the rows of `first`, then those of `step` over and over,
+    /// where the `cte` nodes with this index are the rows that came last. Without
+    /// `all` only new rows count.
+    recursive: struct { index: usize, name: []const u8, all: bool, columns: []const Column, first: Input, step: Input },
 
     /// The columns of a branch, in the order of the result
     pub const Input = struct { node: *const Node, columns: []const Column };
-    pub const JoinKind = enum { inner, left, right, full, cross, semi, anti };
+    /// `single` is a `left` that fails if a row finds two
+    pub const JoinKind = enum { inner, left, right, full, cross, semi, anti, single };
     /// Only what the query uses
     pub const Scan = struct {
         table: []const u8,
@@ -140,7 +149,13 @@ pub const Node = union(enum) {
     };
 };
 
-pub const Plan = struct { root: *const Node, columns: []const Column };
+pub const Plan = struct {
+    root: *const Node,
+    columns: []const Column,
+    /// Ids and indexes of `with` from here on are free
+    next_id: Id,
+    next_cte: usize,
+};
 
 /// Adds the columns that an expression has. Subqueries are not looked into.
 pub fn columnsOf(arena: std.mem.Allocator, e: Expr, out: *std.ArrayList(Id)) std.mem.Allocator.Error!void {

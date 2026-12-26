@@ -43,7 +43,7 @@ pub fn bind(arena: Allocator, tables: catalog.Catalog, query: *const ast.Query, 
         node.scan.columns = columns.items;
         node.scan.positions = positions.items;
     }
-    return .{ .plan = .{ .root = bound.node, .columns = bound.columns } };
+    return .{ .plan = .{ .root = bound.node, .columns = bound.columns, .next_id = b.next_id + 1, .next_cte = b.next_cte } };
 }
 
 /// Refused: `fault` says why.
@@ -948,7 +948,26 @@ const Binder = struct {
                 .group => .group,
                 .ties => .ties,
             },
+            .range = if (f.unit == .range) try b.bindRange(start, end, by) else null,
         } };
+    }
+
+    fn bindRange(b: *Binder, start: logical.WindowCall.Bound, end: logical.WindowCall.Bound, by: []const Order) Error!?logical.WindowCall.Range {
+        var limits = [_]?Expr{ null, null };
+        for (&limits, [_]logical.WindowCall.Bound{ start, end }) |*l, x| {
+            const distance_ = switch (x) {
+                .preceding, .following => |e| e,
+                else => continue,
+            };
+            const back = (x == .preceding) != by[0].descending;
+            l.* = try b.bindBinary(if (back) .@"-" else .@"+", by[0].expr, distance_, distance_.span);
+        }
+        const some = limits[0] orelse limits[1] orelse return null;
+        const t = if (limits[0] != null and limits[1] != null) try coerce.common(b.arena, limits[0].?, limits[1].?) orelse some.type else some.type;
+        for (&limits) |*l| if (l.*) |e| {
+            l.* = try b.cast(e, t, false);
+        };
+        return .{ .key = try b.cast(by[0].expr, t, false), .start = limits[0], .end = limits[1] };
     }
 
     fn rank(bound_: logical.WindowCall.Bound) u8 {
@@ -1082,11 +1101,50 @@ const Binder = struct {
         const at = b.ctes.items.len;
         // Only so that its own name gives the right message
         if (recursive) try b.ctes.append(b.arena, .{ .name = w.name.text, .index = index, .bound = null });
-        var bound_query = try b.bindQuery(w.query);
+        var bound_query = (if (recursive) try b.bindRecursive(w, at) else null) orelse try b.bindQuery(w.query);
         b.ctes.shrinkRetainingCapacity(at);
         for (bound_query.columns) |c| try b.use(c.id);
         bound_query.columns = try b.renamed(bound_query.columns, w.columns);
         try b.ctes.append(b.arena, .{ .name = w.name.text, .index = index, .bound = bound_query });
+    }
+
+    /// Null if it does not read itself.
+    fn bindRecursive(b: *Binder, w: ast.Query.With, at: usize) Error!?Bound {
+        const q = w.query;
+        if (q.body != .set or q.body.set.op != .@"union" or q.body.set.by_name or q.with.len > 0) return null;
+        const items = q.body.set.items;
+        const start = if (items.len == 2) items[0] else ast.Query.Body{ .set = .{ .op = .@"union", .all = q.body.set.all, .by_name = false, .items = items[0 .. items.len - 1] } };
+        const first = try b.bindBody(start, q.span);
+        const columns = try b.arena.dupe(Column, try b.renamed(first.columns, w.columns));
+        // Later rows may have nulls where the first ones have none
+        for (columns) |*c| c.* = .{ .id = b.id(), .name = c.name, .type = c.type };
+        const index = b.next_cte;
+        b.next_cte += 1;
+        b.ctes.items[at] = .{ .name = w.name.text, .index = index, .bound = .{ .node = first.node, .columns = columns, .literals = first.literals } };
+        const step = try b.bindBody(items[items.len - 1], q.span);
+        const used = b.ctes.items[at].used;
+        b.ctes.items[at].bound = null;
+        if (!used) return null;
+        if (q.limit != null or q.offset != null or q.order_by != .items or q.order_by.items.len > 0) return b.fail(q.span, "{s} reads itself, so ORDER BY and LIMIT can only stand where it is read", .{w.name.text});
+        if (step.columns.len != columns.len) return b.fail(q.span, "the queries have {d} and {d} columns, but need the same number", .{ columns.len, step.columns.len });
+        for (first.columns) |c| try b.use(c.id);
+        // The first rows say what the types are
+        const values = try b.arena.alloc(Expr, columns.len);
+        for (values, step.columns, step.literals, columns) |*v, c, l, wanted| v.* = try b.cast(l orelse try b.columnExpr(c, q.span), wanted.type, false);
+        const literals = try b.arena.alloc(?Expr, columns.len);
+        @memset(literals, null);
+        return .{
+            .node = try b.node(.{ .recursive = .{
+                .index = index,
+                .name = w.name.text,
+                .all = q.body.set.all,
+                .columns = columns,
+                .first = .{ .node = first.node, .columns = first.columns },
+                .step = try b.converted(step, values),
+            } }),
+            .columns = columns,
+            .literals = literals,
+        };
     }
 
     fn renamed(b: *Binder, columns: []const Column, names: []const ast.Name) Error![]const Column {
@@ -1620,6 +1678,15 @@ const Binder = struct {
             for (by) |*o| o.expr = try r.expr(o.expr);
             out.order_by = by;
             if (w.filter) |f| out.filter = try r.expr(f);
+            for ([_]*logical.WindowCall.Bound{ &out.frame.start, &out.frame.end }) |x| switch (x.*) {
+                .preceding, .following => |*e| e.* = try r.expr(e.*),
+                else => {},
+            };
+            if (out.frame.range) |*range| {
+                range.key = try r.expr(range.key);
+                if (range.start) |*e| e.* = try r.expr(e.*);
+                if (range.end) |*e| e.* = try r.expr(e.*);
+            }
             return out;
         }
     };
@@ -1730,7 +1797,7 @@ const Binder = struct {
                         i -= 1;
                         const c = &b.ctes.items[i];
                         if (!same(c.name, path[0].text)) continue;
-                        const from = c.bound orelse return b.fail(t.span, "a recursive query is not supported yet", .{});
+                        const from = c.bound orelse return b.fail(t.span, "{s} reads itself. That needs WITH RECURSIVE {s} AS (first rows UNION [ALL] next rows)", .{ c.name, c.name });
                         c.used = true;
                         const columns = try b.arena.dupe(Column, from.columns);
                         for (columns) |*x| x.id = b.id();

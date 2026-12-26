@@ -30,10 +30,7 @@ pub const Sort = struct {
     kept: std.heap.ArenaAllocator,
     /// For each column the parts, one a chunk
     columns: []std.ArrayList(Array),
-    /// The number of the first row of each part
-    starts: std.ArrayList(usize) = .empty,
-    entries: std.ArrayList(Entry) = .empty,
-    keys: Keys,
+    sorter: Sorter,
     /// Once enough rows are there: the key of the last one that counts
     last: ?[]u8 = null,
     /// The next entry to hand out. Null until all rows came.
@@ -50,16 +47,14 @@ pub const Sort = struct {
             .keep = keep,
             .kept = .init(ctx.allocator()),
             .columns = columns,
-            .keys = .{ .stride = strideOf(by) },
+            .sorter = .init(ctx, strideOf(by)),
         };
     }
 
     pub fn close(op: *Sort) void {
         const gpa = op.base.ctx.allocator();
         for (op.columns) |*parts| parts.deinit(gpa);
-        op.starts.deinit(gpa);
-        op.entries.deinit(gpa);
-        op.keys.deinit(gpa);
+        op.sorter.deinit();
         if (op.last) |last| gpa.free(last);
         op.kept.deinit();
         op.input.close();
@@ -73,20 +68,20 @@ pub const Sort = struct {
                 _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
                 if (chunk.length > 0) try op.add(chunk);
                 // Seldom enough that sorting them costs little for each row
-                if (op.keep) |keep| if (op.entries.items.len >= 2 *| @max(keep, ctx.batch_rows)) try op.shrink(keep);
+                if (op.keep) |keep| if (op.sorter.entries.items.len >= 2 *| @max(keep, ctx.batch_rows)) try op.shrink(keep);
             }
-            try op.sort();
-            op.keys.deinit(ctx.allocator());
-            op.keys = .{ .stride = 0 };
+            try op.sorter.sort();
+            op.sorter.keys.deinit(ctx.allocator());
+            op.sorter.keys = .{ .stride = 0 };
             op.at = 0;
         }
         const from = op.at.?;
-        const n = @min(@min(op.entries.items.len, op.keep orelse std.math.maxInt(usize)) - from, ctx.batch_rows);
+        const n = @min(@min(op.sorter.entries.items.len, op.keep orelse std.math.maxInt(usize)) - from, ctx.batch_rows);
         if (n == 0) return null;
         op.at = from + n;
         const arena = op.base.arena.allocator();
         const out = try arena.alloc(Array, op.columns.len);
-        try op.pick(arena, op.entries.items[from..][0..n], out, columnar.gather);
+        try op.pick(arena, op.sorter.entries.items[from..][0..n], out, columnar.gather);
         return .{ .columns = out, .length = n };
     }
 
@@ -97,21 +92,20 @@ pub const Sort = struct {
         var input = try op.base.input(op.input.ids, chunk);
         const by = try arena.alloc(Array, op.by.len);
         for (by, op.by) |*a, o| a.* = ev.evaluate(o.expr, &input) catch |err| return op.base.failed(&ev, err);
-        const encoded = try encodeAll(arena, op.by, by, chunk.length, op.keys.stride);
+        const encoded = try encodeAll(arena, op.by, by, chunk.length, op.sorter.keys.stride);
 
-        const part: u32 = @intCast(op.starts.items.len);
-        const start = op.entries.items.len;
+        const part: u32 = @intCast(op.sorter.starts.items.len);
+        const start = op.sorter.entries.items.len;
         var picks: std.ArrayList(Pick) = try .initCapacity(arena, chunk.length);
         for (0..chunk.length) |i| {
             const key = encoded.get(i);
             // An equal one came later than those that are there
             if (op.last) |last| if (std.mem.order(u8, key, last) != .lt) continue;
-            try op.entries.append(gpa, .{ .prefix = prefixOf(key), .part = part, .row = @intCast(picks.items.len) });
-            try op.keys.append(gpa, key);
+            try op.sorter.append(part, @intCast(picks.items.len), key);
             picks.appendAssumeCapacity(.{ .row = if (chunk.rows) |rows| rows[i] else @intCast(i) });
         }
         if (picks.items.len == 0) return;
-        try op.starts.append(gpa, start);
+        try op.sorter.starts.append(gpa, start);
         for (op.columns, op.column_types, chunk.columns) |*parts, t, column| {
             try parts.append(gpa, try op.checked(columnar.copy(op.kept.allocator(), t, &.{column}, picks.items)));
         }
@@ -120,31 +114,31 @@ pub const Sort = struct {
     /// Drops all but the first `keep` rows.
     fn shrink(op: *Sort, keep: usize) Error!void {
         const gpa = op.base.ctx.allocator();
-        try op.sort();
-        const first = op.entries.items[0..keep];
+        try op.sorter.sort();
+        const first = op.sorter.entries.items[0..keep];
 
         var kept: std.heap.ArenaAllocator = .init(gpa);
         errdefer kept.deinit();
         const columns = try op.base.arena.allocator().alloc(Array, op.columns.len);
         try op.pick(kept.allocator(), first, columns, columnar.copy);
-        var keys: Keys = .{ .stride = op.keys.stride };
+        var keys: Keys = .{ .stride = op.sorter.keys.stride };
         errdefer keys.deinit(gpa);
-        for (first) |e| try keys.append(gpa, op.keys.get(op.number(e)));
+        for (first) |e| try keys.append(gpa, op.sorter.keyOf(e));
         if (keep > 0) {
-            const last = try gpa.dupe(u8, op.keys.get(op.number(first[keep - 1])));
+            const last = try gpa.dupe(u8, op.sorter.keyOf(first[keep - 1]));
             if (op.last) |old| gpa.free(old);
             op.last = last;
         }
 
         for (first, 0..) |*e, i| e.* = .{ .prefix = e.prefix, .part = 0, .row = @intCast(i) };
-        op.entries.shrinkRetainingCapacity(keep);
-        op.starts.shrinkRetainingCapacity(1);
+        op.sorter.entries.shrinkRetainingCapacity(keep);
+        op.sorter.starts.shrinkRetainingCapacity(1);
         for (op.columns, columns) |*parts, column| {
             parts.clearRetainingCapacity();
             parts.appendAssumeCapacity(column);
         }
-        op.keys.deinit(gpa);
-        op.keys = keys;
+        op.sorter.keys.deinit(gpa);
+        op.sorter.keys = keys;
         op.kept.deinit();
         op.kept = kept;
     }
@@ -161,20 +155,50 @@ pub const Sort = struct {
             error.ValueTooLong => op.base.ctx.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),
         };
     }
+};
 
-    fn number(op: *const Sort, e: Entry) usize {
+/// Puts rows in the order of their keys
+pub const Sorter = struct {
+    ctx: *Context,
+    /// The number of the first row of each part
+    starts: std.ArrayList(usize) = .empty,
+    entries: std.ArrayList(Entry) = .empty,
+    keys: Keys,
+
+    pub fn init(ctx: *Context, stride: usize) Sorter {
+        return .{ .ctx = ctx, .keys = .{ .stride = stride } };
+    }
+
+    pub fn deinit(op: *Sorter) void {
+        const gpa = op.ctx.allocator();
+        op.starts.deinit(gpa);
+        op.entries.deinit(gpa);
+        op.keys.deinit(gpa);
+    }
+
+    pub fn append(op: *Sorter, part: u32, row: u32, key: []const u8) Allocator.Error!void {
+        const gpa = op.ctx.allocator();
+        try op.entries.append(gpa, .{ .prefix = prefixOf(key), .part = part, .row = row });
+        try op.keys.append(gpa, key);
+    }
+
+    pub fn keyOf(op: *const Sorter, e: Entry) []const u8 {
+        return op.keys.get(op.number(e));
+    }
+
+    pub fn number(op: *const Sorter, e: Entry) usize {
         return op.starts.items[e.part] + e.row;
     }
 
     /// Runs that fit into the cache are sorted, then merged two by two.
-    fn sort(op: *Sort) Error!void {
-        const gpa = op.base.ctx.allocator();
+    pub fn sort(op: *Sorter) Error!void {
+        const gpa = op.ctx.allocator();
         const run = 1 << 16;
         const n = op.entries.items.len;
         var start: usize = 0;
         while (start < n) : (start += run) {
-            try op.base.ctx.check();
-            std.mem.sortUnstable(Entry, op.entries.items[start..@min(n, start + run)], @as(*const Sort, op), lessThan);
+            try op.ctx.check();
+            std.mem.sortUnstable(Entry, op.entries.items[start..@min(n, start + run)], @as(*const Sorter, op), lessThan);
         }
         if (n <= run) return;
         const other = try gpa.alloc(Entry, n);
@@ -194,14 +218,14 @@ pub const Sort = struct {
         if (from.ptr != op.entries.items.ptr) @memcpy(op.entries.items, from);
     }
 
-    fn merge(op: *const Sort, a: []const Entry, b: []const Entry, out: []Entry) Error!void {
+    fn merge(op: *const Sorter, a: []const Entry, b: []const Entry, out: []Entry) Error!void {
         var i: usize = 0;
         var j: usize = 0;
         // Often they are in order already
         if (b.len > 0 and !op.lessThan(b[0], a[a.len - 1])) i = a.len;
         @memcpy(out[0..i], a[0..i]);
         while (i < a.len and j < b.len) {
-            if ((i + j) % (1 << 16) == 0) try op.base.ctx.check();
+            if ((i + j) % (1 << 16) == 0) try op.ctx.check();
             const second = op.lessThan(b[j], a[i]);
             out[i + j] = if (second) b[j] else a[i];
             if (second) j += 1 else i += 1;
@@ -210,7 +234,7 @@ pub const Sort = struct {
         @memcpy(out[a.len + j ..], b[j..]);
     }
 
-    fn lessThan(op: *const Sort, a: Entry, b: Entry) bool {
+    fn lessThan(op: *const Sorter, a: Entry, b: Entry) bool {
         if (a.prefix != b.prefix) return a.prefix < b.prefix;
         if (op.keys.stride == 0 or op.keys.stride > 8) switch (std.mem.order(u8, op.keys.get(op.number(a)), op.keys.get(op.number(b)))) {
             .lt => return true,
@@ -221,7 +245,7 @@ pub const Sort = struct {
     }
 };
 
-const Entry = struct {
+pub const Entry = struct {
     /// The start of the key as a number. No key is the start of another, so
     /// zeros may fill it up.
     prefix: u64,
@@ -237,7 +261,7 @@ fn prefixOf(key: []const u8) u64 {
 }
 
 /// Keys, one after the other
-const Keys = struct {
+pub const Keys = struct {
     bytes: std.ArrayList(u8) = .empty,
     /// The size of each. 0 if they differ: then `ends` has where each ends.
     stride: usize,
@@ -251,7 +275,7 @@ const Keys = struct {
         try k.bytes.appendSlice(gpa, key);
         if (k.stride == 0) try k.ends.append(gpa, k.bytes.items.len);
     }
-    fn get(k: *const Keys, i: usize) []const u8 {
+    pub fn get(k: *const Keys, i: usize) []const u8 {
         if (k.stride > 0) return k.bytes.items[i * k.stride ..][0..k.stride];
         return k.bytes.items[@intCast(if (i == 0) 0 else k.ends.items[i - 1])..@intCast(k.ends.items[i])];
     }
@@ -267,13 +291,13 @@ fn sizeOf(t: DataType) ?usize {
     };
 }
 
-fn strideOf(by: []const Order) usize {
+pub fn strideOf(by: []const Order) usize {
     var stride: usize = 0;
     for (by) |o| stride += 1 + (sizeOf(o.expr.type) orelse return 0);
     return stride;
 }
 
-fn encodeAll(arena: Allocator, by: []const Order, columns: []const Array, length: usize, stride: usize) Allocator.Error!Keys {
+pub fn encodeAll(arena: Allocator, by: []const Order, columns: []const Array, length: usize, stride: usize) Allocator.Error!Keys {
     var keys: Keys = .{ .stride = stride };
     if (stride == 0) {
         for (0..length) |i| {

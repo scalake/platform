@@ -340,11 +340,23 @@ line 1, column 23: the name a is used twice in WITH
   with a as (select 1), a as (select 2) select * from a
                         ^
 
-with recursive a as (select 1 x union all select x from a) select * from a
+with a as (select 1 x union all select x from a) select * from a
 ----
-line 1, column 57: a recursive query is not supported yet
-  with recursive a as (select 1 x union all select x from a) select * from a
-                                                          ^
+line 1, column 47: there is no table a
+  with a as (select 1 x union all select x from a) select * from a
+                                                ^
+
+with recursive a as (select x from a union all select 1 x) select * from a
+----
+line 1, column 36: a reads itself. That needs WITH RECURSIVE a AS (first rows UNION [ALL] next rows)
+  with recursive a as (select x from a union all select 1 x) select * from a
+                                     ^
+
+with recursive a as (select 1 x union all select x from a limit 3) select 1
+----
+line 1, column 22: a reads itself, so ORDER BY and LIMIT can only stand where it is read
+  with recursive a as (select 1 x union all select x from a limit 3) select 1
+                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 select * from (select 1) t(a, b)
 ----

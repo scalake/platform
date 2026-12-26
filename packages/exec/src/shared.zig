@@ -1,0 +1,212 @@
+//! WITH: rows that are computed once and read more than once.
+
+const std = @import("std");
+const types = @import("types");
+const columnar = @import("columnar");
+const plan = @import("plan");
+const keys = @import("keys.zig");
+const operators = @import("operators.zig");
+const sets = @import("sets.zig");
+const Allocator = std.mem.Allocator;
+const Array = columnar.Array;
+const Base = operators.Base;
+const Chunk = operators.Chunk;
+const Context = operators.Context;
+const DataType = types.DataType;
+const Error = operators.Error;
+const Operator = operators.Operator;
+
+pub const Map = std.AutoHashMapUnmanaged(usize, *Shared);
+
+/// Chunks that stay
+const Kept = struct {
+    arena: std.heap.ArenaAllocator,
+    chunks: std.ArrayList(Chunk) = .empty,
+
+    fn init(ctx: *Context) Kept {
+        return .{ .arena = .init(ctx.allocator()) };
+    }
+
+    fn add(k: *Kept, ctx: *Context, scratch: Allocator, column_types: []const DataType, chunk: Chunk, chosen: ?[]const u32) Error!Chunk {
+        const arena = k.arena.allocator();
+        const picks = try scratch.alloc(columnar.Pick, if (chosen) |c| c.len else chunk.length);
+        for (picks, 0..) |*pick, i| {
+            const n = if (chosen) |c| c[i] else i;
+            pick.* = .{ .row = if (chunk.rows) |rows| rows[n] else @intCast(n) };
+        }
+        const columns = try arena.alloc(Array, column_types.len);
+        for (columns, chunk.columns, column_types) |*c, from, t| c.* = columnar.copy(arena, t, &.{from}, picks) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ValueTooLong => return ctx.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),
+        };
+        const out: Chunk = .{ .columns = columns, .length = picks.len };
+        try k.chunks.append(arena, out);
+        return out;
+    }
+};
+
+pub const Shared = struct {
+    base: Base,
+    /// Null for the rows of a loop: they are all there
+    input: ?sets.Input,
+    types: []const DataType,
+    kept: Kept,
+    /// With one reader nothing needs to be kept.
+    readers: usize = 0,
+    done: bool = false,
+
+    pub fn init(ctx: *Context, arena: Allocator, input: ?sets.Input, columns: []const plan.logical.Column) Allocator.Error!Shared {
+        const out = try arena.alloc(DataType, columns.len);
+        for (out, columns) |*t, c| t.* = c.type;
+        return .{ .base = .init(ctx), .input = input, .types = out, .kept = .init(ctx) };
+    }
+
+    pub fn close(s: *Shared) void {
+        if (s.input) |input| input.operator.close();
+        s.kept.arena.deinit();
+        s.base.arena.deinit();
+    }
+
+    fn get(s: *Shared, i: usize) Error!?Chunk {
+        if (i < s.kept.chunks.items.len) return s.kept.chunks.items[i];
+        const input = s.input orelse return null;
+        while (!s.done) {
+            _ = s.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+            const scratch = s.base.arena.allocator();
+            const chunk = try input.next(scratch) orelse {
+                s.done = true;
+                break;
+            };
+            if (chunk.length == 0) continue;
+            return if (s.readers == 1) chunk else try s.kept.add(s.base.ctx, scratch, s.types, chunk, null);
+        }
+        return null;
+    }
+};
+
+pub const Reader = struct {
+    base: Base,
+    shared: *Shared,
+    at: usize = 0,
+
+    pub fn next(op: *Reader) Error!?Chunk {
+        const chunk = try op.shared.get(op.at) orelse return null;
+        op.at += 1;
+        return chunk;
+    }
+    pub fn close(_: *Reader) void {}
+};
+
+pub const With = struct {
+    base: Base,
+    shared: *Shared,
+    input: Operator,
+
+    pub fn next(op: *With) Error!?Chunk {
+        return op.input.next();
+    }
+    pub fn close(op: *With) void {
+        op.input.close();
+        op.shared.close();
+    }
+};
+
+/// WITH RECURSIVE
+pub const Recursive = struct {
+    base: Base,
+    node: Node,
+    first: sets.Input,
+    /// What `step` may read. The rows that came last are in it as well.
+    around: Map,
+    last: *Shared,
+    fresh: Kept,
+    /// The operators of the current round
+    round: std.heap.ArenaAllocator,
+    step: ?sets.Input = null,
+    is_first: bool = true,
+    /// Without ALL: the rows that were there
+    table: keys.Table,
+
+    const Node = @FieldType(plan.logical.Node, "recursive");
+
+    pub fn init(ctx: *Context, arena: Allocator, first: sets.Input, node: Node) Error!Recursive {
+        var around = try ctx.shared.clone(arena);
+        // Each round reads them from the start
+        var others = around.valueIterator();
+        while (others.next()) |other| other.*.readers += 2;
+        const last = try arena.create(Shared);
+        last.* = try .init(ctx, arena, null, node.columns);
+        try around.put(arena, node.index, last);
+        return .{
+            .base = .init(ctx),
+            .node = node,
+            .first = first,
+            .around = around,
+            .last = last,
+            .fresh = .init(ctx),
+            .round = .init(ctx.allocator()),
+            .table = .{ .gpa = ctx.allocator() },
+        };
+    }
+
+    pub fn close(op: *Recursive) void {
+        if (op.step) |step| step.operator.close();
+        op.round.deinit();
+        op.fresh.arena.deinit();
+        op.last.close();
+        op.table.deinit();
+        op.first.operator.close();
+    }
+
+    pub fn next(op: *Recursive) Error!?Chunk {
+        const ctx = op.base.ctx;
+        while (true) {
+            try ctx.check();
+            _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+            const scratch = op.base.arena.allocator();
+            const from = if (op.is_first) op.first else op.step orelse return null;
+            if (try from.next(scratch)) |chunk| {
+                if (chunk.length == 0) continue;
+                const chosen = if (op.node.all) null else try op.onlyNew(scratch, chunk);
+                if (chosen) |c| if (c.len == 0) continue;
+                return try op.fresh.add(ctx, scratch, op.last.types, chunk, chosen);
+            }
+            op.is_first = false;
+            if (op.step) |step| step.operator.close();
+            op.step = null;
+            if (op.fresh.chunks.items.len == 0) return null;
+            op.last.kept.arena.deinit();
+            op.last.kept = op.fresh;
+            op.fresh = .init(ctx);
+
+            _ = op.round.reset(.{ .retain_with_limit = 1 << 20 });
+            const arena = op.round.allocator();
+            ctx.shared = try op.around.clone(arena);
+            defer ctx.shared = .empty;
+            const step = try operators.build(ctx, arena, op.node.step.node);
+            errdefer step.close();
+            op.step = .{ .operator = step, .at = try operators.places(arena, step.ids, op.node.step.columns) };
+        }
+    }
+
+    fn onlyNew(op: *Recursive, scratch: Allocator, chunk: Chunk) Error![]const u32 {
+        const ctx = op.base.ctx;
+        const picks = try scratch.alloc(columnar.Pick, chunk.length);
+        for (picks, 0..) |*pick, i| pick.* = .{ .row = if (chunk.rows) |rows| rows[i] else @intCast(i) };
+        const columns = try scratch.alloc(?Array, chunk.columns.len);
+        var ev = op.base.evaluator();
+        for (columns, chunk.columns, op.last.types) |*c, from, t| c.* = ev.gather(t, &.{from}, picks) catch |err| return op.base.failed(&ev, err);
+        const numbers = try scratch.alloc(u32, chunk.length);
+        var before = op.table.count;
+        op.table.findAll(try keys.encodeAll(scratch, null, columns, op.last.types, chunk.length), numbers) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooManyGroups => return ctx.fail(.{ .start = 0, .end = 0 }, "there are more than 4 billion different rows", .{}),
+        };
+        var out: std.ArrayList(u32) = .empty;
+        for (numbers, 0..) |number, i| if (number == before) {
+            try out.append(scratch, @intCast(i));
+            before += 1;
+        };
+        return out.items;
+    }
+};

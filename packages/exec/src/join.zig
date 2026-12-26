@@ -134,7 +134,7 @@ pub const Join = struct {
         const nobody = op.rows.items.len == 0;
         if (nobody) switch (op.kind) {
             .inner, .cross, .semi, .right => return null,
-            .left, .full, .anti => {},
+            .left, .single, .full, .anti => {},
         };
         while (op.rest == null) {
             try op.base.ctx.check();
@@ -153,7 +153,7 @@ pub const Join = struct {
             op.chunk = null;
             const wanted = switch (op.kind) {
                 .inner, .cross, .right => continue,
-                .left, .full, .anti => false,
+                .left, .single, .full, .anti => false,
                 .semi => true,
             };
             var alone: std.ArrayList(u32) = try .initCapacity(op.base.arena.allocator(), chunk.length);
@@ -249,7 +249,10 @@ pub const Join = struct {
             for ([_]*std.ArrayList(Pick){ &a, &b }) |list| list.shrinkRetainingCapacity(chosen.len);
             for ([_]*std.ArrayList(u32){ &from, &to }) |list| list.shrinkRetainingCapacity(chosen.len);
         }
-        for (from.items) |row| op.left_found[row] = true;
+        for (from.items) |row| {
+            if (op.kind == .single and op.left_found[row]) return ctx.fail(.{ .start = 0, .end = 0 }, "a query in place of a value gave more than one row", .{});
+            op.left_found[row] = true;
+        }
         if (op.right_found.items.len > 0) for (to.items) |row| {
             op.right_found.items[row] = true;
         };

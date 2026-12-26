@@ -43,7 +43,8 @@ These parts work today, as Zig libraries:
 - Group and summarize rows with DISTINCT, FILTER, GROUPING SETS, ROLLUP and CUBE, within a memory limit.
 - Join tables: INNER, LEFT, RIGHT, FULL, CROSS, SEMI and ANTI.
 - Sort rows by any type, and combine queries with UNION, INTERSECT and EXCEPT.
-- Query Parquet, CSV, JSON and Markdown files with SQL, in a folder or in S3. Subqueries, WITH and window functions are not built yet.
+- Use subqueries, WITH RECURSIVE, and window functions with every kind of frame.
+- Query Parquet, CSV, JSON and Markdown files with SQL, in a folder or in S3. All 22 TPC-H queries return the reference answers.
 - Hand data to other tools in the [Arrow](https://arrow.apache.org/) layout.
 
 ## Web console

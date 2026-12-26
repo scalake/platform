@@ -304,13 +304,13 @@ def s3(folder):
 
 
 # Those that need no subquery
-QUERIES = [1, 3, 5, 6, 7, 8, 9, 10, 12, 13, 14, 19]
+QUERIES = range(1, 23)
 TABLES = "customer lineitem nation orders part partsupp region supplier".split()
 
 
 def on_files(text, folder):
     """Reads the tables from files."""
-    name = re.compile(rf"(?<!as )\b({'|'.join(TABLES)})\b(\s+(?:as\s+)?n[12]\b)?", re.I)
+    name = re.compile(rf"(?<!as )\b({'|'.join(TABLES)})\b(\s+(?:as\s+)?(?:n[12]|l[123])\b)?", re.I)
     file = lambda m: f"'{folder}/{m[1]}.parquet' {m[2] or 'as ' + m[1]}"
     return re.sub(r"\bFROM\b.*?(?=\bWHERE\b|\bGROUP BY\b|\bORDER BY\b|$)", lambda m: name.sub(file, m[0]), text, flags=re.S | re.I)
 
@@ -321,6 +321,8 @@ def queries(folder):
     for table in TABLES:
         db.sql(f"copy {table} to '{folder}/{table}.parquet'")
     texts = dict(db.sql("from tpch_queries()").fetchall())
+    # Those that TPC-H gives for this scale
+    answers = dict(db.sql("select query_nr, answer from tpch_answers() where scale_factor = 1").fetchall())
     for number in QUERIES:
         text = on_files(texts[number], folder)
         expected = db.sql(text).fetchall()
@@ -330,7 +332,19 @@ def queries(folder):
         assert len(found) == len(expected) > 0, (number, len(found), len(expected))
         for a, b in zip(found, expected):
             assert all(map(same, a, b)), (number, a, b)
-        print(f"TPC-H Q{number} at scale 1 has the {len(found)} rows of DuckDB in its order, {seconds:.2f} s on one thread", flush=True)
+        answer = [line.split("|") for line in answers[number].strip("\n").split("\n")[1:]]
+        assert len(answer) == len(found), (number, len(answer), len(found))
+        for a, b in zip(found, answer):
+            assert len(a) == len(b) and all(map(is_answer, a, b)), (number, a, b)
+        print(f"TPC-H Q{number} at scale 1 has the {len(found)} rows of DuckDB and of the reference answer in order, {seconds:.2f} s on one thread", flush=True)
+
+
+def is_answer(value, text):
+    if value is None:
+        return text in ("", "NULL")
+    if isinstance(value, (int, float, Decimal)):
+        return abs(float(value) - float(text)) <= 1e-9 * max(1, abs(float(text)))
+    return str(value) == text
 
 
 GROUPS = 100_000_000

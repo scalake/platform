@@ -20,7 +20,7 @@ pub const Input = struct {
     operator: Operator,
     at: []const usize,
 
-    fn next(i: Input, arena: Allocator) Error!?Chunk {
+    pub fn next(i: Input, arena: Allocator) Error!?Chunk {
         const chunk = try i.operator.next() orelse return null;
         const columns = try arena.alloc(Array, i.at.len);
         for (columns, i.at) |*c, at| c.* = chunk.columns[at];

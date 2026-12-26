@@ -10,7 +10,10 @@ const arrange = @import("arrange.zig");
 const group = @import("group.zig");
 const join = @import("join.zig");
 const sets = @import("sets.zig");
+const shared = @import("shared.zig");
 const sort = @import("sort.zig");
+const unnest = @import("unnest.zig");
+const window = @import("window.zig");
 const Allocator = std.mem.Allocator;
 const Array = columnar.Array;
 const Expr = plan.logical.Expr;
@@ -37,6 +40,8 @@ pub const Context = struct {
     memory_used: std.atomic.Value(usize) = .init(0),
     /// Whether the limit was the reason for `error.OutOfMemory`
     over_limit: std.atomic.Value(bool) = .init(false),
+    /// While operators are built: the rows of each `with` around them
+    shared: shared.Map = .empty,
 
     pub fn init(gpa: Allocator) Context {
         return .{ .gpa = gpa, .messages = .init(gpa) };
@@ -152,7 +157,7 @@ pub const Operator = struct {
         op.vtable.close(op.context);
     }
 
-    fn of(comptime T: type, self: *T, ids: []const Id) Operator {
+    pub fn of(comptime T: type, self: *T, ids: []const Id) Operator {
         return .{ .ids = ids, .context = self, .vtable = &.{
             .next = struct {
                 fn f(context: *anyopaque) Error!?Chunk {
@@ -220,7 +225,9 @@ pub const Query = struct {
         errdefer arena_state.deinit();
         const arena = arena_state.allocator();
         const order = try arena.alloc(usize, p.columns.len);
-        const root = try build(ctx, arena, p.root);
+        ctx.shared = .empty;
+        defer ctx.shared = .empty;
+        const root = try build(ctx, arena, try unnest.unnest(ctx, arena, p));
         for (order, p.columns) |*at, column| at.* = std.mem.indexOfScalar(Id, root.ids, column.id).?;
         return .{ .arena = arena_state, .ctx = ctx, .root = root, .order = order };
     }
@@ -276,6 +283,12 @@ fn idsOf(arena: Allocator, columns: []const plan.logical.Column) Allocator.Error
     return ids;
 }
 
+pub fn places(arena: Allocator, ids: []const Id, columns: []const plan.logical.Column) Allocator.Error![]const usize {
+    const out = try arena.alloc(usize, columns.len);
+    for (out, columns) |*at, column| at.* = std.mem.indexOfScalar(Id, ids, column.id).?;
+    return out;
+}
+
 fn typesOf(arena: Allocator, node: *const Node, ids: []const Id) Allocator.Error![]const types.DataType {
     const columns = try arrange.columns(arena, node);
     const out = try arena.alloc(types.DataType, ids.len);
@@ -285,7 +298,7 @@ fn typesOf(arena: Allocator, node: *const Node, ids: []const Id) Allocator.Error
     return out;
 }
 
-fn build(ctx: *Context, arena: Allocator, given: *const Node) Error!Operator {
+pub fn build(ctx: *Context, arena: Allocator, given: *const Node) Error!Operator {
     return buildFirst(ctx, arena, given, null);
 }
 
@@ -391,11 +404,46 @@ fn buildFirst(ctx: *Context, arena: Allocator, given: *const Node, keep: ?usize)
             self.* = .{ .base = .init(ctx), .inputs = inputs, .types = column_types, .is_except = s.op == .except, .all = s.all, .table = .{ .gpa = ctx.allocator() } };
             return .of(sets.Compare, self, ids);
         },
-        inline else => |_, kind| return ctx.fail(.{ .start = 0, .end = 0 }, "{s} is not supported yet", .{switch (kind) {
-            .window => "a window function",
-            .with, .cte => "WITH",
-            else => comptime unreachable,
-        }}),
+        .window => |w| {
+            const self = try arena.create(window.Window);
+            const input = try build(ctx, arena, w.input);
+            errdefer input.close();
+            const ids = try arena.alloc(Id, input.ids.len + w.calls.len);
+            @memcpy(ids[0..input.ids.len], input.ids);
+            for (ids[input.ids.len..], w.calls) |*id, call| id.* = call.column.id;
+            self.* = try .init(ctx, arena, input, w.calls, try typesOf(arena, w.input, input.ids));
+            return .of(window.Window, self, ids);
+        },
+        .with => |w| {
+            const rows = try arena.create(shared.Shared);
+            const from = try build(ctx, arena, w.plan);
+            rows.* = shared.Shared.init(ctx, arena, .{ .operator = from, .at = &.{} }, w.columns) catch |err| {
+                from.close();
+                return err;
+            };
+            errdefer rows.close();
+            rows.input.?.at = try places(arena, from.ids, w.columns);
+            try ctx.shared.put(arena, w.index, rows);
+            const self = try arena.create(shared.With);
+            self.* = .{ .base = .init(ctx), .shared = rows, .input = try buildFirst(ctx, arena, w.input, keep) };
+            return .of(shared.With, self, self.input.ids);
+        },
+        .cte => |c| {
+            const self = try arena.create(shared.Reader);
+            const rows = ctx.shared.get(c.index).?;
+            const ids = try idsOf(arena, c.columns);
+            rows.readers += 1;
+            self.* = .{ .base = .init(ctx), .shared = rows };
+            return .of(shared.Reader, self, ids);
+        },
+        .recursive => |r| {
+            const self = try arena.create(shared.Recursive);
+            const first = try build(ctx, arena, r.first.node);
+            errdefer first.close();
+            const ids = try idsOf(arena, r.columns);
+            self.* = try .init(ctx, arena, .{ .operator = first, .at = try places(arena, first.ids, r.first.columns) }, r);
+            return .of(shared.Recursive, self, ids);
+        },
     }
 }
 
@@ -804,6 +852,61 @@ test "the first rows of many need little memory, and all rows are merged in orde
     for (rows.items, 0..) |found, i| try std.testing.expectEqual(@as(i64, @intCast(i)), found);
 }
 
+test "subqueries, WITH and windows" {
+    const v = "(values (3), (null), (1), (3), (2)) v(y)";
+    const cases = .{
+        .{ "select x from t where x = (select max(y) from " ++ v ++ ")", &[_]i64{3} },
+        .{ "select x from t where x in (select y from " ++ v ++ ")", &[_]i64{ 1, 2, 3 } },
+        // A null among them: not known for the rest
+        .{ "select x from t where x not in (select y from " ++ v ++ ")", &[_]i64{} },
+        .{ "select x from t where x < 6 and x not in (select y from " ++ v ++ " where y > 1)", &[_]i64{ 0, 1, 4, 5 } },
+        .{ "select x from t where x < 5 and (x not in (select y from " ++ v ++ ")) is null", &[_]i64{ 0, 4 } },
+        .{ "select x from t where not exists (select 1 from " ++ v ++ " where y <= x)", &[_]i64{0} },
+        .{ "select x from t where x < all (select y from " ++ v ++ " where y is not null)", &[_]i64{0} },
+        .{ "select x from t where x > 37 or x < any (select y from " ++ v ++ ")", &[_]i64{ 0, 1, 2, 38, 39 } },
+        // A count of nothing is 0
+        .{ "select (select count(*) from " ++ v ++ " where y = x) from t where x < 5", &[_]i64{ 0, 1, 1, 2, 0 } },
+        .{ "select coalesce((select y from " ++ v ++ " where y < x order by y desc limit 1), -1)::bigint from t where x < 5", &[_]i64{ -1, -1, 1, 2, 3 } },
+        .{ "select (select sum(y) from " ++ v ++ " where y < t.x and exists (select 1 from range(3) r(z) where z = y and z < t.x))::bigint from t where x between 2 and 4", &[_]i64{ 1, 3, 3 } },
+        .{ "with a as (select x from t where x < 3) select a.x + b.x from a, a b", &[_]i64{ 0, 1, 2, 1, 2, 3, 2, 3, 4 } },
+        .{ "with a as (select x from t), b as (select x from a where x < 2) select x from b", &[_]i64{ 0, 1 } },
+        .{ "with recursive a(n) as (select x from t where x = 1 union all select n * 2 from a where n < 20) select n from a", &[_]i64{ 1, 2, 4, 8, 16, 32 } },
+        .{ "with recursive a(n) as (select x from t where x < 2 union select (n + 1) % 4 from a) select n from a", &[_]i64{ 0, 1, 2, 3 } },
+        .{ "with recursive a(n) as (select x from t where x < 1 union all select n + 1 from a) select n from a limit 3", &[_]i64{ 0, 1, 2 } },
+        .{ "select row_number() over (partition by x % 3 order by x desc) from t where x < 7", &[_]i64{ 3, 2, 2, 2, 1, 1, 1 } },
+        .{ "select sum(x) over (order by x rows between 1 preceding and 1 following)::bigint from t where x < 4", &[_]i64{ 1, 3, 6, 5 } },
+        .{ "select sum(x) over (order by x desc)::bigint from t where x < 4", &[_]i64{ 6, 6, 5, 3 } },
+        .{ "select max(x) over (order by x range between 1 following and unbounded following) from t where x < 4 qualify x < 3", &[_]i64{ 3, 3, 3 } },
+        .{ "select count(*) over (order by x // 2 groups between 1 preceding and current row exclude ties) from t where x < 5", &[_]i64{ 1, 1, 3, 3, 3 } },
+        .{ "select lag(x, 2, -1) over (order by x) from t where x < 4", &[_]i64{ -1, -1, 0, 1 } },
+        .{ "select count(distinct x // 2) over (order by x) from t where x < 4", &[_]i64{ 1, 1, 2, 2 } },
+        .{ "select ntile(3) over (order by x) from t where x < 5", &[_]i64{ 1, 1, 2, 2, 3 } },
+    };
+    inline for (cases) |case| {
+        for ([_]usize{ 1, 3, 8192 }) |batch_rows| {
+            var ctx: Context = .init(std.testing.allocator);
+            defer ctx.deinit();
+            ctx.batch_rows = batch_rows;
+            const size: usize = if (batch_rows < 4) 1 else 4;
+            var numbers: Numbers = .{ .batches = 40 / size, .size = size, .arena = .init(std.testing.allocator) };
+            errdefer std.debug.print("{s}: {s}\n", .{ case[0], if (ctx.fault) |f| f.message else "" });
+            var rows = try runTest(&numbers, &ctx, case[0]);
+            defer rows.deinit(std.testing.allocator);
+            var expected = case[1][0..].*;
+            std.mem.sort(i64, &expected, {}, std.sort.asc(i64));
+            std.mem.sort(i64, rows.items, {}, std.sort.asc(i64));
+            try std.testing.expectEqualSlices(i64, &expected, rows.items);
+            try std.testing.expectEqual(numbers.opened, numbers.closed);
+            try std.testing.expectEqual(0, ctx.memory_used.load(.monotonic));
+        }
+    }
+    var ctx: Context = .init(std.testing.allocator);
+    defer ctx.deinit();
+    var numbers: Numbers = .{ .batches = 1, .size = 4, .arena = .init(std.testing.allocator) };
+    try std.testing.expectError(error.Failed, runTest(&numbers, &ctx, "select x from t where x = (select y from " ++ v ++ ")"));
+    try std.testing.expectEqualStrings("a query in place of a value gave more than one row", ctx.fault.?.message);
+}
+
 test "aggregates that DuckDB does not have or only estimates" {
     const cases = .{
         // The months, days and hours each have their own sum, and an average hands down what is left
@@ -834,6 +937,8 @@ test "a query stops at its limit, wherever it is, and gives everything back" {
     try stopsAnywhere("select x // 3, list(x), string_agg(distinct x || ' and more than twelve'), max(x || ''), approx_count_distinct(x), median(x) from t group by x // 3", 14, 1500);
     try stopsAnywhere("select x from t order by x || ' and more than twelve' desc limit 9", 9, 200);
     try stopsAnywhere("select x from t except all select range from range(3) intersect select 5", 40, 200);
+    try stopsAnywhere("select sum(x) over (partition by x % 3 order by x rows between 1 preceding and 1 following exclude current row)::bigint from t where exists (select 1 from range(9) r(y) where y = x)", 9, 600);
+    try stopsAnywhere("with recursive a(n) as (select x from t where x < 3 union select n + 1 from a where n < 8) select n from a", 9, 600);
 }
 
 fn stopsAnywhere(text: []const u8, count: usize, step: usize) !void {

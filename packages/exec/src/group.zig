@@ -18,6 +18,108 @@ const Expr = plan.logical.Expr;
 const Operator = operators.Operator;
 const Value = types.Value;
 
+/// What one aggregate remembers about all groups
+pub const Call = struct {
+    call: plan.logical.Aggregate,
+    /// Of the arguments
+    types: []const DataType,
+    how: union(enum) {
+        state: aggregates.State,
+        rows: struct { rows: aggregates.Rows, what: aggregates.Rows.What },
+        /// GROUPING: its value for each of the sets
+        grouping: []const i64,
+    },
+    /// With DISTINCT: groups with arguments that were there
+    seen: ?keys.Table = null,
+
+    pub fn init(ctx: *Context, arena: Allocator, call: plan.logical.Aggregate) Allocator.Error!Call {
+        const argument_types = try arena.alloc(DataType, call.arguments.len);
+        for (argument_types, call.arguments) |*t, argument| t.* = argument.type;
+        var c: Call = .{ .call = call, .types = argument_types, .how = undefined };
+        if (call.distinct) c.seen = .{ .gpa = ctx.allocator() };
+        const what = std.meta.stringToEnum(aggregates.Rows.What, call.function.name);
+        const by_order = switch (what orelse .median) {
+            .first, .last, .any_value => call.order_by.len > 0,
+            else => what != null,
+        };
+        if (by_order) {
+            const ordered = switch (what.?) {
+                .median, .quantile_cont, .quantile_disc => &.{},
+                else => call.order_by,
+            };
+            c.how = .{ .rows = .{ .what = what.?, .rows = .{
+                .arena = .init(ctx.allocator()),
+                .argument_count = call.arguments.len,
+                .order_by = ordered,
+            } } };
+        } else c.how = .{ .state = .of(call) };
+        return c;
+    }
+
+    pub fn deinit(c: *Call, gpa: Allocator) void {
+        if (c.seen) |*seen| seen.deinit();
+        switch (c.how) {
+            .state => |*s| s.deinit(gpa),
+            .rows => |*r| r.rows.deinit(gpa),
+            .grouping => {},
+        }
+    }
+
+    /// Room for so many groups
+    pub fn grow(c: *Call, gpa: Allocator, count: usize) Allocator.Error!void {
+        if (c.how == .state) try c.how.state.grow(gpa, count);
+    }
+
+    /// `u` changes if some rows were there before. With DISTINCT it has all rows of
+    /// its arguments.
+    pub fn add(c: *Call, u: *aggregates.Update) Error!void {
+        if (c.seen) |*seen| try c.onlyNew(seen, u);
+        switch (c.how) {
+            .state => |*state| try state.update(u.*),
+            .rows => |*r| try r.rows.add(u.*, r.what),
+            .grouping => unreachable,
+        }
+    }
+
+    /// No more rows come
+    pub fn end(c: *Call, gpa: Allocator, count: usize) Allocator.Error!void {
+        // Room for what comes now
+        if (c.seen) |*seen| {
+            seen.deinit();
+            c.seen = null;
+        }
+        if (c.how == .rows) try c.how.rows.rows.sort(gpa, count);
+    }
+
+    pub fn finish(c: *Call, arena: Allocator, group: usize) Allocator.Error!Value {
+        return switch (c.how) {
+            .state => |*s| s.finish(arena, group),
+            .rows => |*r| r.rows.finish(arena, group, r.what),
+            .grouping => unreachable,
+        };
+    }
+
+    fn onlyNew(c: *const Call, seen: *keys.Table, u: *aggregates.Update) Error!void {
+        const ctx = u.ctx;
+        const arena = u.scratch;
+        const args = try arena.alloc(?Array, c.types.len);
+        for (args, u.args[0..args.len]) |*a, arg| a.* = arg;
+        const encoded = try keys.encodeAll(arena, u.groups, args, c.types, u.groups.len);
+        const numbers = try arena.alloc(u32, u.groups.len);
+        var before = seen.count;
+        seen.findAll(encoded, numbers) catch |err| return tooMany(ctx, err);
+        var rows: std.ArrayList(u32) = .empty;
+        var groups: std.ArrayList(u32) = .empty;
+        for (numbers, u.groups, 0..) |number, g, i| if (number == before) {
+            try rows.append(arena, @intCast(i));
+            try groups.append(arena, g);
+            before += 1;
+        };
+        u.rows = rows.items;
+        u.groups = groups.items;
+    }
+};
+
 pub const Group = struct {
     base: Base,
     input: Operator,
@@ -35,20 +137,6 @@ pub const Group = struct {
 
     const Node = @FieldType(plan.logical.Node, "aggregate");
 
-    const Call = struct {
-        call: plan.logical.Aggregate,
-        /// Of the arguments
-        types: []const DataType,
-        how: union(enum) {
-            state: aggregates.State,
-            rows: struct { rows: aggregates.Rows, what: aggregates.Rows.What },
-            /// GROUPING: its value for each of the sets
-            grouping: []const i64,
-        },
-        /// With DISTINCT: groups with arguments that were there
-        seen: ?keys.Table = null,
-    };
-
     pub fn init(ctx: *Context, arena: Allocator, input: Operator, node: Node) Error!Group {
         const key_types = try arena.alloc(DataType, node.keys.len);
         const originals = try arena.alloc(?aggregates.State, node.keys.len);
@@ -58,9 +146,6 @@ pub const Group = struct {
         }
         const calls = try arena.alloc(Call, node.calls.len);
         for (calls, node.calls) |*c, call| {
-            const argument_types = try arena.alloc(DataType, call.arguments.len);
-            for (argument_types, call.arguments) |*t, argument| t.* = argument.type;
-            c.* = .{ .call = call, .types = argument_types, .how = undefined };
             if (std.mem.eql(u8, call.function.name, "grouping")) {
                 if (call.arguments.len > 63) return ctx.fail(call.arguments[63].span, "GROUPING takes 63 expressions at most", .{});
                 const masks = try arena.alloc(i64, node.sets.len);
@@ -73,26 +158,8 @@ pub const Group = struct {
                         mask.* = mask.* * 2 + @intFromBool(std.mem.indexOfScalar(usize, set, key) == null);
                     }
                 }
-                c.how = .{ .grouping = masks };
-                continue;
-            }
-            if (call.distinct) c.seen = .{ .gpa = ctx.allocator() };
-            const what = std.meta.stringToEnum(aggregates.Rows.What, call.function.name);
-            const by_order = switch (what orelse .median) {
-                .first, .last, .any_value => call.order_by.len > 0,
-                else => what != null,
-            };
-            if (by_order) {
-                const ordered = switch (what.?) {
-                    .median, .quantile_cont, .quantile_disc => &.{},
-                    else => call.order_by,
-                };
-                c.how = .{ .rows = .{ .what = what.?, .rows = .{
-                    .arena = .init(ctx.allocator()),
-                    .argument_count = call.arguments.len,
-                    .order_by = ordered,
-                } } };
-            } else c.how = .{ .state = .of(call) };
+                c.* = .{ .call = call, .types = &.{}, .how = .{ .grouping = masks } };
+            } else c.* = try .init(ctx, arena, call);
         }
         return .{ .base = .init(ctx), .input = input, .node = node, .key_types = key_types, .calls = calls, .originals = originals, .table = .{ .gpa = ctx.allocator() } };
     }
@@ -100,14 +167,7 @@ pub const Group = struct {
     pub fn close(op: *Group) void {
         const gpa = op.base.ctx.allocator();
         for (op.originals) |*original| if (original.*) |*o| o.deinit(gpa);
-        for (op.calls) |*c| {
-            if (c.seen) |*seen| seen.deinit();
-            switch (c.how) {
-                .state => |*s| s.deinit(gpa),
-                .rows => |*r| r.rows.deinit(gpa),
-                .grouping => {},
-            }
-        }
+        for (op.calls) |*c| c.deinit(gpa);
         op.table.deinit();
         op.input.close();
     }
@@ -127,14 +187,7 @@ pub const Group = struct {
             }
             _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
             try op.addEmpty();
-            for (op.calls) |*c| {
-                // Room for what comes now
-                if (c.seen) |*seen| {
-                    seen.deinit();
-                    c.seen = null;
-                }
-                if (c.how == .rows) try c.how.rows.rows.sort(ctx.allocator(), op.count);
-            }
+            for (op.calls) |*c| try c.end(ctx.allocator(), op.count);
             op.table.forgetSlots();
             op.at = 0;
         }
@@ -174,7 +227,7 @@ pub const Group = struct {
 
         for (op.calls) |*c| {
             if (c.how == .grouping) continue;
-            if (c.how == .state) try c.how.state.grow(gpa, op.count);
+            try c.grow(gpa, op.count);
             // Nothing is computed for rows that the filter drops
             var some = input;
             var chosen: ?[]const u32 = null;
@@ -202,32 +255,9 @@ pub const Group = struct {
                     for (own, rows) |*g, row| g.* = u.groups[row];
                     u.groups = own;
                 }
-                if (c.seen) |*seen| try onlyNew(ctx, arena, seen, c, &u);
-                switch (c.how) {
-                    .state => |*state| try state.update(u),
-                    .rows => |*r| try r.rows.add(u, r.what),
-                    .grouping => unreachable,
-                }
+                try c.add(&u);
             }
         }
-    }
-
-    fn onlyNew(ctx: *Context, arena: Allocator, seen: *keys.Table, c: *const Call, u: *aggregates.Update) Error!void {
-        const args = try arena.alloc(?Array, c.types.len);
-        for (args, u.args[0..args.len]) |*a, arg| a.* = arg;
-        const encoded = try keys.encodeAll(arena, u.groups, args, c.types, u.groups.len);
-        const numbers = try arena.alloc(u32, u.groups.len);
-        var before = seen.count;
-        seen.findAll(encoded, numbers) catch |err| return tooMany(ctx, err);
-        var rows: std.ArrayList(u32) = .empty;
-        var groups: std.ArrayList(u32) = .empty;
-        for (numbers, u.groups, 0..) |number, g, i| if (number == before) {
-            try rows.append(arena, @intCast(i));
-            try groups.append(arena, g);
-            before += 1;
-        };
-        u.rows = rows.items;
-        u.groups = groups.items;
     }
 
     /// `()` is a group even if there was no row
@@ -244,7 +274,7 @@ pub const Group = struct {
             op.count = op.table.count;
         };
         for (op.originals) |*original| if (original.*) |*o| try o.grow(ctx.allocator(), op.count);
-        for (op.calls) |*c| if (c.how == .state) try c.how.state.grow(ctx.allocator(), op.count);
+        for (op.calls) |*c| try c.grow(ctx.allocator(), op.count);
     }
 
     /// Rows of two sets are never one group
@@ -288,11 +318,7 @@ pub const Group = struct {
         for (builders[op.key_types.len..], op.calls) |*b, *c| {
             for (from..from + n, sets) |g, set| {
                 _ = scratch_state.reset(.retain_capacity);
-                try op.append(b, switch (c.how) {
-                    .state => |*s| try s.finish(scratch, g),
-                    .rows => |*r| try r.rows.finish(scratch, g, r.what),
-                    .grouping => |masks| .{ .int = masks[set] },
-                });
+                try op.append(b, if (c.how == .grouping) .{ .int = c.how.grouping[set] } else try c.finish(scratch, g));
             }
         }
         const columns = try arena.alloc(Array, builders.len);
