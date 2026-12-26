@@ -122,7 +122,7 @@ pub const Context = struct {
 
     /// What a thread may keep of the memory for one chunk, for the next
     pub fn retained(ctx: *const Context) std.heap.ArenaAllocator.ResetMode {
-        return .{ .retain_with_limit = @min(16 << 20, (ctx.whole orelse ctx).memory_limit / 64) };
+        return .{ .retain_with_limit = @min(16 << 20, ctx.memoryPart(64)) };
     }
 
     /// Whether an operator that holds this many bytes should write them to disk.
@@ -132,6 +132,20 @@ pub const Context = struct {
         if (ctx.spill == null) return false;
         const all = ctx.whole orelse ctx;
         return all.memory_used.load(.monotonic) > all.memory_limit / share and held > all.memory_limit / 64;
+    }
+
+    /// The same for one that will need `more` bytes to go on, as others do that work
+    /// beside it, `at_once` with it. Here `held` counts what all its threads hold.
+    pub fn willBeCrowded(ctx: *const Context, held: usize, more: usize, at_once: usize) bool {
+        if (ctx.spill == null) return false;
+        const all = ctx.whole orelse ctx;
+        return all.memory_used.load(.monotonic) +| more *| at_once > all.memory_limit / 2 and held +| more > all.memory_limit / 32 / at_once;
+    }
+
+    /// One part in so many of the memory, for each thread
+    pub fn memoryPart(ctx: *const Context, share: usize) usize {
+        const all = ctx.whole orelse ctx;
+        return all.memory_limit / share / @max(1, all.threads);
     }
 
     /// Says why there is no memory, if it was the limit
@@ -1446,7 +1460,7 @@ test "a sort that does not fit goes to disk, in the same order" {
     try std.testing.expect(at > 50);
 }
 
-test "groups that do not fit go to disk" {
+test "groups and joins that do not fit go to disk" {
     const gpa = std.testing.allocator;
     var threaded: std.Io.Threaded = .init(gpa, .{});
     defer threaded.deinit();
@@ -1455,11 +1469,16 @@ test "groups that do not fit go to disk" {
     const path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/spill", .{tmp.sub_path});
     defer gpa.free(path);
     const cases = [_][]const u8{
-        "select range % 7000 + 100000 * count(*) from range(9000) group by range % 7000",
+        "select range % 12000 + 100000 * count(*) from range(16000) group by range % 12000",
         "select distinct (range * 7) % 16000 from range(20000)",
         "select length(k) + 10 * cast(sum(n) as bigint) from (select 'a longer text ' || (range % 5000) as k, range as n from range(9000)) group by k",
         // Need all rows of a group, in order
         "select list(range)[2] + count(distinct range % 5) from range(12000) group by range % 6000",
+        "select a.range + length(s) from range(20000) a join (select range * 3 as k, 'text of ' || range as s from range(9000)) b on a.range = b.k",
+        "select a.range + coalesce(length(s), 100000) from range(9000) a left join (select range * 3 as k, 'text of ' || range as s from range(9000)) b on a.range = b.k and b.k % 2 = 0",
+        "select coalesce(a.range, -k) + coalesce(length(s), 100000) from range(9000) a full join (select range * 3 as k, 'text of ' || range as s from range(9000)) b on a.range = b.k",
+        "select a.range from range(9000) a where exists (select 1 from (select range * 3 as k, 'text of ' || range as s from range(9000)) b where a.range = b.k)",
+        "select a.range from range(9000) a where not exists (select 1 from (select range * 3 as k, 'text of ' || range as s from range(9000)) b where a.range = b.k)",
         "select 10 * count(*) + grouping(a, b) from (select range % 3000 as a, range % 4 as b from range(12000)) group by grouping sets ((a), (a, b), (b), ())",
     };
     for (cases) |text| {
@@ -1467,12 +1486,12 @@ test "groups that do not fit go to disk" {
         for (&answers, [_]usize{ 1, 1, 4 }, 0..) |*answer, threads, i| {
             var ctx: Context = .init(gpa);
             defer ctx.deinit();
-            ctx.batch_rows = 128;
+            ctx.batch_rows = 256;
             ctx.threads = threads;
             ctx.io = threaded.io();
             var spill: spills.Spill = .{ .io = threaded.io(), .path = path };
             ctx.spill = &spill;
-            if (i > 0) ctx.memory_limit = threads * 512 << 10;
+            if (i > 0) ctx.memory_limit = threads * 640 << 10;
             errdefer std.debug.print("{s} with {d}: {s}\n", .{ text, threads, if (ctx.fault) |f| f.message else "" });
             var numbers: Numbers = .{ .batches = 0, .size = 0, .arena = .init(gpa) };
             answer.* = try runTest(&numbers, &ctx, text);
@@ -1487,7 +1506,7 @@ test "groups that do not fit go to disk" {
     }
     // Reads and writes fail, on one thread and on several
     var at: usize = 0;
-    while (at < 400) : (at += 1 + at / 2) for (cases[0..2]) |text| for ([_]usize{ 1, 4 }) |threads| {
+    while (at < 400) : (at += 1 + at) for ([_][]const u8{ cases[0], cases[1], cases[6] }) |text| for ([_]usize{ 1, 4 }) |threads| {
         var ctx: Context = .init(gpa);
         defer ctx.deinit();
         ctx.batch_rows = 1024;

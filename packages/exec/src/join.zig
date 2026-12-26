@@ -7,6 +7,7 @@ const plan = @import("plan");
 const arrange = @import("arrange.zig");
 const keys = @import("keys.zig");
 const operators = @import("operators.zig");
+const spill = @import("spill.zig");
 const Crew = @import("crew.zig").Crew;
 const Allocator = std.mem.Allocator;
 const Array = columnar.Array;
@@ -26,6 +27,9 @@ pub const Key = struct { left: Expr, right: Expr, null_equal: bool };
 
 /// All rows of the right side, with tables to find them by their keys. Threads
 /// that look up rows share it. Without keys every row finds every other.
+///
+/// If memory is short, both sides are divided by the hash of their keys. Each part
+/// is on disk then, and is joined later as if it were all there is.
 pub const Right = struct {
     ctx: *Context,
     /// They give the rows together.
@@ -44,6 +48,18 @@ pub const Right = struct {
     is_kept: []const bool,
     left_types: []const DataType,
     types: []const DataType,
+    node: Kind,
+    left_ids: []const Id,
+    /// How often the rows were divided
+    depth: u32 = 0,
+    /// Whether they can be. Without keys, or if all have the same, they cannot.
+    can_divide: bool,
+    /// The parts on disk, once `is_full` is set
+    parted: Parted = undefined,
+    is_full: std.atomic.Value(bool) = .init(false),
+    lock: std.Io.Mutex = .init,
+    /// Those collected so far
+    row_count: std.atomic.Value(usize) = .init(0),
 
     collectors: []Collector,
     contexts: []const *Context,
@@ -63,8 +79,29 @@ pub const Right = struct {
     crew: ?*Crew = null,
     taken: std.atomic.Value(usize) = .init(0),
 
+    /// What the tables and lists need for a row, besides its key: two slots or more,
+    /// where the key starts, its chain, the place of the row and the one after it
+    const table_bytes = 56;
+
     const Kind = @FieldType(plan.logical.Node, "join");
     const Chain = struct { first: u32, last: u32 };
+
+    const Parted = struct {
+        right: spill.Parts,
+        left: spill.Parts,
+        /// The columns of each side that are written
+        right_at: []const usize,
+        left_at: []const usize,
+        /// Of the right side
+        rows: u64 = 0,
+        /// The next part to join
+        taken: std.atomic.Value(usize) = .init(0),
+        /// How many threads divide the left side at the moment. No part is joined
+        /// before all rows are in their files.
+        busy: usize = 0,
+        is_broken: bool = false,
+        ended: std.Io.Condition = .init,
+    };
 
     /// One chunk
     const Part = struct {
@@ -122,7 +159,11 @@ pub const Right = struct {
         const out = try arena.alloc(usize, if (node.kind == .semi or node.kind == .anti) 0 else if (node.needed) |n| n.len else all.len);
         for (out, 0..) |*o, i| o.* = if (node.needed) |n| std.mem.indexOfScalar(Id, all, n[i].id).? else i;
         const is_kept = try arena.alloc(bool, right_ids.len);
-        for (is_kept, left_ids.len..) |*k, i| k.* = std.mem.indexOfScalar(usize, out, i) != null or std.mem.indexOfScalar(usize, at, i) != null;
+        const can_divide = ctx.spill != null and found.items.len > 0;
+        var key_ids: std.ArrayList(Id) = .empty;
+        // To divide the rows again, their keys are needed again
+        if (can_divide) for (found.items) |key| try plan.logical.columnsOf(arena, key.right, &key_ids);
+        for (is_kept, left_ids.len..) |*k, i| k.* = std.mem.indexOfScalar(usize, out, i) != null or std.mem.indexOfScalar(usize, at, i) != null or std.mem.indexOfScalar(Id, key_ids.items, all[i]) != null;
         const collectors = try arena.alloc(Collector, inputs.len);
         for (collectors, contexts) |*c, own| c.* = .{ .base = .init(own), .kept = .init(own.allocator()), .early = .init(own.allocator()) };
         const table_count = if (inputs.len == 1) 1 else @min(128, std.math.ceilPowerOfTwoAssert(usize, inputs.len * 4));
@@ -143,6 +184,9 @@ pub const Right = struct {
             .is_kept = is_kept,
             .left_types = left_types,
             .types = right_types,
+            .node = node,
+            .left_ids = left_ids,
+            .can_divide = can_divide,
             .collectors = collectors,
             .contexts = contexts,
             .tables = tables,
@@ -166,6 +210,12 @@ pub const Right = struct {
             c.parts.deinit(gpa);
         }
         for (r.inputs) |i| i.close();
+        if (r.is_full.load(.monotonic)) {
+            r.parted.right.close();
+            r.parted.left.close();
+            gpa.free(r.parted.right_at);
+            gpa.free(r.parted.left_at);
+        }
     }
 
     pub fn prepare(r: *Right, crew: *Crew) Error!void {
@@ -186,6 +236,13 @@ pub const Right = struct {
         for (r.input_orders) |o| orders += o.*;
         const count: usize = @intCast(std.math.clamp(orders, 1, r.inputs.len));
         try r.run(count, collect);
+        if (r.is_full.load(.monotonic)) {
+            // Some had ended before
+            try r.run(count, putAside);
+            for (r.parted.right.files) |f| r.parted.rows += f.rows;
+            r.ready = true;
+            return;
+        }
 
         var part_count: usize = 0;
         for (r.collectors) |c| part_count += c.parts.items.len;
@@ -228,7 +285,7 @@ pub const Right = struct {
         while (try r.inputs[i].next()) |chunk| {
             try ctx.check();
             if (chunk.length == 0) continue;
-            _ = c.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+            _ = c.base.arena.reset(ctx.retained());
             const picks = try c.base.arena.allocator().alloc(Pick, chunk.length);
             for (picks, 0..) |*pick, k| pick.* = .{ .row = rowOf(chunk, k) };
             const columns = try kept.alloc(Array, chunk.columns.len);
@@ -241,7 +298,87 @@ pub const Right = struct {
             var part: Part = .{ .order = chunk.order, .length = chunk.length, .columns = columns, .encoded = undefined, .rows = null, .starts = &.{} };
             if (r.keys.len > 0) try r.divide(c, chunk, &part);
             try c.parts.append(ctx.allocator(), part);
+            const held = c.kept.queryCapacity() + c.early.queryCapacity();
+            if (r.is_full.load(.acquire)) {
+                if (held > ctx.memoryPart(32)) try r.putAside(i);
+            } else if (r.can_divide) {
+                const rows = r.row_count.fetchAdd(chunk.length, .monotonic) + chunk.length;
+                // Below the first level each thread joins a part of its own
+                const at_once = if (r.depth == 0) 1 else (ctx.whole orelse ctx).threads;
+                const more = rows * table_bytes + c.early.queryCapacity() * r.inputs.len;
+                if (ctx.willBeCrowded(held * r.inputs.len, more, at_once)) try r.toDisk(ctx);
+            }
         }
+    }
+
+    /// From now on, all rows go to disk.
+    fn toDisk(r: *Right, ctx: *Context) Error!void {
+        const io = ctx.spill.?.io;
+        const gpa = r.ctx.allocator();
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        if (r.is_full.load(.monotonic)) return;
+        const right_at = try placesOf(gpa, r.is_kept);
+        errdefer gpa.free(right_at);
+        const left_at = try r.leftPlaces(gpa);
+        errdefer gpa.free(left_at);
+        const count = @max(16, r.tables.len);
+        var right: spill.Parts = try .init(ctx, count);
+        errdefer right.close();
+        var left: spill.Parts = try .init(ctx, count);
+        // Whoever made them may be gone before they are closed.
+        right.ctx = r.ctx;
+        left.ctx = r.ctx;
+        r.parted = .{ .right = right, .left = left, .right_at = right_at, .left_at = left_at };
+        r.is_full.store(true, .release);
+    }
+
+    /// The columns of the left side that are needed again
+    fn leftPlaces(r: *const Right, gpa: Allocator) Allocator.Error![]const usize {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var ids: std.ArrayList(Id) = .empty;
+        for (r.keys) |key| try plan.logical.columnsOf(arena, key.left, &ids);
+        const is_needed = try arena.alloc(bool, r.left_ids.len);
+        for (is_needed, r.left_ids, 0..) |*needed, id, i| {
+            needed.* = r.kind == .semi or r.kind == .anti or std.mem.indexOfScalar(usize, r.out, i) != null or
+                std.mem.indexOfScalar(usize, r.residual_at, i) != null or std.mem.indexOfScalar(Id, ids.items, id) != null;
+        }
+        return placesOf(gpa, is_needed);
+    }
+
+    /// Writes the rows that a thread has.
+    fn putAside(r: *Right, i: usize) Error!void {
+        const c = &r.collectors[i];
+        const ctx = c.base.ctx;
+        if (c.parts.items.len == 0) return;
+        try ctx.check();
+        _ = c.base.arena.reset(ctx.retained());
+        const arena = c.base.arena.allocator();
+        const pieces = try arena.alloc(spill.Parts.Piece, c.parts.items.len);
+        for (pieces, c.parts.items) |*piece, part| {
+            const has_key = try arena.alloc(bool, part.length);
+            @memset(has_key, part.rows == null);
+            if (part.rows) |rows| for (rows) |row| {
+                has_key[row] = true;
+            };
+            piece.* = .{ .columns = try some(Array, arena, part.columns, r.parted.right_at), .part_of = try r.partsOf(arena, part.encoded, has_key) };
+        }
+        try r.parted.right.writeAll(ctx, arena, try some(DataType, arena, r.types, r.parted.right_at), pieces, 0);
+        c.parts.clearRetainingCapacity();
+        _ = c.kept.reset(ctx.retained());
+        _ = c.early.reset(ctx.retained());
+    }
+
+    /// The file of each row
+    fn partsOf(r: *const Right, arena: Allocator, encoded: keys.Encoded, has_key: []const bool) Allocator.Error![]const u8 {
+        const out = try arena.alloc(u8, has_key.len);
+        const count = r.parted.right.files.len;
+        // Rows whose key is null find nobody, so any file will do. In one they
+        // could be too many.
+        for (out, has_key, 0..) |*p, has, k| p.* = if (has) keys.partOf(encoded.get(k), r.depth, count) else @intCast(k % count);
+        return out;
     }
 
     /// Finds the table of each row
@@ -301,7 +438,7 @@ pub const Right = struct {
                 const count = part.starts[n + 1] - part.starts[n];
                 if (count == 0) continue;
                 try base.ctx.check();
-                _ = base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+                _ = base.arena.reset(base.ctx.retained());
                 const arena = base.arena.allocator();
                 const mine: ?[]const u32 = if (part.rows) |all| all[part.starts[n]..][0..count] else null;
                 const numbers = try arena.alloc(u32, count);
@@ -320,6 +457,23 @@ pub const Right = struct {
         }
     }
 };
+
+fn some(comptime T: type, arena: Allocator, all: []const T, places: []const usize) Allocator.Error![]const T {
+    const out = try arena.alloc(T, places.len);
+    for (out, places) |*to, at| to.* = all[at];
+    return out;
+}
+
+/// Where it is true
+fn placesOf(gpa: Allocator, which: []const bool) Allocator.Error![]const usize {
+    const out = try gpa.alloc(usize, std.mem.count(bool, which, &.{true}));
+    var n: usize = 0;
+    for (which, 0..) |is, i| if (is) {
+        out[n] = i;
+        n += 1;
+    };
+    return out;
+}
 
 fn rowOf(chunk: Chunk, i: usize) u32 {
     return if (chunk.rows) |rows| rows[i] else @intCast(i);
@@ -377,13 +531,23 @@ pub const Join = struct {
     /// The next right row to give without a partner. Null while there are pairs.
     rest: ?usize = null,
 
+    // If the sides are on disk:
+    /// The left one is
+    is_divided: bool = false,
+    /// Joins one part. It lives in `of_part`.
+    inner: ?Operator = null,
+    of_part: std.heap.ArenaAllocator,
+    part: usize = 0,
+
     pub fn init(ctx: *Context, left: Operator, right: *Right, is_alone: bool) Join {
-        return .{ .base = .init(ctx), .left = left, .right = right, .is_alone = is_alone, .of_chunk = .init(ctx.allocator()) };
+        return .{ .base = .init(ctx), .left = left, .right = right, .is_alone = is_alone, .of_chunk = .init(ctx.allocator()), .of_part = .init(ctx.allocator()) };
     }
 
     pub fn close(op: *Join) void {
         op.base.ctx.allocator().free(op.right_found);
         op.of_chunk.deinit();
+        if (op.inner) |inner| inner.close();
+        op.of_part.deinit();
         op.left.close();
         if (op.is_alone) op.right.close();
     }
@@ -395,6 +559,7 @@ pub const Join = struct {
     pub fn next(op: *Join) Error!?Chunk {
         const right = op.right;
         if (!right.ready) try right.get();
+        if (right.is_full.load(.monotonic)) return op.nextPart();
         if (right.rows.len == 0) switch (right.kind) {
             .inner, .cross, .semi, .right => return null,
             .left, .single, .full, .anti => {},
@@ -405,7 +570,7 @@ pub const Join = struct {
         }
         while (op.rest == null) {
             try op.base.ctx.check();
-            _ = op.base.arena.reset(.{ .retain_with_limit = 16 << 20 });
+            _ = op.base.arena.reset(op.base.ctx.retained());
             if (op.chunk == null) {
                 op.chunk = try op.left.next() orelse {
                     op.rest = if (right.kind == .right or right.kind == .full) 0 else right.rows.len;
@@ -435,6 +600,133 @@ pub const Join = struct {
             return try op.give(chunk, a, b);
         }
         return op.restOfRight();
+    }
+
+    /// Joins one part after the other.
+    fn nextPart(op: *Join) Error!?Chunk {
+        const ctx = op.base.ctx;
+        const parted = &op.right.parted;
+        if (!op.is_divided) try op.divide();
+        while (true) {
+            if (op.inner) |inner| {
+                if (try inner.next()) |found| {
+                    var chunk = found;
+                    chunk.order = op.part;
+                    return chunk;
+                }
+                op.inner = null;
+                inner.close();
+            }
+            op.part = parted.taken.fetchAdd(1, .monotonic);
+            if (op.part >= parted.right.files.len) return null;
+            ctx.order = op.part;
+            const has_left = parted.left.files[op.part].rows > 0;
+            const has_right = parted.right.files[op.part].rows > 0;
+            if (switch (op.right.kind) {
+                .inner, .cross, .semi => has_left and has_right,
+                .left, .single, .anti => has_left,
+                .right => has_right,
+                .full => has_left or has_right,
+            }) try op.open(op.part);
+        }
+    }
+
+    /// Writes the left rows of this thread, and waits for the others. Whoever
+    /// comes later finds no rows left.
+    fn divide(op: *Join) Error!void {
+        const ctx = op.base.ctx;
+        const right = op.right;
+        const parted = &right.parted;
+        const io = ctx.spill.?.io;
+        {
+            right.lock.lockUncancelable(io);
+            defer right.lock.unlock(io);
+            parted.busy += 1;
+        }
+        const result = op.divideRows();
+        op.is_divided = true;
+        right.lock.lockUncancelable(io);
+        defer right.lock.unlock(io);
+        parted.busy -= 1;
+        if (std.meta.isError(result)) parted.is_broken = true;
+        if (parted.busy == 0 or parted.is_broken) parted.ended.broadcast(io);
+        try result;
+        // The others give no rows meanwhile, so they wait for nobody. If one is
+        // cancelled it says so here.
+        while (parted.busy > 0 and !parted.is_broken) parted.ended.waitUncancelable(io, &right.lock);
+        if (parted.is_broken) return error.Canceled;
+    }
+
+    fn divideRows(op: *Join) Error!void {
+        const ctx = op.base.ctx;
+        const right = op.right;
+        const places = right.parted.left_at;
+        const column_types = try some(DataType, op.of_part.allocator(), right.left_types, places);
+        // The rows that are not written yet
+        const kept = op.of_chunk.allocator();
+        var pieces: std.ArrayList(spill.Parts.Piece) = .empty;
+        defer pieces.deinit(ctx.allocator());
+        while (true) {
+            const next_one = try op.left.next();
+            if (pieces.items.len > 0 and (next_one == null or op.of_chunk.queryCapacity() > ctx.memoryPart(32))) {
+                _ = op.base.arena.reset(ctx.retained());
+                try right.parted.left.writeAll(ctx, op.base.arena.allocator(), column_types, pieces.items, 0);
+                pieces.clearRetainingCapacity();
+                _ = op.of_chunk.reset(ctx.retained());
+            }
+            const chunk = next_one orelse break;
+            try ctx.check();
+            if (chunk.length == 0) continue;
+            _ = op.base.arena.reset(ctx.retained());
+            const arena = op.base.arena.allocator();
+            const encoded = try encode(&op.base, arena, right.keys, .left, op.left.ids, chunk);
+            const has_key = try arena.alloc(bool, chunk.length);
+            for (has_key, 0..) |*has, i| has.* = !encoded.isNull(i);
+            const picks = try arena.alloc(Pick, chunk.length);
+            for (picks, 0..) |*p, i| p.* = .{ .row = rowOf(chunk, i) };
+            const columns = try kept.alloc(Array, places.len);
+            for (columns, column_types, places) |*column, t, at| {
+                column.* = columnar.copy(kept, t, &.{chunk.columns[at]}, picks) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ValueTooLong => return ctx.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),
+                };
+            }
+            try pieces.append(ctx.allocator(), .{ .columns = columns, .part_of = try right.partsOf(kept, encoded.keys, has_key) });
+        }
+    }
+
+    /// A join of one part, with nothing but its files
+    fn open(op: *Join, part: usize) Error!void {
+        const ctx = op.base.ctx;
+        const right = op.right;
+        const parted = &right.parted;
+        _ = op.of_part.reset(.free_all);
+        const arena = op.of_part.allocator();
+        const rows = parted.right.files[part].rows;
+
+        const left = try reader(ctx, arena, &parted.left, part, right.left_ids, right.left_types, parted.left_at);
+        errdefer left.close();
+        const inputs = try arena.alloc(Operator, 1);
+        inputs[0] = try reader(ctx, arena, &parted.right, part, right.inputs[0].ids, right.types, parted.right_at);
+        errdefer inputs[0].close();
+        const contexts = try arena.dupe(*Context, &.{ctx});
+        const small = try arena.create(Right);
+        small.* = try .init(ctx, contexts, arena, left.ids, inputs, &.{&one_order}, right.node, try some(DataType, arena, right.left_types, parted.left_at), try some(DataType, arena, right.types, parted.right_at));
+        small.depth = right.depth + 1;
+        // Nearly all have the same key: dividing them brings nothing.
+        if (rows > parted.rows - parted.rows / 10) small.can_divide = false;
+        const self = try arena.create(Join);
+        self.* = .init(ctx, left, small, true);
+        op.inner = .of(Join, self, &.{});
+    }
+
+    const one_order: u64 = 1;
+
+    fn reader(ctx: *Context, arena: Allocator, parts: *spill.Parts, part: usize, ids: []const Id, column_types: []const DataType, places: []const usize) Allocator.Error!Operator {
+        const self = try arena.create(spill.FileReader);
+        const some_types = try some(DataType, arena, column_types, places);
+        self.* = .{ .base = .init(ctx), .file = parts.take(part), .column_types = some_types };
+        return .of(spill.FileReader, self, try some(Id, arena, ids, places));
     }
 
     /// Right rows without a partner

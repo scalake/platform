@@ -704,6 +704,9 @@ def on_one_table(seed, start, sizes, write, queries=1000, batches=(1, 7, 64, 819
             elif limits and "needs more memory" in str(mine) and "GROUP BY" in text and re.search(r"(list|string_agg|median|quantile_\w+)\(|ORDER BY i32|\(DISTINCT", text):
                 # Groups that keep all their rows stay in memory once they are there
                 counts["growing groups do not fit"] += 1
+            elif limits and "needs more memory" in str(mine) and re.search(r"(=|DISTINCT FROM) y\.id % 3\b(?!000)", text):
+                # A third of all rows has the same key
+                counts["a key does not fit"] += 1
             elif "ORDER BY non-integer literal" in str(expected):
                 counts["DuckDB does not sort by a constant"] += 1
             else:
@@ -750,13 +753,47 @@ def many_groups(r):
     return f"SELECT {', '.join([*keys, *grouping, *calls])} FROM t GROUP BY {groups}"
 
 
+def large_joins(r):
+    """Joins of the table with itself, where a row has a few partners"""
+
+    def key(n):
+        k = r.choice([f"{n}.id", f"{n}.id", f"{n}.id % 7000", f"{n}.id // 2", f"{n}.id * 3", f"CASE WHEN {n}.id % 5 = 0 THEN NULL ELSE {n}.id END"])
+        return k
+
+    def on(a, b):
+        x, y = key(a), key(b)
+        # Few keys with many rows cannot be divided well
+        if r.random() < 0.1:
+            x, y = f"{a}.id", f"{b}.id % 3"
+        elif r.random() < 0.2:
+            x, y = f"'number ' || ({x})", f"'number ' || ({y})"
+        elif r.random() < 0.2:
+            x, y = f"{x}, {a}.id % 2", f"{y}, {b}.id % 2"
+        equal = " AND ".join(f"{p} = {q}" for p, q in zip(x.split(", "), y.split(", ")))
+        if "NULL" not in x or "NULL" not in y:
+            equal = r.choice([equal, equal, equal.replace(" = ", " IS NOT DISTINCT FROM ") if "CASE" not in equal else equal])
+        return equal + r.choice(["", "", f" AND {a}.i8 < {b}.i32", f" AND {a}.id <> {b}.id", f" AND {b}.b"])
+
+    kind = r.choice(["JOIN", "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN", "SEMI JOIN", "ANTI JOIN"])
+    columns = lambda n: f"{n}.id, {n}.{r.choice(['s', 'li', 'd38', 'i8', 'iv'])}"
+    text = f"FROM t x {kind} t y ON {on('x', 'y')}"
+    names = ["x"] if kind in ("SEMI JOIN", "ANTI JOIN") else ["x", "y"]
+    if r.random() < 0.3:
+        text += f" {r.choice(['JOIN', 'LEFT JOIN'])} t z ON {names[-1]}.id = z.id"
+        names.append("z")
+    where = r.choice(["", "", " WHERE x.id % 3 = 0"])
+    if r.random() < 0.2:
+        return f"SELECT x.id % 5000, count(*), min({names[-1]}.s) {text}{where} GROUP BY 1"
+    return f"SELECT {', '.join(map(columns, names))} {text}{where}"
+
+
 def spill_run(seed):
     """Queries whose rows do not fit into memory"""
 
     def write(r, i):
-        return ("sorted", True, order_text(r)) if i % 2 else ("groups", False, many_groups(r))
+        return [lambda: ("groups", False, many_groups(r)), lambda: ("sorted", True, order_text(r)), lambda: ("joined", False, large_joins(r))][i % 3]()
 
-    counts, failures = on_one_table(seed, 14000, [20000], write, 80, (64, 256), (3 << 19, 2 << 20))
+    counts, failures = on_one_table(seed, 14000, [20000], write, 90, (64, 256), (3 << 19, 2 << 20))
     if not any("on disk" in c for c in counts):
         failures.append(("nothing went to disk", dict(counts)))
     return counts, failures

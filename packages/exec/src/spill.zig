@@ -48,6 +48,7 @@ pub const File = struct {
     spill: *Spill,
     file: Io.File,
     size: u64 = 0,
+    rows: u64 = 0,
     chunks: std.ArrayList(Place) = .empty,
 
     const Place = struct {
@@ -110,6 +111,7 @@ pub const File = struct {
         f.file.writePositionalAll(s.io, bytes, f.size) catch |err| return failed(ctx, s, "write to", err);
         f.chunks.appendAssumeCapacity(.{ .offset = f.size, .bytes = bytes.len, .head = head, .length = length, .tag = tag });
         f.size += bytes.len;
+        f.rows += length;
         _ = s.written.fetchAdd(bytes.len, .monotonic);
     }
 
@@ -172,29 +174,72 @@ pub const Parts = struct {
 
     /// Writes rows `rows` of the chunk, each to the file that `part_of` names.
     pub fn write(p: *Parts, ctx: *Context, scratch: Allocator, column_types: []const DataType, chunk: operators.Chunk, rows: []const u32, part_of: []const u8, tag: u32) Error!void {
+        const own = try scratch.alloc(u32, rows.len);
+        for (own, rows) |*to, row| to.* = if (chunk.rows) |r| r[row] else row;
+        return p.writeAll(ctx, scratch, column_types, &.{.{ .columns = chunk.columns, .rows = own, .part_of = part_of }}, tag);
+    }
+
+    /// Some rows of a chunk, all without `rows`, and the file of each
+    pub const Piece = struct { columns: []const Array, rows: ?[]const u32 = null, part_of: []const u8 };
+
+    /// Writes all pieces at once, so that each file gets more than a few rows.
+    pub fn writeAll(p: *Parts, ctx: *Context, scratch: Allocator, column_types: []const DataType, pieces: []const Piece, tag: u32) Error!void {
         const starts = try scratch.alloc(usize, p.files.len + 1);
         @memset(starts, 0);
-        for (part_of) |part| starts[part + 1] += 1;
+        for (pieces) |piece| for (piece.part_of) |part| {
+            starts[part + 1] += 1;
+        };
         for (starts[1..], starts[0..p.files.len]) |*b, a| b.* += a;
         const at = try scratch.dupe(usize, starts[0..p.files.len]);
-        const picks = try scratch.alloc(columnar.Pick, rows.len);
-        for (rows, part_of) |row, part| {
-            picks[at[part]] = .{ .row = if (chunk.rows) |r| r[row] else row };
+        const picks = try scratch.alloc(columnar.Pick, starts[p.files.len]);
+        for (pieces, 0..) |piece, n| for (piece.part_of, 0..) |part, i| {
+            picks[at[part]] = .{ .part = @intCast(n), .row = if (piece.rows) |rows| rows[i] else @intCast(i) };
             at[part] += 1;
+        };
+        // For each column those of all pieces
+        const sources = try scratch.alloc([]Array, column_types.len);
+        for (sources, 0..) |*source, c| {
+            source.* = try scratch.alloc(Array, pieces.len);
+            for (source.*, pieces) |*a, piece| a.* = piece.columns[c];
         }
-        for (p.files, p.locks, starts[0..p.files.len], starts[1..]) |*file, *lock, from, to| {
-            if (from == to) continue;
-            const columns = try scratch.alloc(Array, column_types.len);
-            for (columns, chunk.columns, column_types) |*out, column, t| {
-                out.* = columnar.copy(scratch, t, &.{column}, picks[from..to]) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    error.ValueTooLong => return ctx.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),
-                };
+        var copies: std.heap.ArenaAllocator = .init(ctx.allocator());
+        defer copies.deinit();
+        for (p.files, p.locks, starts[0..p.files.len], starts[1..]) |*file, *lock, first, last| {
+            var from = first;
+            while (from < last) {
+                const to = @min(last, from + ctx.batch_rows);
+                defer from = to;
+                _ = copies.reset(ctx.retained());
+                const columns = try copies.allocator().alloc(Array, column_types.len);
+                for (columns, sources, column_types) |*out, source, t| {
+                    out.* = columnar.copy(copies.allocator(), t, source, picks[from..to]) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.ValueTooLong => return ctx.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),
+                    };
+                }
+                lock.lockUncancelable(file.spill.io);
+                defer lock.unlock(file.spill.io);
+                try file.write(ctx, copies.allocator(), columns, to - from, tag);
             }
-            lock.lockUncancelable(file.spill.io);
-            defer lock.unlock(file.spill.io);
-            try file.write(ctx, scratch, columns, to - from, tag);
         }
+    }
+};
+
+/// Gives the rows of a file, a chunk at a time, and closes it at the end
+pub const FileReader = struct {
+    base: operators.Base,
+    file: File,
+    column_types: []const DataType,
+    at: usize = 0,
+
+    pub fn next(op: *FileReader) Error!?operators.Chunk {
+        if (op.at == op.file.chunks.items.len) return null;
+        op.at += 1;
+        _ = op.base.arena.reset(op.base.ctx.retained());
+        return try op.file.read(op.base.ctx, op.base.arena.allocator(), op.at - 1, op.column_types);
+    }
+    pub fn close(op: *FileReader) void {
+        op.file.close(op.base.ctx.allocator());
     }
 };
 
