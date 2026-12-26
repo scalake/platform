@@ -23,7 +23,7 @@ tasks:
   # pyarrow is the reference. It is a test tool and never ships.
   interop:
     description: Exchange batches with pyarrow. Needs uv
-    script: zig build interop && uv run --no-project --with pyarrow==27.0.0 python tests/interop.py
+    script: zig build interop -Dcpu=${ZIG_CPU:-native} && uv run --no-project --with pyarrow==27.0.0 python tests/interop.py
     toolchains: system
     inputs:
       - group://zig

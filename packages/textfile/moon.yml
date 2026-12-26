@@ -24,7 +24,7 @@ tasks:
   interop:
     description: Compare with Python's csv and json modules, on JSONTestSuite and random files. Needs uv
     script: >-
-      zig build interop fuzz-install &&
+      zig build interop fuzz-install -Dcpu=${ZIG_CPU:-native} &&
       uv run --no-project --with pyarrow==27.0.0 python tests/interop.py
     toolchains: system
     inputs:

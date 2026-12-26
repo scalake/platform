@@ -24,7 +24,7 @@ tasks:
   interop:
     description: Compare queries on files with DuckDB, and run TPC-H Q6 on local files and on S3 in memory, or MinIO with SCALAKE_S3=minio. Needs uv
     script: >-
-      zig build interop &&
+      zig build interop -Dcpu=${ZIG_CPU:-native} &&
       uv run --no-project --with duckdb==2.0.1 --with pyarrow==27.0.0 --with botocore==1.45.8 python tests/interop.py $INTEROP_PARTS
     toolchains: system
     inputs:

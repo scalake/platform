@@ -19,7 +19,7 @@ tasks:
   interop:
     description: Compare casts with DuckDB and time zones with zoneinfo. Needs uv
     script: >-
-      zig build interop &&
+      zig build interop -Dcpu=${ZIG_CPU:-native} &&
       uv run --no-project --with tzdata==2026.6 --with duckdb==2.0.1 --with pytz python tests/interop.py
     toolchains: system
     inputs:

@@ -13,7 +13,7 @@ tasks:
   interop:
     description: Compare our reading of TPC-H, TPC-DS and random statements with DuckDB and sqlglot. Needs uv
     script: >-
-      zig build interop fuzz-install &&
+      zig build interop fuzz-install -Dcpu=${ZIG_CPU:-native} &&
       uv run --no-project --with duckdb==2.0.1 --with sqlglot==30.41.0 python tests/interop.py
     toolchains: system
     inputs:

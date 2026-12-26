@@ -24,7 +24,7 @@ tasks:
   interop:
     description: Compare the names and types of our results with DuckDB. Needs uv
     script: >-
-      zig build interop &&
+      zig build interop -Dcpu=${ZIG_CPU:-native} &&
       uv run --no-project --with duckdb==2.0.1 python tests/interop.py
     toolchains: system
     inputs:

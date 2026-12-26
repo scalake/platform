@@ -13,6 +13,11 @@ concurrency:
   # Every commit on main gets a full result
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # The machines have different processors, and what Zig builds for one is of no
+  # use for another. All have this.
+  ZIG_CPU: x86_64_v3
+
 jobs:
   checks:
     runs-on: ubuntu-latest

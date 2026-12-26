@@ -13,7 +13,7 @@ tasks:
   interop:
     description: Compare every codec with the reference libraries. Needs uv
     script: >-
-      zig build interop &&
+      zig build interop -Dcpu=${ZIG_CPU:-native} &&
       uv run --no-project --with pyarrow==27.0.0 python tests/interop.py
     toolchains: system
     inputs:

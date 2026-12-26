@@ -24,7 +24,7 @@ tasks:
   interop:
     description: Compare with the CommonMark examples, markdown-it-py, commonmark.js and ruamel.yaml, and scan 100,000 files. Needs uv
     script: >-
-      zig build interop fuzz-install &&
+      zig build interop fuzz-install -Dcpu=${ZIG_CPU:-native} &&
       uv run --no-project --with markdown-it-py==4.2.0 --with ruamel.yaml==0.19.1 python tests/interop.py
     toolchains: [bun, system]
     inputs:

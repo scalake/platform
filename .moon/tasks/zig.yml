@@ -25,7 +25,8 @@ tasks:
 
   test:
     description: Run the tests
-    command: zig build test --summary all
+    # CI sets ZIG_CPU
+    script: zig build test --summary all -Dcpu=${ZIG_CPU:-native}
     toolchains: system
     inputs:
       - group://zig
