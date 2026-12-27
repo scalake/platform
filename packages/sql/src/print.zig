@@ -634,7 +634,9 @@ fn call(w: *Writer, c: ast.Call) Error!void {
         try expression(w, a.value);
     }
     if (c.order_by.len > 0) try orderBy(w, c.order_by, c.arguments.len > 0);
-    if (c.nulls) |n| try w.writeAll(if (n == .ignore) " IGNORE NULLS" else " RESPECT NULLS");
+    // Alone in the parentheses, IGNORE would be an argument
+    const is_empty = c.arguments.len == 0 and c.order_by.len == 0;
+    if (!is_empty) try nulls(w, c);
     try w.writeByte(')');
     if (c.within_group.len > 0) {
         try w.writeAll(" WITHIN GROUP (");
@@ -646,6 +648,7 @@ fn call(w: *Writer, c: ast.Call) Error!void {
         try expression(w, f.*);
         try w.writeByte(')');
     }
+    if (is_empty) try nulls(w, c);
     if (c.over) |over| {
         try w.writeAll(" OVER ");
         switch (over) {
@@ -653,6 +656,10 @@ fn call(w: *Writer, c: ast.Call) Error!void {
             .window => |o| try window(w, o),
         }
     }
+}
+
+fn nulls(w: *Writer, c: ast.Call) Error!void {
+    if (c.nulls) |n| try w.writeAll(if (n == .ignore) " IGNORE NULLS" else " RESPECT NULLS");
 }
 
 fn orderBy(w: *Writer, items: []const ast.Order, space: bool) Error!void {

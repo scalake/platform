@@ -127,6 +127,11 @@ const Parser = struct {
         return p.tokens[@min(p.i + n, p.tokens.len - 1)];
     }
 
+    fn isWord(p: *const Parser, n: usize, word: []const u8) bool {
+        const t = p.ahead(n);
+        return t.kind == .word and std.ascii.eqlIgnoreCase(t.text(p.source), word);
+    }
+
     fn advance(p: *Parser) Token {
         const t = p.tokens[p.i];
         switch (t.kind) {
@@ -1508,13 +1513,11 @@ const Parser = struct {
             while (p.acceptKind(.@".")) try parts.append(p.arena, try p.readName(.any));
             result.kind = if (p.peek().kind == .@"(") .{ .function = try p.readCall(parts.items) } else .{ .name = parts.items };
         }
-        if (p.peek().kind == .word and std.ascii.eqlIgnoreCase(p.peek().text(p.source), "version")) {
-            _ = p.advance();
-            try p.expect(.as);
-            if (!(p.peek().kind == .word and std.ascii.eqlIgnoreCase(p.peek().text(p.source), "of"))) return p.unexpected("OF");
-            _ = p.advance();
+        // Without AS OF it is the name of the table
+        if (p.isWord(0, "version") and p.ahead(1).keyword == .as and p.isWord(2, "of")) {
+            for (0..3) |_| _ = p.advance();
             result.version = try p.new(try p.expression());
-        } else if (p.peek().kind == .word and std.ascii.eqlIgnoreCase(p.peek().text(p.source), "timestamp") and p.ahead(1).keyword == .as) {
+        } else if (p.isWord(0, "timestamp") and p.ahead(1).keyword == .as and p.isWord(2, "of")) {
             return p.fail(p.peek().span, "TIMESTAMP AS OF is not supported yet", .{});
         }
         const has_as = p.accept(.as);

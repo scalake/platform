@@ -574,7 +574,7 @@ def pruning(seed):
                 pa.parquet.write_table(table, path, row_group_size=size, version=rnd.choice(["2.4", "2.6"]), write_page_index=rnd.random() < 0.8,
                                        store_decimal_as_integer=rnd.random() < 0.5, write_statistics=rnd.random() < 0.9,
                                        data_page_size=rnd.choice([50, 500, 1 << 20]), write_batch_size=rnd.choice([1, 7, 64, 1024]), data_page_version=rnd.choice(["1.0", "2.0"]),
-                                       use_dictionary=rnd.random() < 0.6, bloom_filter_options=filters, compression=rnd.choice(["none", "snappy", "zstd"]))
+                                       use_dictionary=rnd.random() < 0.6, dictionary_pagesize_limit=rnd.choice([30, 300, 1 << 20]), bloom_filter_options=filters, compression=rnd.choice(["none", "snappy", "zstd"]))
             else:
                 # Its own limit is 2,048 rows
                 db.sql(f"copy t to '{path}' (format parquet, row_group_size {size})")

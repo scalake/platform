@@ -23,6 +23,20 @@ pub fn plan(w: *Writer, p: logical.Plan) Error!void {
     try node(w, p.root, 1);
 }
 
+/// What a scan did, once it ran
+fn counted(w: *Writer, c: *const logical.Counts, depth: usize) Error!void {
+    if (c.runs.load(.monotonic) == 0) return;
+    try w.splatByteAll(' ', depth * 2 + 4);
+    try w.print("gave {d} rows", .{c.given.load(.monotonic)});
+    const files = c.files.load(.monotonic);
+    if (files > 0) try w.print(", opened {d} file{s}, read {d} of {d} bytes", .{ files, if (files == 1) "" else "s", c.fetched.load(.monotonic), c.size.load(.monotonic) });
+    const groups = c.groups.load(.monotonic);
+    if (groups > 0) try w.print(", skipped {d} of {d} row groups", .{ c.groups_skipped.load(.monotonic) + c.groups_filtered.load(.monotonic), groups });
+    const rows = c.rows_skipped.load(.monotonic);
+    if (rows > 0) try w.print(" and {d} of {d} rows in the others", .{ rows, c.rows.load(.monotonic) });
+    try w.writeByte('\n');
+}
+
 fn column(w: *Writer, c: Column) Error!void {
     // Long names are expressions, the number is enough
     if (c.name.len <= 40) return w.print("{s}#{d}", .{ c.name, c.id });
@@ -46,6 +60,7 @@ fn node(w: *Writer, n: *const Node, depth: usize) Error!void {
             try w.writeAll(" [");
             try columns(w, s.columns);
             try w.writeAll("]\n");
+            if (s.counts) |c| try counted(w, c, depth);
         },
         .values => |v| {
             try w.writeAll("Values [");

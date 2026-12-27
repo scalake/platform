@@ -93,6 +93,12 @@ test "a query over its memory limit goes on on disk" {
     try expectRun(&.{ "sql", "--spill-dir", exe, query }, .{ .code = 0, .stdout = "n\n300000\n" });
 }
 
+test "explain analyze runs the query and counts" {
+    try expectRun(&.{ "sql", "explain analyze select * from range(5) where range > 2" }, .{ .code = 0, .stdout = "2 rows in " });
+    try expectRun(&.{ "sql", "explain analyze select * from range(5) where range > 2" }, .{ .code = 0, .stdout = "gave 5 rows" });
+    try expectRun(&.{ "sql", "explain analyze select 1 / 0 + cast('x' as int)" }, .{ .code = 1, .stderr = "x" });
+}
+
 test "only pages from this computer get the token of the server" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

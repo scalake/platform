@@ -103,6 +103,22 @@ const Dictionary = struct {
     copied: std.ArrayList(u32) = .empty,
 };
 
+pub fn usesDictionary(encoding: format.Encoding) bool {
+    return encoding == .rle_dictionary or encoding == .plain_dictionary;
+}
+
+/// Whether one of the pages uses the dictionary, or cannot be read
+pub fn needDictionary(pages: thrift.Reader) bool {
+    var left = pages;
+    while (left.rest.len > 0) {
+        const header = left.read(std.testing.failing_allocator, format.PageHeader) catch return true;
+        _ = left.take(std.math.cast(usize, header.compressed_page_size) orelse return true) catch return true;
+        if (header.data_page_header) |h| if (usesDictionary(h.encoding)) return true;
+        if (header.data_page_header_v2) |h| if (usesDictionary(h.encoding)) return true;
+    }
+    return false;
+}
+
 pub const Reader = struct {
     gpa: Allocator,
     context: *compress.Context,

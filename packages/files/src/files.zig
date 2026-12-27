@@ -14,6 +14,7 @@ const Array = columnar.Array;
 const DataType = types.DataType;
 const Field = DataType.Field;
 const Io = std.Io;
+const Counts = plan.logical.Counts;
 const Request = plan.catalog.Request;
 const Value = types.Value;
 
@@ -436,6 +437,7 @@ const TableReader = struct {
     table: *const Table,
     positions: []const usize,
     check: ?exec.prune.Check,
+    counts: ?*Counts,
     /// The next file
     index: usize = 0,
     object: ?storage.Object = null,
@@ -453,7 +455,7 @@ const TableReader = struct {
         self.release();
         while (true) {
             if (self.current == .none and !try self.openNext(ctx)) return null;
-            const found = self.read(ctx, max_rows) catch |err| return self.failed(ctx, err);
+            const found = self.read(max_rows) catch |err| return self.failed(ctx, err);
             const batch = found orelse {
                 self.closeFile();
                 continue;
@@ -465,14 +467,14 @@ const TableReader = struct {
         }
     }
 
-    fn read(self: *TableReader, ctx: *exec.Context, max_rows: usize) !?*columnar.Batch {
+    fn read(self: *TableReader, max_rows: usize) !?*columnar.Batch {
         switch (self.current) {
             .none => unreachable,
             .parquet => |*p| while (true) {
                 if (p.reader == null) {
-                    p.group = nextGroup(ctx, &p.file, p.columns, self.check, p.group);
+                    p.group = nextGroup(self.counts, &p.file, p.columns, self.check, p.group);
                     if (p.group == p.file.row_groups.len) return null;
-                    p.reader = try openGroup(ctx, self.gpa, &p.file, p.columns, self.check, p.group);
+                    p.reader = try openGroup(self.counts, self.gpa, &p.file, p.columns, self.check, p.group);
                     p.group += 1;
                     if (p.reader == null) continue;
                 }
@@ -504,7 +506,7 @@ const TableReader = struct {
         if (self.index == t.list.len) return false;
         const file = t.list[self.index];
         self.index += 1;
-        self.object = file.store.open(file.key) catch |err| return self.failed(ctx, err);
+        self.object = openCounted(self.gpa, file, self.counts) catch |err| return self.failed(ctx, err);
         const object = self.object.?;
         switch (t.kind) {
             .iceberg => unreachable,
@@ -588,8 +590,36 @@ const TableReader = struct {
     }
 };
 
+/// Opens a file, and counts what is read of it
+fn openCounted(gpa: Allocator, file: File, counts: ?*Counts) !storage.Object {
+    const object = try file.store.open(file.key);
+    const to = counts orelse return object;
+    errdefer object.close();
+    const Counted = struct {
+        gpa: Allocator,
+        object: storage.Object,
+        counts: *Counts,
+
+        fn read(context: *anyopaque, ranges: []const storage.Range) storage.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            for (ranges) |r| self.counts.add(.fetched, r.buffer.len);
+            return self.object.read(ranges);
+        }
+        fn close(context: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.object.close();
+            self.gpa.destroy(self);
+        }
+    };
+    const self = try gpa.create(Counted);
+    self.* = .{ .gpa = gpa, .object = object, .counts = to };
+    to.add(.files, 1);
+    to.add(.size, object.size);
+    return .{ .context = self, .vtable = &.{ .read = Counted.read, .close = Counted.close }, .size = object.size, .etag = object.etag };
+}
+
 /// The first row group from `first` on that may have a row that is wanted
-fn nextGroup(ctx: *exec.Context, file: *const parquet.File, columns: []const usize, check: ?exec.prune.Check, first: usize) usize {
+fn nextGroup(counts: ?*Counts, file: *const parquet.File, columns: []const usize, check: ?exec.prune.Check, first: usize) usize {
     const Group = struct {
         file: *const parquet.File,
         columns: []const usize,
@@ -603,7 +633,7 @@ fn nextGroup(ctx: *exec.Context, file: *const parquet.File, columns: []const usi
     var i = first;
     while (i < file.row_groups.len) : (i += 1) {
         const wanted = if (check) |c| exec.prune.mayBeTrue(c, Group{ .file = file, .columns = columns, .index = i }) else true;
-        if (ctx.pruned) |p| {
+        if (counts) |p| {
             _ = p.groups.fetchAdd(1, .monotonic);
             if (!wanted) _ = p.groups_skipped.fetchAdd(1, .monotonic);
         }
@@ -650,7 +680,7 @@ const Filters = struct {
 
 /// The rows of a group that may be wanted. Null if its bloom filters or the page
 /// index say that there are none.
-fn openGroup(ctx: *exec.Context, gpa: Allocator, file: *const parquet.File, columns: []const usize, check: ?exec.prune.Check, group: usize) parquet.Error!?parquet.RowGroup {
+fn openGroup(counts: ?*Counts, gpa: Allocator, file: *const parquet.File, columns: []const usize, check: ?exec.prune.Check, group: usize) parquet.Error!?parquet.RowGroup {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -661,7 +691,7 @@ fn openGroup(ctx: *exec.Context, gpa: Allocator, file: *const parquet.File, colu
         var filters: Filters = .{ .arena = arena, .file = file, .columns = columns, .group = group, .found = try arena.alloc(?(?parquet.File.Filter), columns.len) };
         @memset(filters.found, null);
         const wanted = exec.prune.mayBeTrue(c, &filters);
-        if (ctx.pruned) |p| {
+        if (counts) |p| {
             _ = p.bytes.fetchAdd(filters.bytes, .monotonic);
             if (!wanted) _ = p.groups_filtered.fetchAdd(1, .monotonic);
         }
@@ -686,7 +716,7 @@ fn openGroup(ctx: *exec.Context, gpa: Allocator, file: *const parquet.File, colu
             }
         };
         const rows = try index.select(arena, Wanted{ .check = c });
-        if (ctx.pruned) |p| {
+        if (counts) |p| {
             _ = p.bytes.fetchAdd(index.bytes, .monotonic);
             _ = p.rows.fetchAdd(index.rows, .monotonic);
             var left = index.rows;
@@ -697,7 +727,7 @@ fn openGroup(ctx: *exec.Context, gpa: Allocator, file: *const parquet.File, colu
         if (rows.len > 1 or rows[0].from > 0 or rows[0].to < index.rows) options.some = .{ .index = &index, .rows = rows };
     };
     const out = try file.rowGroup(gpa, group, options);
-    if (ctx.pruned) |p| _ = p.bytes.fetchAdd(out.bytes, .monotonic);
+    if (counts) |p| _ = p.bytes.fetchAdd(out.bytes, .monotonic);
     return out;
 }
 
@@ -738,6 +768,7 @@ const Pieces = struct {
     table: *const Table,
     positions: []const usize,
     check: ?exec.prune.Check,
+    counts: ?*Counts,
     mutex: std.Io.Mutex = .init,
     /// The next row group, and its file
     group: usize = 0,
@@ -766,7 +797,7 @@ const Pieces = struct {
         const t: *const Table = @ptrCast(@alignCast(context));
         const gpa = ctx.allocator();
         const self = try gpa.create(Pieces);
-        self.* = .{ .gpa = gpa, .table = t, .positions = request.positions, .check = request.check };
+        self.* = .{ .gpa = gpa, .table = t, .positions = request.positions, .check = request.check, .counts = request.counts };
         errdefer close(self);
         // Only the number of files is known of more than one
         var orders: u64 = @as(u64, t.list.len) << 32;
@@ -779,7 +810,7 @@ const Pieces = struct {
 
     fn open(self: *Pieces, ctx: *exec.Context, index: usize) exec.Error!*Opened {
         const file = self.table.list[index];
-        const object = file.store.open(file.key) catch |err| return unreadable(ctx, file, null, err);
+        const object = openCounted(self.gpa, file, self.counts) catch |err| return unreadable(ctx, file, null, err);
         errdefer object.close();
         const o = try self.gpa.create(Opened);
         errdefer self.gpa.destroy(o);
@@ -799,7 +830,7 @@ const Pieces = struct {
                 self.current = try self.open(ctx, self.index);
             }
             const o = self.current.?;
-            self.group = nextGroup(ctx, &o.file, o.columns, self.check, self.group);
+            self.group = nextGroup(self.counts, &o.file, o.columns, self.check, self.group);
             if (self.group < o.file.row_groups.len) {
                 defer self.group += 1;
                 _ = o.users.fetchAdd(1, .monotonic);
@@ -846,7 +877,7 @@ const PieceReader = struct {
             ctx.order = order;
             if (self.rows == null) {
                 try ctx.check();
-                self.rows = openGroup(ctx, self.gpa, &p.opened.file, p.opened.columns, self.pieces.check, p.group) catch |err| return unreadable(ctx, file, null, err);
+                self.rows = openGroup(self.pieces.counts, self.gpa, &p.opened.file, p.opened.columns, self.pieces.check, p.group) catch |err| return unreadable(ctx, file, null, err);
                 if (self.rows == null) {
                     self.done();
                     continue;
@@ -898,6 +929,6 @@ fn open(context: *const anyopaque, ctx: *exec.Context, request: exec.Source.Requ
     const t: *const Table = @ptrCast(@alignCast(context));
     const self = try ctx.allocator().create(TableReader);
     errdefer ctx.allocator().destroy(self);
-    self.* = .{ .gpa = ctx.allocator(), .table = t, .positions = request.positions, .check = request.check, .columns = try ctx.allocator().alloc(Array, request.positions.len) };
+    self.* = .{ .gpa = ctx.allocator(), .table = t, .positions = request.positions, .check = request.check, .counts = request.counts, .columns = try ctx.allocator().alloc(Array, request.positions.len) };
     return .{ .context = self, .vtable = &.{ .next = TableReader.nextRows, .close = TableReader.close } };
 }

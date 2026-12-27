@@ -25,6 +25,7 @@ const Allocator = std.mem.Allocator;
 const Array = columnar.Array;
 const Expr = plan.logical.Expr;
 const Id = plan.logical.Id;
+const Counts = plan.logical.Counts;
 const Node = plan.logical.Node;
 
 /// Failed: `Context.fault` says why.
@@ -66,8 +67,10 @@ pub const Context = struct {
     stop: ?*const Stop = null,
     /// `rows_read` of the query
     rows_total: ?*std.atomic.Value(u64) = null,
-    /// Counts what scans read and leave out, if someone wants to know
-    pruned: ?*Pruned = null,
+    /// Counts what all scans read and leave out, if someone wants to know
+    pruned: ?*Counts = null,
+    /// Each scan counts for itself instead
+    analyze: bool = false,
     /// Of the rows that were read last
     order: u64 = 0,
     /// While operators are built: the rows of each `with` around them
@@ -187,19 +190,6 @@ pub const Stop = struct {
 };
 
 /// Where the rows of a table come from. `Table.source` points to one.
-/// Pieces of files, as row groups, that scans came to
-pub const Pruned = struct {
-    groups: std.atomic.Value(u64) = .init(0),
-    groups_skipped: std.atomic.Value(u64) = .init(0),
-    /// Left out as a bloom filter does not have a value
-    groups_filtered: std.atomic.Value(u64) = .init(0),
-    /// Of groups with a page index that were not skipped
-    rows: std.atomic.Value(u64) = .init(0),
-    rows_skipped: std.atomic.Value(u64) = .init(0),
-    /// Fetched, without footers
-    bytes: std.atomic.Value(u64) = .init(0),
-};
-
 pub const Source = struct {
     context: *const anyopaque,
     /// The reader gives the columns at these positions of the table, in this order.
@@ -213,10 +203,16 @@ pub const Source = struct {
         /// Rows that cannot meet it need not be given. Its columns are those of
         /// `positions`, in that order.
         check: ?prune.Check = null,
+        counts: ?*Counts = null,
     };
 
-    fn request(arena: Allocator, s: Node.Scan) Error!Request {
-        return .{ .positions = s.positions, .check = try prune.checkOf(arena, s.columns, s.conditions) };
+    fn request(ctx: *const Context, arena: Allocator, s: Node.Scan) Error!Request {
+        Counts.add(countsOf(ctx, s), .runs, 1);
+        return .{ .positions = s.positions, .check = try prune.checkOf(arena, s.columns, s.conditions), .counts = countsOf(ctx, s) };
+    }
+
+    fn countsOf(ctx: *const Context, s: Node.Scan) ?*Counts {
+        return if (ctx.analyze) s.counts else ctx.pruned;
     }
 };
 
@@ -349,6 +345,8 @@ pub const Query = struct {
     root: Operator,
     /// Where each column of the result is in a chunk
     order: []const usize,
+    /// What runs. It lives as long as the query.
+    plan: plan.Plan,
     /// After an error or the end there is nothing more
     done: bool = false,
 
@@ -369,7 +367,7 @@ pub const Query = struct {
         const flat = if (ctx.optimize) try optimize.optimize(ctx, arena, p) else try unnest.unnest(ctx, arena, p);
         const root = try build(ctx, arena, flat.root);
         for (order, p.columns) |*at, column| at.* = std.mem.indexOfScalar(Id, root.ids, column.id).?;
-        return .{ .arena = arena_state, .ctx = ctx, .root = root, .order = order };
+        return .{ .arena = arena_state, .ctx = ctx, .root = root, .order = order, .plan = flat };
     }
 
     pub fn close(q: *Query) void {
@@ -487,7 +485,7 @@ fn split(b: *crews.Builder, node: *const Node) Error!crews.Pipe {
         .scan => |s| {
             const source: *const Source = @ptrCast(@alignCast(s.source.?));
             const pieces = try arena.create(Split);
-            pieces.* = try source.split.?(source.context, ctx, try Source.request(arena, s));
+            pieces.* = try source.split.?(source.context, ctx, try Source.request(ctx, arena, s));
             {
                 errdefer pieces.vtable.close(pieces.context);
                 try b.commons.append(arena, .{ .context = pieces.context, .close = pieces.vtable.close });
@@ -495,14 +493,15 @@ fn split(b: *crews.Builder, node: *const Node) Error!crews.Pipe {
             const count: usize = @intCast(std.math.clamp(pieces.orders, 1, ctx.threads));
             const Make = struct {
                 pieces: *Split,
+                counts: ?*Counts,
                 ids: []const Id,
                 fn make(m: @This(), own: *Context, a: Allocator, _: usize) Error!Operator {
                     const self = try a.create(Scan);
-                    self.* = .{ .base = .init(own), .reader = try m.pieces.vtable.reader(m.pieces.context, own) };
+                    self.* = .{ .base = .init(own), .reader = try m.pieces.vtable.reader(m.pieces.context, own), .counts = m.counts };
                     return .of(Scan, self, m.ids);
                 }
             };
-            return several(b, count, Make{ .pieces = pieces, .ids = try idsOf(arena, s.columns) }, &pieces.orders);
+            return several(b, count, Make{ .pieces = pieces, .counts = Source.countsOf(ctx, s), .ids = try idsOf(arena, s.columns) }, &pieces.orders);
         },
         .filter => |f| {
             const input = try split(b, f.input);
@@ -755,7 +754,7 @@ fn buildOne(ctx: *Context, arena: Allocator, node: *const Node, keep: ?usize) Er
                 return ctx.fail(.{ .start = 0, .end = 0 }, "the table {s} has no rows to read", .{s.table})));
             const self = try arena.create(Scan);
             const ids = try idsOf(arena, s.columns);
-            self.* = .{ .base = .init(ctx), .reader = try source.open(source.context, ctx, try Source.request(arena, s)) };
+            self.* = .{ .base = .init(ctx), .reader = try source.open(source.context, ctx, try Source.request(ctx, arena, s)), .counts = Source.countsOf(ctx, s) };
             return .of(Scan, self, ids);
         },
         .filter => |f| {
@@ -882,11 +881,13 @@ fn buildOne(ctx: *Context, arena: Allocator, node: *const Node, keep: ?usize) Er
 const Scan = struct {
     base: Base,
     reader: Reader,
+    counts: ?*Counts,
 
     fn next(op: *Scan) Error!?Chunk {
         const rows = try op.reader.vtable.next(op.reader.context, op.base.ctx, op.base.ctx.batch_rows) orelse return null;
         const ctx = op.base.ctx;
         ctx.order = rows.order;
+        Counts.add(op.counts, .given, rows.length);
         _ = (ctx.rows_total orelse &ctx.rows_read).fetchAdd(rows.length, .monotonic);
         return .{ .columns = rows.columns, .length = rows.length, .order = rows.order };
     }

@@ -19,7 +19,7 @@ const Session = struct {
     context: exec.Context = undefined,
     columns: []const plan.logical.Column = &.{},
     query: ?exec.Query = null,
-    pruned: exec.operators.Pruned = .{},
+    pruned: plan.logical.Counts = .{},
     optimize: bool = true,
 };
 

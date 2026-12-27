@@ -54,6 +54,7 @@ pub const Crew = struct {
             c.cancel = ctx.cancel;
             c.stop = &crew.stop;
             c.pruned = ctx.pruned;
+            c.analyze = ctx.analyze;
             c.rows_total = ctx.rows_total orelse &ctx.rows_read;
         }
         return contexts;

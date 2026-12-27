@@ -240,6 +240,18 @@ pub const File = struct {
         var bytes: u64 = 0;
         for (ranges.items) |r| bytes += r.buffer.len;
         try self.object.read(ranges.items);
+        if (options.some != null) {
+            ranges.clearRetainingCapacity();
+            for (picked) |*p| for (p.leaves) |*leaf| if (leaf.late) |offset| {
+                const size = leaf.chunk.len - leaf.reader.pages.rest.len;
+                if (column.needDictionary(leaf.reader.pages)) {
+                    leaf.reader.pages = .{ .rest = leaf.chunk };
+                    try ranges.append(gpa, .{ .offset = offset, .buffer = leaf.chunk[0..size] });
+                    bytes += size;
+                }
+            };
+            if (ranges.items.len > 0) try self.object.read(ranges.items);
+        }
         return .{ .gpa = gpa, .context = context, .columns = picked, .wanted = wanted, .is_whole = options.some == null, .bytes = bytes };
     }
 
@@ -268,7 +280,9 @@ pub const File = struct {
         errdefer gpa.free(skips);
         @memset(skips, 0);
 
-        if (before > 0) try ranges.append(gpa, .{ .offset = start, .buffer = bytes[0..before] });
+        // A large dictionary waits until a page is there that uses it
+        const is_late = before > late_dictionary and chosen.items.len > 0 and someWithout(meta);
+        if (before > 0 and !is_late) try ranges.append(gpa, .{ .offset = start, .buffer = bytes[0..before] });
         var at = before;
         for (chosen.items, page_rows) |i, *n| {
             const length: usize = @intCast(pages[i].compressed_page_size);
@@ -287,7 +301,20 @@ pub const File = struct {
         }
         var reader: column.Reader = try .init(gpa, context, leaf, meta, bytes, verify);
         reader.page_rows = page_rows;
-        return .{ .chunk = bytes, .reader = reader, .output = .{ .gpa = gpa, .arena = gpa }, .page_rows = page_rows, .skips = skips };
+        if (is_late) reader.pages = .{ .rest = bytes[before..] };
+        return .{ .late = if (is_late) start else null, .chunk = bytes, .reader = reader, .output = .{ .gpa = gpa, .arena = gpa }, .page_rows = page_rows, .skips = skips };
+    }
+
+    /// Bytes that are worth another request
+    const late_dictionary = 64 << 10;
+
+    /// Whether the file says that it has pages that do not use the dictionary
+    fn someWithout(meta: format.ColumnMetaData) bool {
+        for (meta.encoding_stats orelse return false) |s| {
+            const has_data = s.page_type == .data_page or s.page_type == .data_page_v2;
+            if (has_data and s.count > 0 and !column.usesDictionary(s.encoding)) return true;
+        }
+        return false;
     }
 
     pub fn locate(self: *const File, chunk: format.ColumnChunk) Error!struct { format.ColumnMetaData, u64, usize } {
@@ -332,6 +359,8 @@ const Picked = struct {
         chunk: []u8,
         reader: column.Reader,
         output: column.Output,
+        /// Where the dictionary is, if it was not fetched with the pages
+        late: ?u64 = null,
         // If only some pages were fetched:
         page_rows: []const u64 = &.{},
         /// Rows to leave out before each range

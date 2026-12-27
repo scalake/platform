@@ -105,6 +105,36 @@ pub const WindowCall = struct {
     pub const Bound = union(enum) { unbounded_preceding, preceding: Expr, current, following: Expr, unbounded_following };
 };
 
+/// What a scan did. Threads may count at the same time.
+pub const Counts = struct {
+    const Counter = std.atomic.Value(u64);
+
+    /// How often it was started
+    runs: Counter = .init(0),
+    /// Files that were opened, and their bytes
+    files: Counter = .init(0),
+    size: Counter = .init(0),
+    /// Asked of the files, with footers and indexes. S3 may send more, as one
+    /// request also takes what is between two pieces that are close.
+    fetched: Counter = .init(0),
+    /// Row groups that it came to
+    groups: Counter = .init(0),
+    groups_skipped: Counter = .init(0),
+    /// Left out as a bloom filter does not have a value
+    groups_filtered: Counter = .init(0),
+    /// Of groups with a page index that were not skipped
+    rows: Counter = .init(0),
+    rows_skipped: Counter = .init(0),
+    /// Fetched, without footers
+    bytes: Counter = .init(0),
+    /// Rows that it gave
+    given: Counter = .init(0),
+
+    pub fn add(c: ?*Counts, comptime what: std.meta.FieldEnum(Counts), n: u64) void {
+        if (c) |counts| _ = @field(counts, @tagName(what)).fetchAdd(n, .monotonic);
+    }
+};
+
 pub const Node = union(enum) {
     /// One row without columns
     one,
@@ -156,6 +186,8 @@ pub const Node = union(enum) {
         /// Only rows that meet all of them are of use. The filter above still asks
         /// them, so the source may give others too.
         conditions: []const Expr = &.{},
+        /// For EXPLAIN ANALYZE
+        counts: ?*Counts = null,
     };
 };
 

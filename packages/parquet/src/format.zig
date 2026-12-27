@@ -157,6 +157,13 @@ pub const Statistics = struct {
     pub const ids = .{ 3, 5, 6, 7, 8, 9 };
 };
 
+pub const PageEncodingStats = struct {
+    page_type: PageType,
+    encoding: Encoding,
+    count: i32,
+    pub const ids = .{ 1, 2, 3 };
+};
+
 pub const ColumnMetaData = struct {
     type: Type,
     encodings: ?[]const Encoding = null,
@@ -168,9 +175,10 @@ pub const ColumnMetaData = struct {
     data_page_offset: i64,
     dictionary_page_offset: ?i64 = null,
     statistics: ?Statistics = null,
+    encoding_stats: ?[]const PageEncodingStats = null,
     bloom_filter_offset: ?i64 = null,
     bloom_filter_length: ?i32 = null,
-    pub const ids = .{ 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 14, 15 };
+    pub const ids = .{ 1, 2, 3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 15 };
 };
 
 pub const ColumnChunk = struct {

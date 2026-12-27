@@ -68,6 +68,9 @@ test "definitions and changes" {
         .{ "drop table if exists a, b cascade", "DROP TABLE IF EXISTS a, b CASCADE" },
         .{ "explain analyze select 1", "EXPLAIN ANALYZE SELECT 1" },
         .{ "select * from notes version as of 12", "SELECT * FROM notes VERSION AS OF 12" },
+        .{ "select * from notes version", "SELECT * FROM notes AS version" },
+        .{ "select * from a version join b on true", "SELECT * FROM (a AS version JOIN b ON TRUE)" },
+        .{ "select row_number() ignore nulls over w, first(a ignore nulls) from t", "SELECT row_number() IGNORE NULLS OVER w, first(a IGNORE NULLS) FROM t" },
     });
 }
 

@@ -19,6 +19,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -92,6 +93,8 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     # One bucket. Every object is (content, etag, metadata).
     lock, objects, uploads = threading.Lock(), {}, {}
+    # Bytes of objects that were asked for, by key
+    sent = Counter()
 
     def log_message(self, *_):
         pass
@@ -162,11 +165,15 @@ class Handler(BaseHTTPRequestHandler):
             raise Refused(412, "PreconditionFailed")
         headers = {"ETag": etag, **metadata}
         if not (range := self.headers.get("Range")):
+            if self.command == "GET":
+                self.sent[key] += len(content)
             return 200, content, headers
         first, last = map(int, re.fullmatch(r"bytes=(\d+)-(\d+)", range).groups())
         if first >= len(content) or last < first:
             raise Refused(416, "InvalidRange")
         last = min(last, len(content) - 1)
+        if self.command == "GET":
+            self.sent[key] += last + 1 - first
         return 206, memoryview(content)[first : last + 1], headers | {"Content-Range": f"bytes {first}-{last}/{len(content)}"}
 
     head = get

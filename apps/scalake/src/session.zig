@@ -106,7 +106,7 @@ pub const Session = struct {
         if (inner.kind == .create_table or inner.kind == .insert or inner.kind == .update or inner.kind == .delete or inner.kind == .merge) {
             return s.writeTable(arena, inner, ctx);
         }
-        if (inner.kind != .query or (explains and statement.kind.explain.analyze)) {
+        if (inner.kind != .query) {
             return ctx.fail(statement.span, "only queries, CREATE TABLE, INSERT, UPDATE, DELETE, MERGE and EXPLAIN can run yet", .{});
         }
         var files: Files = .init(s.gpa, s.io, s.environ);
@@ -125,7 +125,15 @@ pub const Session = struct {
         };
         if (explains) {
             var text: Writer.Allocating = .init(arena);
-            plan.explain(&text.writer, try exec.optimize(ctx, arena, p)) catch return error.OutOfMemory;
+            if (statement.kind.explain.analyze) {
+                ctx.analyze = true;
+                var query: exec.Query = try .open(ctx, p);
+                defer query.close();
+                var count: u64 = 0;
+                while (try query.next()) |chunk| count += chunk.length;
+                plan.explain(&text.writer, query.plan) catch return error.OutOfMemory;
+                text.writer.print("{f} in {f}\n", .{ Rows{ .n = count }, Seconds.since(started, s.io) }) catch return error.OutOfMemory;
+            } else plan.explain(&text.writer, try exec.optimize(ctx, arena, p)) catch return error.OutOfMemory;
             progress.stop();
             return width.writeSafe(s.out, text.written(), .lines);
         }

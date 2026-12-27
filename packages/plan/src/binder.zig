@@ -1853,7 +1853,9 @@ const Binder = struct {
             position.* = i;
         }
         const scan = try b.arena.create(Node);
-        scan.* = .{ .scan = .{ .table = found.name, .alias = if (t.alias) |a| a.text else null, .columns = columns, .positions = positions, .source = found.source } };
+        const counts = try b.arena.create(logical.Counts);
+        counts.* = .{};
+        scan.* = .{ .scan = .{ .counts = counts, .table = found.name, .alias = if (t.alias) |a| a.text else null, .columns = columns, .positions = positions, .source = found.source } };
         try b.scans.append(b.arena, scan);
         return b.aliased(scan, columns, t, path);
     }
