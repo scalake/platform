@@ -92,12 +92,19 @@ fn numbers(ev: *Evaluator, to: DataType, a: columnar.Array) Error!?columnar.Arra
                     for (out[1], in) |*o, v| {
                         // Both exact in a double, so the quotient is rounded once
                         if (k == .decimal and @abs(v) > 1 << 53) return null;
-                        o.* = @as(f64, @floatFromInt(v)) / unit;
+                        // The machine has no instruction for one of 128 bits
+                        const small = if (k == .decimal) @as(i64, @truncate(v)) else v;
+                        o.* = @as(f64, @floatFromInt(small)) / unit;
                     }
                     return out[0];
                 },
                 .decimal => |d| {
                     if (d.scale < from_scale) return null;
+                    if (k == .decimal and d.scale == from_scale and d.precision >= a.type.decimal.precision) {
+                        var same = a;
+                        same.type = to;
+                        return same;
+                    }
                     const out = try result(ev, i128, to, a);
                     const factor = types.decimal.pow10(d.scale - from_scale);
                     const limit = @abs(types.decimal.pow10(d.precision));
@@ -128,7 +135,7 @@ fn numbers(ev: *Evaluator, to: DataType, a: columnar.Array) Error!?columnar.Arra
 }
 
 fn result(ev: *Evaluator, comptime T: type, to: DataType, a: columnar.Array) Error!struct { columnar.Array, []T } {
-    const data = try columnar.allocBuffer(ev.arena, a.length * @sizeOf(T));
+    const data = try columnar.allocUnfilled(ev.arena, u8, .@"64", @max(1, a.length) * @sizeOf(T));
     const values: [*]T = @ptrCast(data.ptr);
     var out: columnar.Array = .{ .type = to, .length = a.length, .data = data.ptr };
     try functionsValidity(ev, &out, &.{.{ .array = a }});

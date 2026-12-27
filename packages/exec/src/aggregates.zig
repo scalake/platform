@@ -208,6 +208,17 @@ const SumWhole = struct {
         switch (a.type) {
             inline .int8, .int16, .int32, .int64, .uint8, .uint16, .uint32, .uint64, .decimal => |_, k| {
                 const values = a.values(k);
+                if (u.rows == null and a.null_count == 0) {
+                    const sums = s.sums.items;
+                    const seen = s.seen.items;
+                    for (u.groups, values[0..u.groups.len]) |g, v| {
+                        const sum = sums[g] + v;
+                        sums[g] = sum;
+                        seen[g] = true;
+                        if (@abs(sum) >= limit) return u.ctx.fail(u.span, "the sum has more than 38 digits", .{});
+                    }
+                    return;
+                }
                 for (u.groups, 0..) |g, i| {
                     const row = u.row(i);
                     if (a.isNull(row)) continue;
@@ -250,6 +261,15 @@ const SumFloat = struct {
         switch (a.type) {
             inline .float32, .float64 => |_, k| {
                 const values = a.values(k);
+                if (u.rows == null and a.null_count == 0) {
+                    const sums = s.sums.items;
+                    const counts = s.counts.items;
+                    for (u.groups, values[0..u.groups.len]) |g, v| {
+                        sums[g] += v;
+                        counts[g] += 1;
+                    }
+                    return;
+                }
                 for (u.groups, 0..) |g, i| {
                     const row = u.row(i);
                     if (a.isNull(row)) continue;

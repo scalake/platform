@@ -25,6 +25,8 @@ pub fn decompress(in: []const u8, out: *Output) Error!void {
     if (length > out.limit - out.len) return error.TooLong;
     const start = out.len;
     while (i < in.len) {
+        i = try hurry(in, i, out, start, length);
+        if (i == in.len) break;
         const tag = in[i];
         i += 1;
         if (tag & 3 == 0) {
@@ -58,6 +60,50 @@ pub fn decompress(in: []const u8, out: *Output) Error!void {
         try out.repeat(start, distance, n);
     }
     if (out.len - start != length) return error.Corrupt;
+}
+
+/// Does the same for as long as both sides have room for more than is needed, so that
+/// 16 bytes are copied where there are fewer. Returns where it stopped.
+fn hurry(in: []const u8, first: usize, out: *Output, start: usize, length: usize) error{Corrupt}!usize {
+    // The largest element is 64 bytes long, and its last 16 may begin with its end.
+    const room = 80;
+    var i = first;
+    var at = out.len;
+    defer out.len = at;
+    const end = @min(start + length, out.bytes.len);
+    if (end < room or in.len < 32) return i;
+    const to = out.bytes;
+    while (i <= in.len - 32 and at <= end - room) {
+        const tag = in[i];
+        if (tag & 3 == 0) {
+            const n = @as(usize, tag >> 2) + 1;
+            if (n > 16) return i;
+            to[at..][0..16].* = in[i + 1 ..][0..16].*;
+            i += 1 + n;
+            at += n;
+            continue;
+        }
+        const n: usize, const distance: usize = switch (@as(u2, @truncate(tag))) {
+            0 => unreachable,
+            1 => .{ 4 + @as(usize, tag >> 2 & 7), @as(usize, tag >> 5) << 8 | in[i + 1] },
+            2 => .{ 1 + @as(usize, tag >> 2), std.mem.readInt(u16, in[i + 1 ..][0..2], .little) },
+            3 => .{ 1 + @as(usize, tag >> 2), std.mem.readInt(u32, in[i + 1 ..][0..4], .little) },
+        };
+        i += @as(usize, 1) + ([4]u8{ 0, 1, 2, 4 })[tag & 3];
+        if (distance == 0 or distance > at - start) return error.Corrupt;
+        const from = at - distance;
+        if (distance >= 16) {
+            var k: usize = 0;
+            while (k < n) : (k += 16) to[at + k ..][0..16].* = to[from + k ..][0..16].*;
+        } else if (distance >= 8) {
+            var k: usize = 0;
+            while (k < n) : (k += 8) to[at + k ..][0..8].* = to[from + k ..][0..8].*;
+        } else for (0..n) |k| {
+            to[at + k] = to[from + k];
+        }
+        at += n;
+    }
+    return i;
 }
 
 /// Matches do not reach across blocks, so a position fits 16 bits.

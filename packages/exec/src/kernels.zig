@@ -110,6 +110,31 @@ inline fn calculateLoop(comptime op: Arithmetic, comptime T: type, comptime simd
         }
         failed = @reduce(.Or, bad) != 0;
     }
+    if (simd and T == i128 and op != .div) {
+        var bad: u1 = 0;
+        while (i < out.len) : (i += 1) {
+            const x = a.at(i);
+            const y = b.at(i);
+            if (op == .mul) {
+                // Nearly all decimals are short, and then their product always fits
+                const short_x: i64 = @truncate(x);
+                const short_y: i64 = @truncate(y);
+                if (short_x == x and short_y == y) {
+                    out[i] = std.math.mulWide(i64, short_x, short_y);
+                    continue;
+                }
+            }
+            const result = switch (op) {
+                .add => @addWithOverflow(x, y),
+                .sub => @subWithOverflow(x, y),
+                .mul => @mulWithOverflow(x, y),
+                .div => comptime unreachable,
+            };
+            out[i] = result[0];
+            bad |= result[1];
+        }
+        return bad != 0;
+    }
     while (i < out.len) : (i += 1) {
         out[i] = calculateOne(op, T, a.at(i), b.at(i)) orelse blk: {
             failed = true;
@@ -191,6 +216,7 @@ test "SIMD and scalar paths agree" {
                     0 => std.math.maxInt(T),
                     1 => std.math.minInt(T),
                     2 => r.int(T),
+                    3, 4 => std.math.cast(T, r.int(i64)) orelse 1,
                     else => r.uintLessThan(u7, 5),
                 };
             };

@@ -23,6 +23,49 @@ inline fn bitsAt(in: []const u8, bit: usize, width: u7) u64 {
     return @truncate(std.mem.readInt(u128, &padded, .little) >> shift & mask);
 }
 
+/// Values that start with a byte, 8 at a time. After the last there must be 8 bytes
+/// more, as each is read with what follows it.
+fn unpack(comptime T: type, comptime width: usize, in: []const u8, out: []T) void {
+    const groups = out.len / 8;
+    if (groups == 0) return;
+    std.debug.assert(in.len >= groups * width + 8);
+    const mask = (1 << width) - 1;
+    for (0..groups) |g| {
+        const from = in[g * width ..][0 .. width + 8];
+        const to = out[g * 8 ..][0..8];
+        inline for (0..8) |k| {
+            const bit = k * width;
+            to[k] = @intCast(std.mem.readInt(u32, from[bit / 8 ..][0..4], .little) >> (bit % 8) & mask);
+        }
+    }
+}
+
+test "values are unpacked in any pieces" {
+    const gpa = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(5);
+    const random = prng.random();
+    for (1..33) |width| {
+        const count = 8 * 40;
+        const in = try gpa.alloc(u8, 2 + 40 * width);
+        defer gpa.free(in);
+        random.bytes(in);
+        // Bit-packed groups, 40 of them
+        in[0] = 40 << 1 | 1;
+        const bytes = in[1..][0 .. 40 * width];
+        for (0..50) |_| {
+            var hybrid: Hybrid = .{ .in = .{ .rest = in[0 .. 1 + bytes.len] }, .width = @intCast(width) };
+            var out: [count]u32 = undefined;
+            var done: usize = 0;
+            while (done < count) {
+                const n = random.intRangeAtMost(usize, 1, @min(count - done, random.uintLessThan(usize, 100) + 1));
+                try hybrid.read(u32, out[done..][0..n]);
+                done += n;
+            }
+            for (out, 0..) |v, i| try std.testing.expectEqual(bitsAt(bytes, i * width, @intCast(width)), v);
+        }
+    }
+}
+
 /// Runs of one value mixed with bit-packed values.
 pub const Hybrid = struct {
     in: Reader,
@@ -49,14 +92,30 @@ pub const Hybrid = struct {
             if (self.literals) |literals| {
                 // The last run may be cut off, as long as nobody needs the rest
                 if (part.len > (literals.len * 8 - self.bit) / self.width) return error.Corrupt;
-                for (part) |*v| {
-                    v.* = std.math.cast(T, bitsAt(literals, self.bit, self.width)) orelse return error.Corrupt;
-                    self.bit += self.width;
+                var at: usize = 0;
+                // Up to a byte that a value starts with. From there on, 8 of them
+                // take as many bytes as each has bits.
+                while (at < part.len and self.bit % 8 != 0) : (at += 1) try self.one(T, literals, &part[at]);
+                switch (self.width) {
+                    inline 1...@min(@bitSizeOf(T), 24) => |width| {
+                        const from = literals[self.bit / 8 ..];
+                        const groups = @min((part.len - at) / 8, (from.len -| 8) / width);
+                        unpack(T, width, from, part[at..][0 .. groups * 8]);
+                        at += groups * 8;
+                        self.bit += groups * 8 * width;
+                    },
+                    else => {},
                 }
+                while (at < part.len) : (at += 1) try self.one(T, literals, &part[at]);
             } else @memset(part, std.math.cast(T, self.value) orelse return error.Corrupt);
             self.left -= part.len;
             done += part.len;
         }
+    }
+
+    fn one(self: *Hybrid, comptime T: type, literals: []const u8, out: *T) error{Corrupt}!void {
+        out.* = std.math.cast(T, bitsAt(literals, self.bit, self.width)) orelse return error.Corrupt;
+        self.bit += self.width;
     }
 
     fn nextRun(self: *Hybrid) error{Corrupt}!void {
