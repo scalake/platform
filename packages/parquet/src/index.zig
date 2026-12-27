@@ -24,6 +24,23 @@ pub const Index = struct {
     /// Bytes that were read for it
     bytes: u64,
 
+    /// Of some of its columns, by their place in `positions`
+    pub fn part(self: *const Index, arena: Allocator, which: []const usize) Allocator.Error!Index {
+        const columns = try arena.alloc([]const []const format.PageLocation, which.len);
+        const bounds = try arena.alloc(?format.ColumnIndex, which.len);
+        const positions = try arena.alloc(usize, which.len);
+        for (which, columns, bounds, positions) |w, *c, *b, *p| {
+            c.* = self.columns[w];
+            b.* = self.bounds[w];
+            p.* = self.positions[w];
+        }
+        var out = self.*;
+        out.columns = columns;
+        out.bounds = bounds;
+        out.positions = positions;
+        return out;
+    }
+
     /// Null if the file has none, or one that cannot be right. `positions` are
     /// columns of the file, and must live as long as the result.
     pub fn open(arena: Allocator, from: *const File, group: usize, positions: []const usize) (storage.Error || Allocator.Error)!?Index {
@@ -215,8 +232,20 @@ test "only the pages that are wanted" {
             try ranges.append(arena, .{ .from = at, .to = to });
             at = to + 1 + r.uintLessThan(u64, 300);
         }
-        var group = try opened.rowGroup(gpa, 0, .{ .columns = &positions, .some = .{ .index = &index, .rows = ranges.items } });
+        // Half of the time after some columns of more rows, whose pages it takes
+        const which = ([_][]const usize{ &.{0}, &.{ 2, 1 } })[r.uintLessThan(usize, 2)];
+        const part_index = try index.part(arena, which);
+        const more = [_]Range{.{ .from = if (ranges.items.len > 0) ranges.items[0].from else 0, .to = rows }};
+        var first: ?@import("file.zig").RowGroup = if (r.boolean()) try opened.rowGroup(gpa, 0, .{ .columns = part_index.positions, .some = .{ .index = &part_index, .rows = &more } }) else null;
+        defer if (first) |*f| f.deinit();
+        var group = try opened.rowGroup(gpa, 0, .{ .columns = &positions, .some = .{ .index = &index, .rows = ranges.items, .earlier = if (first) |*f| f else null } });
         defer group.deinit();
+        if (first != null) {
+            // Nothing that was there is fetched again
+            var alone = try opened.rowGroup(gpa, 0, .{ .columns = &positions, .some = .{ .index = &index, .rows = ranges.items } });
+            defer alone.deinit();
+            if (ranges.items.len > 0) try testing.expect(group.bytes < alone.bytes);
+        }
         for (ranges.items) |range| {
             var from: usize = @intCast(range.from);
             while (from < range.to) {

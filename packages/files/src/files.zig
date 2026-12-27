@@ -605,7 +605,7 @@ const TableReader = struct {
     object: ?storage.Object = null,
     current: union(enum) {
         none,
-        parquet: struct { file: parquet.File, columns: []usize, group: usize = 0, reader: ?parquet.RowGroup = null },
+        parquet: struct { file: parquet.File, columns: []usize, group: usize = 0, reader: ?parquet.RowGroup = null, late: Late.State = .init(true) },
         csv: textfile.csv.Reader,
         json: textfile.json.Reader,
         markdown: markdown.Source,
@@ -643,7 +643,7 @@ const TableReader = struct {
                 if (p.reader == null) {
                     p.group = nextGroup(self.counts, &p.file, p.columns, self.own_check, p.group);
                     if (p.group == p.file.row_groups.len) return null;
-                    p.reader = try openGroup(self.counts, self.gpa, &p.file, p.columns, self.own_check, p.group);
+                    p.reader = try openGroup(self.counts, self.gpa, &p.file, p.columns, self.own_check, p.group, &p.late);
                     p.group += 1;
                     if (p.reader == null) continue;
                 }
@@ -855,14 +855,73 @@ const Filters = struct {
     }
 };
 
+/// Reads the columns of the condition first. The pages of the others are fetched
+/// only if they have a row that meets it.
+const Late = struct {
+    /// Of a file. Off after a row group in which it left out little.
+    const State = std.atomic.Value(bool);
+    /// Rows between two that are wanted. A jump over fewer costs more than they do.
+    const least_gap = 1024;
+
+    /// Those to read first, by their place in `columns`. Null if that cannot pay.
+    fn columnsFor(arena: Allocator, file: *const parquet.File, columns: []const usize, check: exec.prune.Check, group: usize, state: *State) Allocator.Error!?[]const usize {
+        if (!state.load(.monotonic)) return null;
+        var which: std.ArrayList(usize) = .empty;
+        try exec.prune.columnsOf(arena, check, &which);
+        var first: u64 = 0;
+        var others: u64 = 0;
+        for (columns, 0..) |c, i| {
+            const from = file.columns[c];
+            const sum = if (std.mem.indexOfScalar(usize, which.items, i) != null) &first else &others;
+            for (file.row_groups[group].columns[from.first_leaf..][0..from.leaf_count]) |chunk| {
+                const meta = chunk.meta_data orelse return null;
+                sum.* +|= std.math.cast(u64, meta.total_compressed_size) orelse return null;
+            }
+        }
+        return if (first > 0 and others > first) which.items else null;
+    }
+
+    fn select(arena: Allocator, first: *parquet.RowGroup, count: usize, which: []const usize, check: exec.prune.Check, rows: []const parquet.Range, state: *State) Allocator.Error![]const parquet.Range {
+        const arrays = try arena.alloc(Array, count);
+        var out: std.ArrayList(parquet.Range) = .empty;
+        var before: u64 = 0;
+        var after: u64 = 0;
+        for (rows) |range| {
+            before += range.to - range.from;
+            const start = out.items.len;
+            var at = range.from;
+            while (at < range.to) {
+                // What is wrong is said when all columns are read
+                const next = first.next(8192) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else rows;
+                const batch = next orelse return rows;
+                defer batch.release();
+                for (which, batch.columns) |w, a| arrays[w] = a;
+                for (at.., 0..batch.length) |row, i| {
+                    if (!exec.prune.mayMeet(check, arrays, i)) continue;
+                    if (out.items.len > start and row - out.items[out.items.len - 1].to < least_gap) {
+                        out.items[out.items.len - 1].to = row + 1;
+                    } else try out.append(arena, .{ .from = row, .to = row + 1 });
+                }
+                at += batch.length;
+            }
+            for (out.items[start..]) |r| after += r.to - r.from;
+        }
+        if (after > before / 2) state.store(false, .monotonic);
+        return out.items;
+    }
+};
+
 /// The rows of a group that may be wanted. Null if its bloom filters or the page
 /// index say that there are none.
-fn openGroup(counts: ?*Counts, gpa: Allocator, file: *const parquet.File, columns: []const usize, check: ?exec.prune.Check, group: usize) parquet.Error!?parquet.RowGroup {
+fn openGroup(counts: ?*Counts, gpa: Allocator, file: *const parquet.File, columns: []const usize, check: ?exec.prune.Check, group: usize, late: *Late.State) parquet.Error!?parquet.RowGroup {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var options: parquet.File.Options = .{ .columns = columns };
+    // Both are used until the last pages are fetched, at the end
     var index: parquet.Index = undefined;
+    var first: ?parquet.RowGroup = null;
+    defer if (first) |*f| f.deinit();
     if (check) |c| {
         // Filters first, as they may do away with the whole group
         var filters: Filters = .{ .arena = arena, .file = file, .columns = columns, .group = group, .found = try arena.alloc(?(?parquet.File.Filter), columns.len) };
@@ -892,7 +951,14 @@ fn openGroup(counts: ?*Counts, gpa: Allocator, file: *const parquet.File, column
                 return exec.prune.mayBeTrue(w.check, Page{ .index = i, .row = row });
             }
         };
-        const rows = try index.select(arena, Wanted{ .check = c });
+        var rows = try index.select(arena, Wanted{ .check = c });
+        const before = rows;
+        if (rows.len > 0) if (try Late.columnsFor(arena, file, columns, c, group, late)) |which| {
+            const part = try index.part(arena, which);
+            first = try file.rowGroup(gpa, group, .{ .columns = part.positions, .some = .{ .index = &part, .rows = rows } });
+            if (counts) |p| _ = p.bytes.fetchAdd(first.?.bytes, .monotonic);
+            rows = try Late.select(arena, &first.?, columns.len, which, c, before, late);
+        };
         if (counts) |p| {
             _ = p.bytes.fetchAdd(index.bytes, .monotonic);
             _ = p.rows.fetchAdd(index.rows, .monotonic);
@@ -901,7 +967,7 @@ fn openGroup(counts: ?*Counts, gpa: Allocator, file: *const parquet.File, column
             _ = p.rows_skipped.fetchAdd(left, .monotonic);
         }
         if (rows.len == 0) return null;
-        if (rows.len > 1 or rows[0].from > 0 or rows[0].to < index.rows) options.some = .{ .index = &index, .rows = rows };
+        if (first != null or rows.len > 1 or rows[0].from > 0 or rows[0].to < index.rows) options.some = .{ .index = &index, .rows = rows, .earlier = if (first) |*f| f else null };
     };
     const out = try file.rowGroup(gpa, group, options);
     if (counts) |p| _ = p.bytes.fetchAdd(out.bytes, .monotonic);
@@ -960,6 +1026,7 @@ const Pieces = struct {
         file: parquet.File,
         columns: []usize,
         check: ?exec.prune.Check,
+        late: Late.State = .init(true),
         /// Has the condition
         arena: std.heap.ArenaAllocator,
         users: std.atomic.Value(usize) = .init(1),
@@ -1077,7 +1144,7 @@ const PieceReader = struct {
             ctx.order = order;
             if (self.rows == null) {
                 try ctx.check();
-                self.rows = openGroup(self.pieces.counts, self.gpa, &p.opened.file, p.opened.columns, p.opened.check, p.group) catch |err| return unreadable(ctx, file, null, err);
+                self.rows = openGroup(self.pieces.counts, self.gpa, &p.opened.file, p.opened.columns, p.opened.check, p.group, &p.opened.late) catch |err| return unreadable(ctx, file, null, err);
                 if (self.rows == null) {
                     self.done();
                     continue;

@@ -10,6 +10,7 @@ pub const writer = @import("writer.zig");
 pub const File = file.File;
 pub const RowGroup = file.RowGroup;
 pub const Index = @import("index.zig").Index;
+pub const Range = @import("index.zig").Range;
 pub const Error = file.Error;
 pub const Writer = writer.Writer;
 

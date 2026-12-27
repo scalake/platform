@@ -91,6 +91,17 @@ def main():
                     # The binder reads the footer for itself
                     assert read <= sent < size / 20, f"{name}: {sent} of {size} bytes, says the server, and {read} we"
         by_folder(client, run)
+        # Nothing but the values themselves says where these rows are
+        on_s3 = "select * from 's3://scalake/big.parquet' where amount between 500000000 and 500005000"
+        column = sum(g.column(2).total_compressed_size for g in map(pa.parquet.ParquetFile(path).metadata.row_group, range(pa.parquet.ParquetFile(path).num_row_groups)))
+        for threads in ("1", "4"):
+            rows, _ = run(on_s3, "--threads", threads, "--format", "csv")
+            expected = duckdb.sql(f"select * from '{path}' where amount between 500000000 and 500005000").fetchall()
+            assert 0 < len(expected) < 20 and sorted(rows.splitlines()[1:]) == sorted(",".join(map(str, r)) for r in expected)
+            text, sent = run("explain analyze " + on_s3, "--threads", threads)
+            read = int(re.search(r"read (\d+) of", text)[1])
+            print(f"{len(expected)} rows anywhere, {threads} threads: {read / size:.1%} of the file, and {column / size:.1%} is the column of the condition", flush=True)
+            assert read < column + size / 10, text
         # Or the count means nothing
         text, sent = run("explain analyze select * from 's3://scalake/big.parquet'")
         assert int(re.search(r"read (\d+) of", text)[1]) > size * 0.95, text

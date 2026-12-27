@@ -184,7 +184,12 @@ pub const File = struct {
         verify_checksums: bool = true,
         /// Only these rows, with the pages that have them. The index is of the
         /// same columns.
-        some: ?struct { index: *const Index, rows: []const Range } = null,
+        some: ?struct {
+            index: *const Index,
+            rows: []const Range,
+            /// Of the same row group, with pages that need not be fetched again
+            earlier: ?*const RowGroup = null,
+        } = null,
     };
 
     /// Fetches the chosen columns of a row group. The file must outlive the
@@ -220,7 +225,7 @@ pub const File = struct {
                 const meta, const offset, const size = try self.locate(chunk);
                 if (meta.type != leaf.physical) return error.Corrupt;
                 if (options.some) |some| {
-                    ready.* = try pickPages(gpa, context, leaf, meta, offset, some.index, some.index.columns[nth][l], some.rows, &ranges, options.verify_checksums);
+                    ready.* = try pickPages(gpa, context, leaf, meta, offset, some.index, some.index.columns[nth][l], some.rows, if (some.earlier) |e| e.leafOf(from, l) else null, &ranges, options.verify_checksums);
                     p.leaves.len += 1;
                     continue;
                 }
@@ -245,6 +250,7 @@ pub const File = struct {
             for (picked) |*p| for (p.leaves) |*leaf| if (leaf.late) |offset| {
                 const size = leaf.chunk.len - leaf.reader.pages.rest.len;
                 if (column.needDictionary(leaf.reader.pages)) {
+                    leaf.late = null;
                     leaf.reader.pages = .{ .rest = leaf.chunk };
                     try ranges.append(gpa, .{ .offset = offset, .buffer = leaf.chunk[0..size] });
                     bytes += size;
@@ -257,7 +263,7 @@ pub const File = struct {
 
     /// The dictionary, and the pages that have one of the rows, one after the
     /// other
-    fn pickPages(gpa: Allocator, context: *compress.Context, leaf: schema.Leaf, meta: format.ColumnMetaData, start: u64, index: *const Index, pages: []const format.PageLocation, wanted: []const Range, ranges: *std.ArrayList(storage.Range), verify: bool) Error!Picked.Leaf {
+    fn pickPages(gpa: Allocator, context: *compress.Context, leaf: schema.Leaf, meta: format.ColumnMetaData, start: u64, index: *const Index, pages: []const format.PageLocation, wanted: []const Range, earlier: ?*const Picked.Leaf, ranges: *std.ArrayList(storage.Range), verify: bool) Error!Picked.Leaf {
         const before: usize = if (pages.len == 0) 0 else @intCast(@as(u64, @intCast(pages[0].offset)) - start);
         var chosen: std.ArrayList(usize) = .empty;
         defer chosen.deinit(gpa);
@@ -279,14 +285,19 @@ pub const File = struct {
         const skips = try gpa.alloc(u64, wanted.len);
         errdefer gpa.free(skips);
         @memset(skips, 0);
+        const numbers = try gpa.dupe(usize, chosen.items);
+        errdefer gpa.free(numbers);
 
         // A large dictionary waits until a page is there that uses it
-        const is_late = before > late_dictionary and chosen.items.len > 0 and someWithout(meta);
-        if (before > 0 and !is_late) try ranges.append(gpa, .{ .offset = start, .buffer = bytes[0..before] });
+        const has_dictionary = if (earlier) |e| e.late == null else false;
+        const is_late = !has_dictionary and before > late_dictionary and chosen.items.len > 0 and someWithout(meta);
+        if (has_dictionary) @memcpy(bytes[0..before], earlier.?.chunk[0..before]) else if (before > 0 and !is_late) try ranges.append(gpa, .{ .offset = start, .buffer = bytes[0..before] });
         var at = before;
         for (chosen.items, page_rows) |i, *n| {
             const length: usize = @intCast(pages[i].compressed_page_size);
-            try ranges.append(gpa, .{ .offset = @intCast(pages[i].offset), .buffer = bytes[at..][0..length] });
+            if (if (earlier) |e| e.page(pages, before, i) else null) |known| {
+                @memcpy(bytes[at..][0..length], known);
+            } else try ranges.append(gpa, .{ .offset = @intCast(pages[i].offset), .buffer = bytes[at..][0..length] });
             at += length;
             const has = index.rowsOf(pages, i);
             n.* = has.to - has.from;
@@ -302,7 +313,7 @@ pub const File = struct {
         var reader: column.Reader = try .init(gpa, context, leaf, meta, bytes, verify);
         reader.page_rows = page_rows;
         if (is_late) reader.pages = .{ .rest = bytes[before..] };
-        return .{ .late = if (is_late) start else null, .chunk = bytes, .reader = reader, .output = .{ .gpa = gpa, .arena = gpa }, .page_rows = page_rows, .skips = skips };
+        return .{ .chosen = numbers, .late = if (is_late) start else null, .chunk = bytes, .reader = reader, .output = .{ .gpa = gpa, .arena = gpa }, .page_rows = page_rows, .skips = skips };
     }
 
     /// Bytes that are worth another request
@@ -363,14 +374,28 @@ const Picked = struct {
         late: ?u64 = null,
         // If only some pages were fetched:
         page_rows: []const u64 = &.{},
+        /// Their numbers
+        chosen: []const usize = &.{},
         /// Rows to leave out before each range
         skips: []const u64 = &.{},
+
+        /// The bytes of a page, if they were fetched
+        fn page(self: *const Leaf, pages: []const format.PageLocation, before: usize, wanted: usize) ?[]const u8 {
+            var at = before;
+            for (self.chosen) |i| {
+                const length: usize = @intCast(pages[i].compressed_page_size);
+                if (i == wanted) return self.chunk[at..][0..length];
+                at += length;
+            }
+            return null;
+        }
     };
 
     fn deinit(self: *Picked, gpa: Allocator) void {
         for (self.leaves) |*leaf| {
             gpa.free(leaf.chunk);
             gpa.free(leaf.page_rows);
+            gpa.free(leaf.chosen);
             gpa.free(leaf.skips);
             leaf.reader.deinit();
             leaf.output.deinit();
@@ -402,6 +427,12 @@ pub const RowGroup = struct {
         self.gpa.free(self.wanted);
         self.context.deinit();
         self.gpa.destroy(self.context);
+    }
+
+    fn leafOf(self: *const RowGroup, from: *const schema.Column, leaf: usize) ?*const Picked.Leaf {
+        return for (self.columns) |*p| {
+            if (p.from == from) break &p.leaves[leaf];
+        } else null;
     }
 
     /// The next rows, at most `max_rows`, or null after the last. The caller

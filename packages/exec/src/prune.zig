@@ -3,6 +3,7 @@
 //! can: the condition itself is still asked of each row that is read.
 
 const std = @import("std");
+const columnar = @import("columnar");
 const plan = @import("plan");
 const types = @import("types");
 const Allocator = std.mem.Allocator;
@@ -209,6 +210,38 @@ pub fn mayBeTrue(check: Check, source: anytype) bool {
     }
 }
 
+/// The columns that a condition is about
+pub fn columnsOf(arena: Allocator, check: Check, out: *std.ArrayList(usize)) Allocator.Error!void {
+    const column = switch (check) {
+        .unknown, .never => return,
+        .all, .any => |items| {
+            for (items) |c| try columnsOf(arena, c, out);
+            return;
+        },
+        .is_null, .is_not_null => |column| column,
+        .compare => |c| c.operand.column,
+    };
+    if (std.mem.indexOfScalar(usize, out.items, column) == null) try out.append(arena, column);
+}
+
+/// Whether a row can meet a condition. `arrays` are numbered as its columns, and
+/// only those need to be there.
+pub fn mayMeet(check: Check, arrays: []const columnar.Array, row: usize) bool {
+    const Row = struct {
+        arrays: []const columnar.Array,
+        row: usize,
+        pub fn facts(r: @This(), column: usize) Facts {
+            const a = r.arrays[column];
+            if (a.isNull(r.row)) return .{ .rows = 1, .nulls = 1 };
+            // What needs memory has no order either
+            var none: std.heap.FixedBufferAllocator = .init(&.{});
+            const value = a.get(none.allocator(), r.row) catch return .{ .rows = 1, .nulls = 0 };
+            return .{ .rows = 1, .nulls = 0, .bounds = .{ value, value } };
+        }
+    };
+    return mayBeTrue(check, Row{ .arrays = arrays, .row = row });
+}
+
 /// The same condition on a file in which some columns have one value.
 /// `places.of(column)` gives that, or the number of the column in the file.
 pub fn settle(arena: Allocator, check: Check, places: anytype) Allocator.Error!Check {
@@ -358,4 +391,37 @@ test mayBeTrue {
     try testing.expect(!mayBeTrue(cast, One{ .f = .{ .rows = 1, .bounds = .{ .{ .float = 1.006 }, .{ .float = 2 } } } }));
     // One that cannot be converted says nothing
     try testing.expect(mayBeTrue(cast, One{ .f = .{ .rows = 1, .bounds = .{ .{ .float = 2 }, .{ .float = nan } } } }));
+}
+
+test mayMeet {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var arrays: [2]columnar.Array = undefined;
+    var numbers: columnar.ValueBuilder = try .init(arena, .float64);
+    var names: columnar.ValueBuilder = try .init(arena, .string);
+    for ([_]Value{ .{ .float = 1 }, .null, .{ .float = std.math.nan(f64) }, .{ .float = 3 } }) |v| try numbers.append(v);
+    for ([_]Value{ .{ .bytes = "a" }, .{ .bytes = "b" }, .null, .{ .bytes = "a name that is not short" } }) |v| try names.append(v);
+    arrays[0] = try numbers.finish();
+    arrays[1] = try names.finish();
+
+    const above: Check = .{ .compare = .{ .operand = .{ .column = 0, .types = &.{.float64} }, .op = .gt, .value = .{ .float = 2 } } };
+    const named: Check = .{ .compare = .{ .operand = .{ .column = 1, .types = &.{.string} }, .op = .le, .value = .{ .bytes = "a" } } };
+    const cases = [_]struct { Check, [4]bool }{
+        // NaN is above all numbers
+        .{ above, .{ false, false, true, true } },
+        .{ named, .{ true, false, false, false } },
+        .{ .{ .is_null = 0 }, .{ false, true, false, false } },
+        .{ .{ .is_not_null = 1 }, .{ true, true, false, true } },
+        .{ .{ .any = &.{ above, named } }, .{ true, false, true, true } },
+        .{ .{ .all = &.{ above, .{ .is_null = 1 } } }, .{ false, false, true, false } },
+        .{ .unknown, .{ true, true, true, true } },
+        .{ .never, .{ false, false, false, false } },
+    };
+    for (cases) |case| for (case[1], 0..) |expected, row| try testing.expectEqual(expected, mayMeet(case[0], &arrays, row));
+
+    var columns: std.ArrayList(usize) = .empty;
+    try columnsOf(arena, .{ .any = &.{ named, .{ .all = &.{ above, .{ .is_null = 1 } } } } }, &columns);
+    try testing.expectEqualSlices(usize, &.{ 1, 0 }, columns.items);
 }
