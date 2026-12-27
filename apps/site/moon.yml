@@ -7,7 +7,7 @@ tags: [svelte]
 
 project:
   title: Scalake site
-  description: The scalake.com landing page, what works today and the lakehouse that comes next.
+  description: "The scalake.com landing page: Iceberg tables and a local server today, and the lakehouse that comes next."
 
 fileGroups:
   app:

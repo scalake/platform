@@ -4,7 +4,7 @@
 	const repo = 'https://github.com/scalake/platform';
 	const title = 'Quickstart · Scalake';
 	const description =
-		'Build Scalake from source and ask a folder of Markdown files with SQL. There is no packaged release yet.';
+		'Build Scalake from source, ask a folder of Markdown files with SQL, keep a named Iceberg table, and serve SQL on localhost. There is no packaged release yet.';
 	const canonical =
 		resolve('/') === '/'
 			? 'https://scalake.com/quickstart'
@@ -25,10 +25,10 @@
 	<section>
 		<div class="wrap">
 			<p class="tag">Works from source</p>
-			<h1>Ask a folder of notes</h1>
+			<h1>Ask a folder, then keep a table</h1>
 			<p class="lead">
-				Build the binary, write three Markdown files, and query them with SQL. After the build, the
-				questions take about a minute.
+				Build the binary, write three Markdown files, query them with SQL, keep a named Iceberg table,
+				and start the local server. After the build, the questions take a few minutes.
 			</p>
 			<p class="status">
 				There is no release to download yet. The
@@ -101,6 +101,55 @@ printf -- '---\nstatus: open\nowner: Lin\n---\n# Hiring\nTwo people.\n' &gt; not
 					</figure>
 				</li>
 				<li>
+					<h2>Keep a table</h2>
+					<p>
+						Name the rows once. Scalake writes Iceberg under <code>warehouse/</code>, and the table is
+						still there after the process stops. DuckDB can read the same folder.
+					</p>
+					<figure>
+						<figcaption>A named table from the files</figcaption>
+						<pre><code
+								>apps/scalake/zig-out/bin/scalake sql \
+  "create table notes as select path, status, owner, body from 'notes/*.md'"
+apps/scalake/zig-out/bin/scalake sql --format table \
+  "select owner, count(*) as open from notes where status = 'open' group by owner order by owner"</code
+							></pre>
+					</figure>
+					<figure>
+						<figcaption>Answer</figcaption>
+						<pre><code
+								> owner │ open
+───────┼──────
+ Ada   │    1
+ Lin   │    1
+(2 rows)</code
+							></pre>
+					</figure>
+				</li>
+				<li>
+					<h2>Serve SQL on localhost</h2>
+					<p>
+						<code>scalake serve</code> answers HTTP on 127.0.0.1:8080. Anonymous requests are denied.
+						The console catalog and SQL editor fetch a local session and then call the server.
+					</p>
+					<figure>
+						<figcaption>Start the server</figcaption>
+						<pre><code
+								>apps/scalake/zig-out/bin/scalake serve</code
+							></pre>
+					</figure>
+					<figure>
+						<figcaption>In another terminal</figcaption>
+						<pre><code
+								>curl -s http://127.0.0.1:8080/health
+moon run console:dev</code
+							></pre>
+					</figure>
+					<p class="note">
+						The console is then on localhost:5174. A bind off localhost needs Authdog.
+					</p>
+				</li>
+				<li>
 					<h2>Go on</h2>
 					<ul>
 						<li>
@@ -110,6 +159,10 @@ printf -- '---\nstatus: open\nowner: Lin\n---\n# Hiring\nTwo people.\n' &gt; not
 						<li><code>'folder/*.parquet'</code>, <code>'data.csv'</code> and <code>'events.json'</code> work the same way.</li>
 						<li>
 							<code>scalake sql -o open.parquet "select ..."</code> writes the rows to a file.
+						</li>
+						<li>
+							<code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>MERGE</code> and
+							<code>VERSION AS OF</code> work on a named table.
 						</li>
 					</ul>
 					<figure>

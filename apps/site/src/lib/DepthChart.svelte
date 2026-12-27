@@ -7,6 +7,7 @@
 		<title id="chart-title">
 			The layers of Scalake drawn as a lake depth chart. From the shore to the deepest point:
 			{bands.map((band) => `${band.label}${band.now ? ', working today' : ', planned'}`).join('; ')}.
+			The Python SDK, a cluster, dashboards and search come later.
 		</title>
 		{#each bands as band, depth (band.label)}
 			<g class={{ later: !band.now }} style="--depth: {depth}; --water: var(--water-{depth})">
@@ -30,7 +31,9 @@
 	</svg>
 	<figcaption>
 		<span><i class="now"></i> Working today</span>
-		<span><i class="later"></i> Planned</span>
+		{#if bands.some((band) => !band.now)}
+			<span><i class="later"></i> Planned</span>
+		{/if}
 	</figcaption>
 </figure>
 

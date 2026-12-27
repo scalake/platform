@@ -29,9 +29,9 @@ $ scalake sql --format table "select status, count(*) as notes from 'notes/*.md'
 (2 rows)
 ```
 
-Scalake is an open source alternative to Databricks. It is at the start: the
-`scalake sql` shell queries files on one machine, and `scalake serve` answers
-SQL on localhost. There is no release yet.
+Scalake is an open source alternative to Databricks. From source, one binary
+queries files, keeps named Iceberg tables, and answers SQL on localhost. There
+is no packaged release yet.
 
 ## Features
 
@@ -53,12 +53,15 @@ These parts work today:
 - Sort rows by any type, and combine queries with UNION, INTERSECT and EXCEPT.
 - Use subqueries, WITH RECURSIVE, and window functions with every kind of frame.
 - Query Parquet, CSV, JSON and Markdown files with SQL, in a folder or in S3. All 22 TPC-H queries return the reference answers, and all 43 ClickBench queries give the rows of DuckDB.
+- Keep named Iceberg tables in a warehouse folder. `CREATE TABLE`, `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `VERSION AS OF` keep the same rows as DuckDB, and DuckDB can read the tables Scalake writes.
+- Answer SQL on localhost with `scalake serve`. Anonymous requests are denied. A bind off localhost needs Authdog.
 - Hand data to other tools in the [Arrow](https://arrow.apache.org/) layout.
 
 ## Web console
 
-This is a preview. There is no server behind it yet, so everything it shows is
-made-up sample data. Run it with `moon run console:dev`.
+Start `scalake serve`, then run `moon run console:dev`. The catalog and the SQL
+editor call that local server. Dashboards, pipelines and the other activity
+screens still show sample data.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/dashboards-dark.webp">
@@ -71,7 +74,7 @@ made-up sample data. Run it with `moon run console:dev`.
       <b>SQL editor</b><br/>
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/sql-dark.webp">
-        <img src=".github/screenshots/sql-light.webp" alt="The SQL editor with a query and a chart of its rows">
+        <img src=".github/screenshots/sql-light.webp" alt="The SQL editor with a query of named notes and the rows it returned">
       </picture>
     </td>
     <td width="50%">
@@ -112,7 +115,7 @@ flowchart TB
     end
     subgraph server["Server"]
         direction LR
-        api["HTTP, Postgres,<br/>Flight SQL"] ~~~ catalog["Catalog and<br/>permissions"] ~~~ jobs["Pipelines"]
+        api["HTTP on<br/>localhost"] ~~~ catalog["Catalog and<br/>permissions"] ~~~ jobs["Pipelines"]
     end
     subgraph engine["SQL engine"]
         direction LR
@@ -120,7 +123,7 @@ flowchart TB
     end
     subgraph lake["Tables and files"]
         direction LR
-        tables["Iceberg,<br/>Delta Lake"] --> files["Parquet, CSV,<br/>JSON, Markdown"] --> columns["Columns in memory,<br/>Arrow layout"]
+        tables["Iceberg"] --> files["Parquet, CSV,<br/>JSON, Markdown"] --> columns["Columns in memory,<br/>Arrow layout"]
     end
     subgraph storage["Storage you own"]
         direction LR
@@ -130,13 +133,14 @@ flowchart TB
     clients --> server --> engine --> lake --> storage
 
     classDef planned stroke-dasharray: 5 5
-    class console,sdk,bi,api,catalog,jobs,tables planned
+    class sdk,bi,catalog,jobs planned
 ```
 
 The server, the engine and the tables layer are one binary, written in Zig.
 The web console is written in Svelte. Python code runs in your own process
 through the SDK, never inside the platform. The shell needs no server: it runs
-the engine itself.
+the engine itself. `scalake serve` is the local HTTP server. A shared catalog
+that other engines reach, jobs, and the Python SDK are still planned.
 
 ## Build from source
 
@@ -162,7 +166,7 @@ This build checks a lot and is slow. For large files, run
 | `moon run :build` | Build every project |
 | `moon run bench:compare -- main work` | Compare the speed of two commits, or of your changes, on TPC-H and ClickBench. Takes about 8 minutes. Needs uv |
 | `moon run site:dev` | Serve the website on `localhost:5173` |
-| `moon run console:dev` | Serve the web console on `localhost:5174`, with sample data |
+| `moon run console:dev` | Serve the web console on `localhost:5174`. Catalog and SQL need `scalake serve` |
 | `moon run site:deploy` | Publish the website to `scalake.com`. Needs `bunx wrangler login` with access to that zone and its DNS |
 
 ## License

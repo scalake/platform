@@ -3,10 +3,10 @@
 export const SIZE = 800;
 
 const LEVELS = [
-	{ label: 'Console and SDK', radius: 372, now: false },
+	{ label: 'Console', radius: 372, now: true },
 	{ label: 'SQL engine', radius: 306, now: true },
-	{ label: 'Catalog', radius: 242, now: false },
-	{ label: 'Open tables', radius: 178, now: false },
+	{ label: 'Named tables', radius: 242, now: true },
+	{ label: 'Open tables', radius: 178, now: true },
 	{ label: 'Your storage', radius: 114, now: true }
 ];
 
