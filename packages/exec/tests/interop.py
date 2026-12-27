@@ -1406,6 +1406,7 @@ NEW = {
     **{n: ["s"] for n in ("sha1", "sha256", "hex", "bin", "url_encode", "url_decode", "bit_length", "unicode", "ord", "regexp_escape", "parse_filename", "encode", "unhex", "from_hex", "from_base64")},
     **{n: ["long"] for n in ("hex", "to_hex", "bin", "to_binary", "format_bytes", "formatReadableDecimalSize", "make_timestamp")},
     **{n: ["blob"] for n in ("to_base64", "base64", "decode", "sha256")},
+    "{} GLOB {}": ["ab", "glob"], "{} NOT GLOB {}": ["s", "glob"],
     "translate": ["s", "s", "s"], "parse_filename ": ["s", "bool"], "jaro_similarity ": ["s", "s", "share"], "jaro_winkler_similarity ": ["s", "s", "share"],
     **{n + suffix: [kind] for n in ("century", "decade", "millennium", "era", "isoyear", "yearweek", "dayname", "monthname", "julian", "epoch_us", "epoch_ns", "epoch_ms", "days_in_month") for suffix, kind in (("", "d"), (" ", "ts"), ("  ", "tz"))},
     **{n + "   ": ["iv"] for n in ("century", "decade", "millennium")},
@@ -1424,6 +1425,8 @@ NEW_KINDS = {
     "int": ("BIGINT", lambda r: r.choice([0, 1, -1, r.randrange(-60, 60), r.randrange(-10**6, 10**6)])),
     "long": ("BIGINT", lambda r: r.choice([0, 1, -1, 1023, 1024, 1536, 10**6, 2**62, -(2**40), r.randrange(-2**r.randrange(1, 50), 2**50)])),
     "s": ("VARCHAR", lambda r: r.choice([*WORDS, "martha", "marhta", "kitten", "sitting", "DIXON", "DICKSONX", "abcdef", "4A6f", "f", "YWJj", "YQ==", "a/b.c/d.tar.gz", "\\x\\y.z", "%41%zz%", "%C3%A4", "".join(r.choice("abcAB%. ") for _ in range(r.randrange(9)))])),
+    "ab": ("VARCHAR", lambda r: "".join(r.choice("abcä-]![*") for _ in range(r.randrange(5)))),
+    "glob": ("VARCHAR", lambda r: "".join(r.choice(["a", "b", "ä", "*", "*", "?", "[a-c]", "[!a]", "[a-", "[]a]", "[!]]", "[b-a]", "[-a]", "[!", "\\", "\\*", "\\[", "]", "-", "[ä]", "[a-ä]", "[", "[^a]"]) for _ in range(r.randrange(1, 5)))),
     "blob": ("BLOB", lambda r: r.choice([b"", b"abc", "ä".encode(), bytes(r.randrange(256) for _ in range(r.randrange(8)))])),
     "bool": ("BOOLEAN", lambda r: r.random() < 0.5), "share": ("DOUBLE", lambda r: r.choice([0.5, 0.75, 0.9, 1.0, r.random() + 0.01])),
     "tenth": ("DOUBLE", lambda r: r.choice([1.0, 2.0, r.randrange(-50, 50) / 8])),
@@ -1481,7 +1484,7 @@ def functions_run(seed):
 
     for name, kinds in NEW.items():
         rows = [tuple(None if k != "bool" and r.random() < 0.04 else NEW_KINDS[k][1](r) for k in kinds) + (0,) for _ in range(60)]
-        call = f"{name.strip()}({', '.join(f'a{i}' for i in range(len(kinds)))})"
+        call = name.format("a0", "a1") if "{}" in name else f"{name.strip()}({', '.join(f'a{i}' for i in range(len(kinds)))})"
         text, mine, theirs = both(call, kinds, rows)
         if not isinstance(mine, str) and not isinstance(theirs, str):
             judge(text, "all", mine, theirs)

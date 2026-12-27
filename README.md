@@ -43,7 +43,7 @@ These parts work today:
 - Read a folder of Markdown files as a table, with their front matter as columns.
 - Keep files on a local disk or in S3 storage, tested with MinIO.
 - Keep what was read from S3 in memory, and with `--cache-dir` on disk, so that a second query fetches no data again. An object that changed is always read again.
-- Parse SQL, and point at the mistakes in it.
+- Parse SQL, and point at the mistakes in it. As in DuckDB, `FROM` can come first, and `DESCRIBE`, `SUMMARIZE` and `SHOW TABLES` say what is there.
 - Plan a query: find its tables and columns, and the type of every result.
 - Calculate expressions on columns, with more than 230 SQL functions, and regular expressions as in RE2.
 - Group and summarize rows with DISTINCT, FILTER, GROUPING SETS, ROLLUP and CUBE.

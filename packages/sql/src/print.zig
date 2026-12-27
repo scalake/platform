@@ -490,6 +490,7 @@ pub fn expression(w: *Writer, e: Expr) Error!void {
                 .like => "LIKE",
                 .ilike => "ILIKE",
                 .similar => "SIMILAR TO",
+                .glob => "GLOB",
             } });
             try operand(w, l.pattern.*);
             if (l.escape) |x| {
@@ -773,6 +774,12 @@ fn body(w: *Writer, b: ast.Query.Body) Error!void {
             try query(w, q);
             try w.writeByte(')');
         },
+        .describe, .summarize => |q| {
+            try w.writeAll(if (b == .describe) "DESCRIBE (" else "SUMMARIZE (");
+            try query(w, q);
+            try w.writeByte(')');
+        },
+        .show_tables => try w.writeAll("SHOW TABLES"),
         .set => |s| for (s.items, 0..) |item, i| {
             if (i > 0) {
                 try w.writeAll(switch (s.op) {

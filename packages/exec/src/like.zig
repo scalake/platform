@@ -39,6 +39,66 @@ pub fn endsWithEscape(pattern: []const u8, escape: []const u8) bool {
     return false;
 }
 
+/// The patterns of a shell: `*`, `?`, `[a-c]`, `[!a]` and `\`. As in DuckDB.
+pub fn glob(text: []const u8, pattern: []const u8) bool {
+    var t: usize = 0;
+    var p: usize = 0;
+    // Where to go on after the last star if it takes one character more
+    var star: ?usize = null;
+    var from: usize = 0;
+    while (true) {
+        if (p < pattern.len and pattern[p] == '*') {
+            p += 1;
+            star = p;
+            from = t;
+            continue;
+        }
+        if (t == text.len) return p == pattern.len;
+        const n = step(text[t..]);
+        if (globOne(text[t..][0..n], pattern[p..])) |used| {
+            t += n;
+            p += used;
+        } else {
+            p = star orelse return false;
+            from += step(text[from..]);
+            t = from;
+        }
+    }
+}
+
+/// The bytes of the pattern that took this character. Null if it does not fit.
+fn globOne(character: []const u8, pattern: []const u8) ?usize {
+    if (pattern.len == 0) return null;
+    switch (pattern[0]) {
+        '?' => return 1,
+        '[' => {
+            var i: usize = 1;
+            const negated = i < pattern.len and pattern[i] == '!';
+            i += @intFromBool(negated);
+            const start = i;
+            var found = false;
+            // A bracket that comes first is one of the characters
+            while (i < pattern.len and (pattern[i] != ']' or i == start)) {
+                const low = step(pattern[i..]);
+                const dash = i + low;
+                if (dash + 1 < pattern.len and pattern[dash] == '-' and pattern[dash + 1] != ']') {
+                    const high = step(pattern[dash + 1 ..]);
+                    // The order of UTF-8 is that of the characters
+                    if (!std.mem.lessThan(u8, character, pattern[i..dash]) and !std.mem.lessThan(u8, pattern[dash + 1 ..][0..high], character)) found = true;
+                    i = dash + 1 + high;
+                } else {
+                    if (std.mem.eql(u8, character, pattern[i..dash])) found = true;
+                    i = dash;
+                }
+            }
+            if (i >= pattern.len or found == negated) return null;
+            return i + 1;
+        },
+        '\\' => return if (pattern.len > 1 and std.mem.startsWith(u8, pattern[1..], character)) 1 + character.len else null,
+        else => return if (std.mem.startsWith(u8, pattern, character)) character.len else null,
+    }
+}
+
 /// `%` is any text, `_` one character. `escape` is one character or empty.
 /// Takes at most |text| * |pattern| steps.
 pub fn like(text: []const u8, pattern: []const u8, escape: []const u8) bool {

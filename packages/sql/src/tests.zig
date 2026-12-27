@@ -45,6 +45,10 @@ test "expressions" {
 
 test "queries" {
     try check(&.{
+        .{ "from t; from t select a, where b order by a,; (from t) limit 1", "SELECT * FROM t; SELECT a FROM t WHERE b ORDER BY a; (SELECT * FROM t) LIMIT 1" },
+        .{ "select [1, 2,], f(1,), a in (1,), from t group by a,", "SELECT [1, 2], f(1), a IN (1) FROM t GROUP BY a" },
+        .{ "describe t; show t; summarize from 'a.csv'; show tables", "DESCRIBE (SELECT * FROM t); DESCRIBE (SELECT * FROM t); SUMMARIZE (SELECT * FROM 'a.csv'); SHOW TABLES" },
+        .{ "select a not glob '*' from (describe select 1)", "SELECT a NOT GLOB '*' FROM (DESCRIBE (SELECT 1))" },
         .{ "select a b from t, u as v(x) where 1=1 group by all order by 1 desc limit 5", "SELECT a AS b FROM t, u AS v(x) WHERE 1 = 1 GROUP BY ALL ORDER BY 1 DESC LIMIT 5" },
         .{ "select 1 union all select 2 union all select 3 intersect select 4", "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 INTERSECT SELECT 4" },
         .{ "foo 1", "1:1 expected a statement, found foo" },
@@ -79,7 +83,7 @@ test "mistakes" {
         .{ "SELCT 1", "1:1 expected a statement, found SELCT. Did you mean SELECT?" },
         .{ "select a form t", "1:10 did you mean FROM instead of form?" },
         .{ "select a from t wehre b = 1", "1:17 did you mean WHERE instead of wehre?" },
-        .{ "select a, from t", "1:11 expected an expression, found FROM" },
+        .{ "select a,, b from t", "1:10 expected an expression, found ," },
         // Each clause and each statement on its own
         .{ "select a + from t where )\n; select 1;\nselect (2", "SELECT 1\n1:12 expected an expression, found FROM\n1:25 expected an expression, found )\n3:10 expected ), found the end" },
         .{ "select + from t where < 3 order 1", "1:10 expected an expression, found FROM\n1:23 expected an expression, found <\n1:33 expected BY, found 1" },

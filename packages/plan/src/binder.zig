@@ -502,10 +502,12 @@ const Binder = struct {
                     .like => "like",
                     .ilike => "ilike",
                     .similar => "similar_to",
+                    .glob => "glob",
                 }), switch (l.kind) {
                     .like => "LIKE",
                     .ilike => "ILIKE",
                     .similar => "SIMILAR TO",
+                    .glob => "GLOB",
                 }, arguments.items, span);
                 return if (l.negated) b.bindNot(out) else out;
             },
@@ -1187,7 +1189,113 @@ const Binder = struct {
             .query => |q| return b.bindQuery(q),
             .values => |rows| return b.bindValues(rows),
             .set => |s| return b.bindSet(s, span),
+            .describe => |q| return b.describeQuery(q, span),
+            .summarize => |q| return b.summarizeQuery(q),
+            .show_tables => {
+                const names = try b.tables.names(b.arena);
+                const sorted = try b.arena.dupe([]const u8, names);
+                std.mem.sort([]const u8, sorted, {}, struct {
+                    fn before(_: void, x: []const u8, y: []const u8) bool {
+                        return std.mem.lessThan(u8, x, y);
+                    }
+                }.before);
+                const rows = try b.arena.alloc([]const ?[]const u8, sorted.len);
+                for (rows, sorted) |*row, name| row.* = try b.arena.dupe(?[]const u8, &.{name});
+                return b.texts(&.{"name"}, rows, span);
+            },
         }
+    }
+
+    /// Rows of text. Null is NULL.
+    fn texts(b: *Binder, names: []const []const u8, rows: []const []const ?[]const u8, span: Span) Error!Bound {
+        const columns = try b.arena.alloc(Column, names.len);
+        for (columns, names) |*c, name| c.* = .{ .id = b.id(), .name = name, .type = .string };
+        const out = try b.arena.alloc([]Expr, rows.len);
+        for (out, rows) |*cells, row| {
+            cells.* = try b.arena.alloc(Expr, names.len);
+            for (cells.*, row) |*cell, value| cell.* = .{ .type = .string, .nullable = value == null, .span = span, .kind = .{ .constant = if (value) |v| .{ .bytes = v } else .null } };
+        }
+        const literals = try b.arena.alloc(?Expr, names.len);
+        @memset(literals, null);
+        return .{ .node = try b.node(.{ .values = .{ .columns = columns, .rows = out } }), .columns = columns, .literals = literals };
+    }
+
+    fn describeQuery(b: *Binder, q: *const ast.Query, span: Span) Error!Bound {
+        const inner = try b.bindQuery(q);
+        // Of a table it is a promise, of a query only what is known
+        const is_table = q.body == .select and q.body.select.items.len == 1 and q.body.select.items[0].expr.kind == .star and q.body.select.from.len == 1 and q.body.select.from[0].kind == .name;
+        const rows = try b.arena.alloc([]const ?[]const u8, inner.columns.len);
+        for (rows, inner.columns) |*row, c| row.* = try b.arena.dupe(?[]const u8, &.{ c.name, try b.typeName(c.type), if (c.nullable or !is_table) "YES" else "NO", null, null, null });
+        return b.texts(&.{ "column_name", "column_type", "null", "key", "default", "extra" }, rows, span);
+    }
+
+    /// One pass that calculates everything, and then a row for each column. It
+    /// is written in SQL, around the query as it was parsed.
+    fn summarizeQuery(b: *Binder, q: *const ast.Query) Error!Bound {
+        const inner = try b.bindQuery(q);
+        var all: std.Io.Writer.Allocating = .init(b.arena);
+        var rows: std.Io.Writer.Allocating = .init(b.arena);
+        const names = try b.arena.alloc(ast.Name, inner.columns.len);
+        const w = &all.writer;
+        const r = &rows.writer;
+        for (inner.columns, names, 0..) |c, *name, i| {
+            name.* = .{ .text = try std.fmt.allocPrint(b.arena, "c{d}", .{i}), .span = q.span };
+            b.summarizeColumn(w, r, c, i) catch |err| return switch (err) {
+                error.OutOfMemory, error.WriteFailed => error.OutOfMemory,
+            };
+        }
+        const text = try std.fmt.allocPrint(b.arena, "WITH \"summarized numbers\" AS (SELECT count(*) AS n{s} FROM \"summarized rows\") SELECT * FROM ({s}) ORDER BY i", .{ all.written(), rows.written() });
+        const parsed = try sql.parse(b.arena, text);
+        std.debug.assert(parsed.errors.len == 0);
+        var out = parsed.statements[0].kind.query.*;
+        out.span = q.span;
+        out.with = try std.mem.concat(b.arena, ast.Query.With, &.{ &.{.{ .name = .{ .text = "summarized rows", .span = q.span }, .columns = names, .materialized = null, .query = q }}, out.with });
+        var bound = b.bindQuery(&out) catch |err| {
+            // It points into a text that nobody has seen
+            if (b.fault) |*fault| fault.span = q.span;
+            return err;
+        };
+        // The number only orders them
+        bound.columns = bound.columns[1..];
+        bound.literals = bound.literals[1..];
+        return bound;
+    }
+
+    fn summarizeColumn(b: *Binder, w: *std.Io.Writer, r: *std.Io.Writer, c: Column, i: usize) (Allocator.Error || std.Io.Writer.Error)!void {
+        // The mean of a time is taken from its microseconds
+        const Way = struct { in: []const u8, out: []const u8 = "", tail: []const u8 = "" };
+        const way: ?Way = switch (c.type) {
+            .date => .{ .in = "epoch_us(CAST(c{d} AS TIMESTAMP))", .out = "make_timestamp(", .tail = ")" },
+            .timestamp => .{ .in = "epoch_us(c{d})", .out = "make_timestamp(", .tail = ")" },
+            .timestamp_tz => .{ .in = "epoch_us(c{d})", .out = "timezone('UTC', make_timestamp(", .tail = "))" },
+            .time => .{ .in = "epoch_us(DATE '1970-01-01' + c{d})", .out = "CAST(make_timestamp(", .tail = ") AS TIME)" },
+            else => if (coerce.isNumber(c.type)) .{ .in = "c{d}" } else null,
+        };
+        try w.print(", CAST(min(c{d}) AS VARCHAR) AS l{0d}, CAST(max(c{0d}) AS VARCHAR) AS h{0d}, approx_count_distinct(c{0d}) AS u{0d}, count(c{0d}) AS k{0d}", .{i});
+        const is_number = coerce.isNumber(c.type);
+        var value: []const u8 = "";
+        if (way) |x| {
+            value = try std.mem.replaceOwned(u8, b.arena, x.in, "{d}", try std.fmt.allocPrint(b.arena, "{d}", .{i}));
+            const mean = if (is_number) "avg(CAST({s} AS DOUBLE))" else "CAST(avg({s}) AS BIGINT)";
+            try w.print(", CAST({s}{s}{s} AS VARCHAR) AS a{d}", .{ x.out, try std.mem.replaceOwned(u8, b.arena, mean, "{s}", value), x.tail, i });
+            for ([_][]const u8{ "0.25", "0.5", "0.75" }, 0..) |share, j| {
+                const kind = if (is_number) try b.typeName(c.type) else "BIGINT";
+                const at = try std.fmt.allocPrint(b.arena, "{s}CAST(approx_quantile({s}, {s}) AS {s}){s}", .{ x.out, value, share, kind, x.tail });
+                const shown = if (c.type == .date) try std.fmt.allocPrint(b.arena, "CAST({s} AS DATE)", .{at}) else at;
+                try w.print(", CAST({s} AS VARCHAR) AS q{d}_{d}", .{ shown, j, i });
+            }
+            if (is_number) try w.print(", CAST(stddev_samp(CAST({s} AS DOUBLE)) AS VARCHAR) AS s{d}", .{ value, i });
+        }
+        const name = try std.mem.replaceOwned(u8, b.arena, c.name, "'", "''");
+        const type_text = try std.mem.replaceOwned(u8, b.arena, try b.typeName(c.type), "'", "''");
+        if (i > 0) try r.writeAll(" UNION ALL ");
+        try r.print("SELECT {d} AS i, '{s}' AS column_name, '{s}' AS column_type, l{0d} AS min, h{0d} AS max, u{0d} AS approx_unique, ", .{ i, name, type_text });
+        if (way != null) try r.print("a{d} AS avg, ", .{i}) else try r.writeAll("CAST(NULL AS VARCHAR) AS avg, ");
+        if (is_number) try r.print("s{d} AS std, ", .{i}) else try r.writeAll("CAST(NULL AS VARCHAR) AS std, ");
+        for ([_][]const u8{ "q25", "q50", "q75" }, 0..) |q, j| {
+            if (way != null) try r.print("q{d}_{d} AS {s}, ", .{ j, i, q }) else try r.print("CAST(NULL AS VARCHAR) AS {s}, ", .{q});
+        }
+        try r.print("n AS count, CASE WHEN n > 0 THEN CAST(100 * (1 - k{d} / n) AS DECIMAL(9,2)) END AS null_percentage FROM \"summarized numbers\"", .{i});
     }
 
     fn bindValues(b: *Binder, rows: []const []const ast.Expr) Error!Bound {
@@ -1218,10 +1326,42 @@ const Binder = struct {
         return .{ .node = try b.node(.{ .values = .{ .columns = columns, .rows = out } }), .columns = columns, .literals = literals };
     }
 
+    const no_column: Id = std.math.maxInt(Id);
+
+    /// Gives all the same columns in the same order, with NULL for what one does
+    /// not have.
+    fn alignByName(b: *Binder, inputs: []Bound, span: Span) Error!void {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (inputs) |input| for (input.columns, 0..) |c, i| {
+            for (input.columns[0..i]) |before| if (same(before.name, c.name)) return b.fail(span, "UNION BY NAME needs names that differ, and {s} is there twice", .{c.name});
+            for (names.items) |known| {
+                if (same(known, c.name)) break;
+            } else try names.append(b.arena, c.name);
+        };
+        for (inputs) |*input| {
+            const columns = try b.arena.alloc(Column, names.items.len);
+            const literals = try b.arena.alloc(?Expr, names.items.len);
+            for (columns, literals, names.items) |*c, *l, name| {
+                for (input.columns, input.literals) |have, value| if (same(have.name, name)) {
+                    c.* = have;
+                    l.* = value;
+                    break;
+                } else {
+                    // The literal stands for it
+                    c.* = .{ .id = no_column, .name = name, .type = .int32 };
+                    l.* = .{ .type = .int32, .is_literal = true, .span = span, .kind = .{ .constant = .null } };
+                };
+            }
+            input.columns = columns;
+            input.literals = literals;
+        }
+    }
+
     fn bindSet(b: *Binder, s: ast.Query.Set, span: Span) Error!Bound {
-        if (s.by_name) return b.fail(span, "UNION BY NAME is not supported yet", .{});
+        if (s.by_name and s.op != .@"union") return b.fail(span, "only UNION goes BY NAME", .{});
         const inputs = try b.arena.alloc(Bound, s.items.len);
         for (inputs, s.items) |*input, item| input.* = try b.bindBody(item, span);
+        if (s.by_name) try b.alignByName(inputs, span);
         const width = inputs[0].columns.len;
         for (inputs[1..]) |input| if (input.columns.len != width) {
             return b.fail(span, "the queries have {d} and {d} columns, but need the same number", .{ width, input.columns.len });
@@ -1245,7 +1385,7 @@ const Binder = struct {
             const t = try b.unify(line, try std.fmt.allocPrint(b.arena, "the queries' columns {s}", .{first.name}));
             for (line, cells, inputs) |e, row, input| {
                 // An untyped literal that kept its type is the column as before
-                row[i] = if (e.kind == .constant and e.type.eql(input.columns[i].type)) try b.columnExpr(input.columns[i], span) else e;
+                row[i] = if (e.kind == .constant and input.columns[i].id != no_column and e.type.eql(input.columns[i].type)) try b.columnExpr(input.columns[i], span) else e;
             }
             c.* = .{ .id = b.id(), .name = first.name, .type = t, .nullable = nullable };
         }

@@ -90,6 +90,7 @@ const handlers: std.StaticStringMap(Handler) = .initComptime(.{
     .{ "bit_not", rows(bitNot) },
     .{ "like", rows(like) },
     .{ "ilike", rows(ilike) },
+    .{ "glob", rows(glob) },
     .{ "abs", &absolute },
     .{ "sign", &sign },
     .{ "ceil", rounding(.up) },
@@ -746,6 +747,10 @@ fn shiftRight(ev: *Evaluator, a: i64, n: i64) RowError!i64 {
 fn like(ev: *Evaluator, value: []const u8, pattern: []const u8, escape: ?[]const u8) RowError!bool {
     try checkEscape(ev, pattern, escape orelse "");
     return text.like(value, pattern, escape orelse "");
+}
+
+fn glob(_: *Evaluator, value: []const u8, pattern: []const u8) bool {
+    return text.glob(value, pattern);
 }
 
 fn ilike(ev: *Evaluator, value: []const u8, pattern: []const u8, escape: ?[]const u8) RowError!bool {

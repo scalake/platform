@@ -60,7 +60,7 @@ pub const Expr = struct {
         in_query: struct { operand: *const Expr, query: *const Query, negated: bool },
         /// `a = ANY (SELECT …)`
         quantified: struct { op: Binary, operand: *const Expr, all: bool, query: *const Query },
-        like: struct { operand: *const Expr, pattern: *const Expr, escape: ?*const Expr, kind: enum { like, ilike, similar }, negated: bool },
+        like: struct { operand: *const Expr, pattern: *const Expr, escape: ?*const Expr, kind: enum { like, ilike, similar, glob }, negated: bool },
         case: struct { operand: ?*const Expr, branches: []const Branch, otherwise: ?*const Expr },
         cast: struct { operand: *const Expr, type: DataType, is_try: bool },
         extract: struct { field: []const u8, operand: *const Expr },
@@ -151,6 +151,11 @@ pub const Query = struct {
         set: Set,
         /// In parentheses
         query: *const Query,
+        /// The columns of a query
+        describe: *const Query,
+        /// Numbers about each column of a query
+        summarize: *const Query,
+        show_tables,
     };
     /// From left to right, at least two
     pub const Set = struct { op: enum { @"union", intersect, except }, all: bool, by_name: bool, items: []const Body };

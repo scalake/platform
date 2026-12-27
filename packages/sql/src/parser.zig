@@ -232,6 +232,13 @@ const Parser = struct {
         };
     }
 
+    /// Whether a list goes on. A comma may also end it, as in DuckDB.
+    fn another(p: *Parser) bool {
+        if (!p.acceptKind(.@",")) return false;
+        const t = p.peek();
+        return !(t.kind == .end or t.kind == .@";" or t.kind == .@")" or t.kind == .@"]" or t.kind == .@"}" or isClause(t));
+    }
+
     /// After a clause: anything else than another one is a mistake here, where
     /// what was expected is still known.
     fn endClause(p: *Parser, expected: []const u8) Failure!void {
@@ -411,7 +418,7 @@ const Parser = struct {
         var items: std.ArrayList(Expr) = .empty;
         while (true) {
             try items.append(p.arena, try p.expression());
-            if (!p.acceptKind(.@",")) return items.items;
+            if (!p.another()) return items.items;
         }
     }
 
@@ -543,7 +550,7 @@ const Parser = struct {
             .not => {
                 const next = p.ahead(1).keyword orelse return null;
                 switch (next) {
-                    .between, .in, .like, .ilike, .similar => {},
+                    .between, .in, .like, .ilike, .similar, .glob => {},
                     else => return null,
                 }
                 if (min > 6) return null;
@@ -551,7 +558,7 @@ const Parser = struct {
                 _ = p.advance();
                 return try p.range(left.*, true);
             },
-            .between, .in, .like, .ilike, .similar => {
+            .between, .in, .like, .ilike, .similar, .glob => {
                 if (min > 6) return null;
                 try p.bind(bound, 6);
                 return try p.range(left.*, false);
@@ -617,19 +624,19 @@ const Parser = struct {
                 }
                 var items: std.ArrayList(Expr) = .empty;
                 try items.append(p.arena, first);
-                while (p.acceptKind(.@",")) try items.append(p.arena, try p.expression());
+                while (p.another()) try items.append(p.arena, try p.expression());
                 if (!p.acceptKind(.@")")) return p.unexpected(", or )");
                 return .{ .in_list = .{ .operand = operand, .items = items.items, .negated = negated } };
             },
             else => |k| {
                 if (k == .similar) try p.expect(.to);
                 const pattern = try p.new(try p.above(7));
-                const escape: ?*const Expr = if (p.accept(.escape)) try p.new(try p.above(7)) else null;
+                const escape: ?*const Expr = if (k != .glob and p.accept(.escape)) try p.new(try p.above(7)) else null;
                 return .{ .like = .{
                     .operand = operand,
                     .pattern = pattern,
                     .escape = escape,
-                    .kind = if (k == .like) .like else if (k == .ilike) .ilike else .similar,
+                    .kind = if (k == .like) .like else if (k == .ilike) .ilike else if (k == .glob) .glob else .similar,
                     .negated = negated,
                 } };
             },
@@ -935,7 +942,7 @@ const Parser = struct {
             }
             argument.value = try p.starOr();
             try arguments.append(p.arena, argument);
-            if (!p.acceptKind(.@",")) break;
+            if (!p.another()) break;
         };
         c.arguments = arguments.items;
         if (p.at(.order)) c.order_by = try p.orderBy();
@@ -1113,7 +1120,7 @@ const Parser = struct {
     // Queries
 
     fn startsQuery(p: *const Parser) bool {
-        return p.at(.select) or p.at(.with) or (p.at(.values) and p.ahead(1).kind == .@"(");
+        return p.at(.select) or p.at(.with) or p.at(.from) or p.at(.describe) or p.at(.summarize) or p.at(.show) or (p.at(.values) and p.ahead(1).kind == .@"(");
     }
 
     fn continuesQuery(p: *const Parser) bool {
@@ -1221,7 +1228,8 @@ const Parser = struct {
     }
 
     fn simpleBody(p: *Parser) Failure!ast.Query.Body {
-        if (p.at(.select)) return .{ .select = try p.selectBody() };
+        if (p.at(.select) or p.at(.from)) return .{ .select = try p.selectBody() };
+        if (p.at(.describe) or p.at(.summarize) or p.at(.show)) return p.about();
         if (p.at(.values) and p.ahead(1).kind == .@"(") {
             _ = p.advance();
             var rows: std.ArrayList([]const Expr) = .empty;
@@ -1239,13 +1247,41 @@ const Parser = struct {
         return p.unexpected("SELECT");
     }
 
+    /// `DESCRIBE t`, `SUMMARIZE SELECT 1`, `SHOW TABLES`
+    fn about(p: *Parser) Failure!ast.Query.Body {
+        const outer = try p.enter();
+        defer p.leave(outer);
+        const word = p.advance().keyword.?;
+        if (word == .show and std.ascii.eqlIgnoreCase(p.peek().text(p.source), "tables")) {
+            _ = p.advance();
+            return .show_tables;
+        }
+        const start = p.i;
+        const q = if (word != .show and (p.startsQuery() or p.peek().kind == .@"(")) try p.readQuery() else blk: {
+            const from = try p.arena.alloc(ast.Table, 1);
+            from[0] = try p.simpleTable();
+            break :blk try p.allOf(from, start);
+        };
+        return if (word == .summarize) .{ .summarize = q } else .{ .describe = q };
+    }
+
+    fn allOf(p: *Parser, from: []const ast.Table, start: usize) Failure!*const ast.Query {
+        const span = p.since(start);
+        const s = try p.new(ast.Select{ .items = try p.everything(span), .from = from });
+        return p.new(ast.Query{ .span = span, .body = .{ .select = s } });
+    }
+
+    fn everything(p: *Parser, span: Span) Failure![]const ast.Select.Item {
+        return p.arena.dupe(ast.Select.Item, &.{.{ .expr = .{ .span = span, .kind = .{ .star = .{} } } }});
+    }
+
     /// `(1, DEFAULT)`
     fn storedValues(p: *Parser) Failure![]const Expr {
         try p.expectKind(.@"(");
         var items: std.ArrayList(Expr) = .empty;
         while (true) {
             try items.append(p.arena, try p.storedValue());
-            if (!p.acceptKind(.@",")) break;
+            if (!p.another()) break;
         }
         if (!p.acceptKind(.@")")) return p.unexpected(", or )");
         return items.items;
@@ -1257,11 +1293,17 @@ const Parser = struct {
     }
 
     fn selectBody(p: *Parser) Failure!*const ast.Select {
-        _ = p.advance();
         var s: ast.Select = .{ .items = &.{} };
         const brackets = p.brackets;
-        p.selectItems(&s) catch |err| try p.recover(err, brackets);
-        if (p.accept(.from)) p.fromClause(&s) catch |err| try p.recover(err, brackets);
+        const start = p.i;
+        // FROM may come first, and is enough
+        const from_first = p.accept(.from);
+        if (from_first) {
+            p.fromClause(&s) catch |err| try p.recover(err, brackets);
+            s.items = try p.everything(p.since(start));
+        }
+        if (p.accept(.select)) p.selectItems(&s) catch |err| try p.recover(err, brackets);
+        if (!from_first and p.accept(.from)) p.fromClause(&s) catch |err| try p.recover(err, brackets);
         if (p.accept(.where)) p.filterClause(&s.where) catch |err| try p.recover(err, brackets);
         if (p.accept(.group)) p.groupBy(&s) catch |err| try p.recover(err, brackets);
         if (p.accept(.having)) p.filterClause(&s.having) catch |err| try p.recover(err, brackets);
@@ -1286,7 +1328,7 @@ const Parser = struct {
                 if (p.accept(.as)) item.alias = try p.readName(.any) else if (isName(p.peek(), .free)) item.alias = try p.readName(.free);
             }
             try items.append(p.arena, item);
-            if (!p.acceptKind(.@",")) break;
+            if (!p.another()) break;
         }
         s.items = items.items;
         try p.endClause(", or FROM");
@@ -1294,6 +1336,7 @@ const Parser = struct {
 
     fn fromClause(p: *Parser, s: *ast.Select) Failure!void {
         s.from = try p.tables();
+        if (p.at(.select)) return;
         try p.endClause(", or WHERE");
     }
 
@@ -1330,7 +1373,7 @@ const Parser = struct {
                 try p.expectKind(.@")");
                 try items.append(p.arena, .{ .sets = inner });
             } else try items.append(p.arena, .{ .expr = try p.expression() });
-            if (!p.acceptKind(.@",")) return items.items;
+            if (!p.another()) return items.items;
         }
     }
 
@@ -1352,7 +1395,7 @@ const Parser = struct {
         var items: std.ArrayList(ast.Order) = .empty;
         while (true) {
             try items.append(p.arena, try p.readDirection(try p.expression()));
-            if (!p.acceptKind(.@",")) return items.items;
+            if (!p.another()) return items.items;
         }
     }
 
