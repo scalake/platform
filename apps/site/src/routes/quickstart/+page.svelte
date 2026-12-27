@@ -56,8 +56,8 @@ moon run scalake:build</code
 						<figcaption>Three files</figcaption>
 						<pre><code
 								>mkdir -p notes
-printf -- '---\nstatus: open\nowner: Ada\n---\n# Pricing\nThree plans.\n' &gt; notes/pricing.md
-printf -- '---\nstatus: done\nowner: Ada\n---\n# Launch\nShip it.\n' &gt; notes/launch.md
+printf -- '---\nstatus: open\nowner: Eva\n---\n# Pricing\nThree plans.\n' &gt; notes/pricing.md
+printf -- '---\nstatus: done\nowner: Eva\n---\n# Launch\nShip it.\n' &gt; notes/launch.md
 printf -- '---\nstatus: open\nowner: Lin\n---\n# Hiring\nTwo people.\n' &gt; notes/hiring.md</code
 							></pre>
 					</figure>
@@ -77,7 +77,7 @@ printf -- '---\nstatus: open\nowner: Lin\n---\n# Hiring\nTwo people.\n' &gt; not
 						<pre><code
 								> owner │ open
 ───────┼──────
- Ada   │    1
+ Eva   │    1
  Lin   │    1
 (2 rows)</code
 							></pre>
@@ -178,7 +178,7 @@ apps/scalake/zig-out/bin/scalake sql --format table "select * from 'open.parquet
 						<pre><code
 								> owner
 ───────
- Ada
+ Eva
  Lin
 (2 rows)</code
 							></pre>

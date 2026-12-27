@@ -16,7 +16,7 @@ def write_table(folder: Path) -> None:
     con = duckdb.connect()
     con.execute("INSTALL iceberg; LOAD iceberg;")
     con.execute(
-        "CREATE TABLE notes AS SELECT * FROM (VALUES (1, 'open', 'Ada'), (2, 'done', 'Lin')) t(id, status, owner)"
+        "CREATE TABLE notes AS SELECT * FROM (VALUES (1, 'open', 'Eva'), (2, 'done', 'Lin')) t(id, status, owner)"
     )
     con.execute(f"COPY notes TO '{folder}' (FORMAT ICEBERG)")
 
@@ -81,7 +81,7 @@ def main() -> None:
             [
                 str(SCALAKE),
                 "sql",
-                "insert into notes values (1, 'open', 'Ada'), (2, 'done', 'Lin')",
+                "insert into notes values (1, 'open', 'Eva'), (2, 'done', 'Lin')",
             ],
             check=False,
             capture_output=True,
@@ -170,7 +170,7 @@ def main() -> None:
             "update notes set status = 'done' where id = 1",
             "delete from notes where owner = 'Lin'",
             "create table incoming (id int, status text, owner text)",
-            "insert into incoming values (1, 'open', 'Ada'), (4, 'open', 'Raj')",
+            "insert into incoming values (1, 'open', 'Eva'), (4, 'open', 'Raj')",
             "merge into notes using incoming on notes.id = incoming.id when matched then update set status = incoming.status when not matched then insert (id, status, owner) values (incoming.id, incoming.status, incoming.owner)",
         ):
             ran = subprocess.run(
@@ -184,12 +184,12 @@ def main() -> None:
                 raise SystemExit(ran.stderr or ran.stdout)
         ref = duckdb.connect()
         ref.execute(
-            "create table notes as select * from (values (1, 'open', 'Ada'), (2, 'done', 'Lin'), (3, 'open', 'Mo')) t(id, status, owner)"
+            "create table notes as select * from (values (1, 'open', 'Eva'), (2, 'done', 'Lin'), (3, 'open', 'Mo')) t(id, status, owner)"
         )
         ref.execute("update notes set status = 'done' where id = 1")
         ref.execute("delete from notes where owner = 'Lin'")
         ref.execute(
-            "create table incoming as select * from (values (1, 'open', 'Ada'), (4, 'open', 'Raj')) t(id, status, owner)"
+            "create table incoming as select * from (values (1, 'open', 'Eva'), (4, 'open', 'Raj')) t(id, status, owner)"
         )
         ref.execute(
             """

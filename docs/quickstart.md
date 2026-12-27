@@ -19,8 +19,8 @@ Any folder of Markdown works. Fields at the top of the files become columns.
 
 ```sh
 mkdir -p notes
-printf -- '---\nstatus: open\nowner: Ada\n---\n# Pricing\nThree plans.\n' > notes/pricing.md
-printf -- '---\nstatus: done\nowner: Ada\n---\n# Launch\nShip it.\n' > notes/launch.md
+printf -- '---\nstatus: open\nowner: Eva\n---\n# Pricing\nThree plans.\n' > notes/pricing.md
+printf -- '---\nstatus: done\nowner: Eva\n---\n# Launch\nShip it.\n' > notes/launch.md
 printf -- '---\nstatus: open\nowner: Lin\n---\n# Hiring\nTwo people.\n' > notes/hiring.md
 ```
 
@@ -33,7 +33,7 @@ scalake sql --format table "select owner, count(*) as open from 'notes/*.md' whe
 ```text
  owner │ open
 ───────┼──────
- Ada   │    1
+ Eva   │    1
  Lin   │    1
 (2 rows)
 ```

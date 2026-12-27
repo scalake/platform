@@ -167,7 +167,7 @@
 					<pre><code
 							> owner │ open
 ───────┼──────
- Ada   │    1
+ Eva   │    1
  Lin   │    1
 (2 rows)</code
 						></pre>

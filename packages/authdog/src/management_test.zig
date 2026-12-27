@@ -501,10 +501,10 @@ const wave1_cases = [_]Wave1Case{
     .{
         .name = "users.search",
         .method = .GET,
-        .path = "/v1/tenants/ten_1/environments/env_1/users/search?q=ada",
+        .path = "/v1/tenants/ten_1/environments/env_1/users/search?q=eva",
         .invoke = struct {
             fn f(c: *AuthdogClient) !void {
-                discardList(try c.users().search("ten_1", "env_1", .{ .q = "ada" }));
+                discardList(try c.users().search("ten_1", "env_1", .{ .q = "eva" }));
             }
         }.f,
     },
@@ -532,10 +532,10 @@ const wave1_cases = [_]Wave1Case{
         .name = "users.update",
         .method = .PUT,
         .path = "/v1/tenants/ten_1/environments/env_1/users/usr_1",
-        .body = "{\"displayName\":\"Ada\"}",
+        .body = "{\"displayName\":\"Eva\"}",
         .invoke = struct {
             fn f(c: *AuthdogClient) !void {
-                (try c.users().update("ten_1", "env_1", "usr_1", "{\"displayName\":\"Ada\"}")).deinit();
+                (try c.users().update("ten_1", "env_1", "usr_1", "{\"displayName\":\"Eva\"}")).deinit();
             }
         }.f,
     },
@@ -769,7 +769,7 @@ test "users list empty and one user" {
         const mock = try MockHttp.start(
             std.testing.allocator,
             .ok,
-            "{\"users\":[{\"id\":\"usr_1\",\"displayName\":\"Ada\",\"emails\":[{\"value\":\"ada@example.com\"}]}]}",
+            "{\"users\":[{\"id\":\"usr_1\",\"displayName\":\"Eva\",\"emails\":[{\"value\":\"eva@example.com\"}]}]}",
             "Bearer key-1",
         );
         defer mock.deinit();
@@ -782,8 +782,8 @@ test "users list empty and one user" {
         defer listed.deinit();
         try std.testing.expectEqual(@as(usize, 1), listed.users.len);
         try std.testing.expectEqualStrings("usr_1", listed.users[0].id);
-        try std.testing.expectEqualStrings("Ada", listed.users[0].display_name.?);
-        try std.testing.expectEqualStrings("ada@example.com", listed.users[0].emails[0].value);
+        try std.testing.expectEqualStrings("Eva", listed.users[0].display_name.?);
+        try std.testing.expectEqualStrings("eva@example.com", listed.users[0].emails[0].value);
     }
 }
 
@@ -1674,10 +1674,10 @@ const wave3_cases = [_]Wave1Case{
         .name = "hris.createEmployee",
         .method = .POST,
         .path = "/v1/hris/v1/Employees",
-        .body = "{\"name\":\"Ada\"}",
+        .body = "{\"name\":\"Eva\"}",
         .invoke = struct {
             fn f(c: *AuthdogClient) !void {
-                (try c.hris().createEmployee("{\"name\":\"Ada\"}", null)).deinit();
+                (try c.hris().createEmployee("{\"name\":\"Eva\"}", null)).deinit();
             }
         }.f,
     },
@@ -1695,10 +1695,10 @@ const wave3_cases = [_]Wave1Case{
         .name = "hris.replaceEmployee",
         .method = .PUT,
         .path = "/v1/hris/v1/Employees/emp_1",
-        .body = "{\"name\":\"Ada\"}",
+        .body = "{\"name\":\"Eva\"}",
         .invoke = struct {
             fn f(c: *AuthdogClient) !void {
-                (try c.hris().replaceEmployee("emp_1", "{\"name\":\"Ada\"}", null)).deinit();
+                (try c.hris().replaceEmployee("emp_1", "{\"name\":\"Eva\"}", null)).deinit();
             }
         }.f,
     },
@@ -1936,10 +1936,10 @@ const wave3_cases = [_]Wave1Case{
         .name = "scim.createUser",
         .method = .POST,
         .path = "/v1/scim/v2/Users",
-        .body = "{\"userName\":\"ada\"}",
+        .body = "{\"userName\":\"eva\"}",
         .invoke = struct {
             fn f(c: *AuthdogClient) !void {
-                (try c.scim().createUser("{\"userName\":\"ada\"}", null)).deinit();
+                (try c.scim().createUser("{\"userName\":\"eva\"}", null)).deinit();
             }
         }.f,
     },
@@ -1957,10 +1957,10 @@ const wave3_cases = [_]Wave1Case{
         .name = "scim.replaceUser",
         .method = .PUT,
         .path = "/v1/scim/v2/Users/u_1",
-        .body = "{\"userName\":\"ada\"}",
+        .body = "{\"userName\":\"eva\"}",
         .invoke = struct {
             fn f(c: *AuthdogClient) !void {
-                (try c.scim().replaceUser("u_1", "{\"userName\":\"ada\"}", null)).deinit();
+                (try c.scim().replaceUser("u_1", "{\"userName\":\"eva\"}", null)).deinit();
             }
         }.f,
     },

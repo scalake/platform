@@ -712,8 +712,8 @@ test "parse env user list item maps camelCase" {
         \\  "users": [
         \\    {
         \\      "id": "usr_1",
-        \\      "displayName": "Ada",
-        \\      "emails": [{ "value": "ada@example.com" }]
+        \\      "displayName": "Eva",
+        \\      "emails": [{ "value": "eva@example.com" }]
         \\    }
         \\  ]
         \\}
@@ -722,6 +722,6 @@ test "parse env user list item maps camelCase" {
     defer listed.deinit();
     try std.testing.expectEqual(@as(usize, 1), listed.users.len);
     try std.testing.expectEqualStrings("usr_1", listed.users[0].id);
-    try std.testing.expectEqualStrings("Ada", listed.users[0].display_name.?);
-    try std.testing.expectEqualStrings("ada@example.com", listed.users[0].emails[0].value);
+    try std.testing.expectEqualStrings("Eva", listed.users[0].display_name.?);
+    try std.testing.expectEqualStrings("eva@example.com", listed.users[0].emails[0].value);
 }

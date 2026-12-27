@@ -399,7 +399,7 @@ test "uncompressed records" {
     defer block.deinit(gpa);
     try writeLong(&block, gpa, 7);
     try writeLong(&block, gpa, 3);
-    try block.appendSlice(gpa, "Ada");
+    try block.appendSlice(gpa, "Eva");
     try writeLong(&bytes, gpa, 1);
     try writeLong(&bytes, gpa, @intCast(block.items.len));
     try bytes.appendSlice(gpa, block.items);
@@ -409,6 +409,6 @@ test "uncompressed records" {
     defer file.deinit();
     const row = (try file.next()).?;
     try std.testing.expectEqual(@as(i64, 7), row.field("n").?.asLong().?);
-    try std.testing.expectEqualStrings("Ada", row.field("s").?.asString().?);
+    try std.testing.expectEqualStrings("Eva", row.field("s").?.asString().?);
     try std.testing.expect((try file.next()) == null);
 }
