@@ -103,6 +103,11 @@ export fn pruned(s: *Session, out: *[6]u64) void {
     for (out, [6]*std.atomic.Value(u64){ &p.groups, &p.groups_skipped, &p.rows, &p.rows_skipped, &p.bytes, &p.groups_filtered }) |*n, from| n.* = from.load(.monotonic);
 }
 
+/// By their folders alone
+export fn files_skipped(s: *Session) u64 {
+    return s.pruned.files_skipped.load(.monotonic);
+}
+
 /// From any thread
 export fn cancel(s: *Session) void {
     s.cancel.store(true, .monotonic);

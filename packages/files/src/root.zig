@@ -6,4 +6,5 @@ pub const function_names = @import("files.zig").function_names;
 
 test {
     _ = @import("tests.zig");
+    _ = @import("folders.zig");
 }

@@ -114,6 +114,8 @@ pub const Counts = struct {
     /// Files that were opened, and their bytes
     files: Counter = .init(0),
     size: Counter = .init(0),
+    /// Not opened, as no row in them can be wanted
+    files_skipped: Counter = .init(0),
     /// Asked of the files, with footers and indexes. S3 may send more, as one
     /// request also takes what is between two pieces that are close.
     fetched: Counter = .init(0),

@@ -37,6 +37,29 @@ def write(path):
     pa.parquet.write_table(table, path, write_page_index=True, data_page_size=20_000, write_batch_size=500)
 
 
+def by_folder(client, run):
+    """Files that their folders exclude must not be asked for"""
+    for year in range(2020, 2025):
+        for month in range(1, 5):
+            buffer = pa.BufferOutputStream()
+            pa.parquet.write_table(pa.table({"x": [year * 100 + month]}), buffer)
+            client.put_object(Bucket="scalake", Key=f"t/year={year}/month={month}/a.parquet", Body=buffer.getvalue().to_pybytes())
+    table = "from 's3://scalake/t/*/*/*.parquet'"
+    first = "t/year=2020/month=1/a.parquet"  # it says which columns there are
+    for condition, wanted in {
+        "year = 2023 and month > 2": [(2023, 3), (2023, 4)],
+        "year = 2022 and x % 2 = 0": [(2022, m) for m in range(1, 5)],
+        "month = 4 and (year = 2020 or year > 2023)": [(2020, 4), (2024, 4)],
+        "year is null": [],
+    }.items():
+        for threads in ("1", "4"):
+            text, _ = run(f"explain analyze select x, month {table} where {condition}", "--threads", threads)
+            assert f"skipped {20 - len(wanted)} of 20 files" in text, (condition, text)
+            if NAME != "MinIO":
+                assert set(Handler.sent) - {first} == {f"t/year={y}/month={m}/a.parquet" for y, m in wanted} - {first}, (condition, Handler.sent)
+    print("only files in the right folders are read", flush=True)
+
+
 def main():
     with tempfile.TemporaryDirectory() as folder, s3() as (client, environ):
         path = f"{folder}/big.parquet"
@@ -67,6 +90,7 @@ def main():
                 if NAME != "MinIO":
                     # The binder reads the footer for itself
                     assert read <= sent < size / 20, f"{name}: {sent} of {size} bytes, says the server, and {read} we"
+        by_folder(client, run)
         # Or the count means nothing
         text, sent = run("explain analyze select * from 's3://scalake/big.parquet'")
         assert int(re.search(r"read (\d+) of", text)[1]) > size * 0.95, text

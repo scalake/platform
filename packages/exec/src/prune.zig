@@ -209,6 +209,83 @@ pub fn mayBeTrue(check: Check, source: anytype) bool {
     }
 }
 
+/// The same condition on a file in which some columns have one value.
+/// `places.of(column)` gives that, or the number of the column in the file.
+pub fn settle(arena: Allocator, check: Check, places: anytype) Allocator.Error!Check {
+    switch (check) {
+        .unknown, .never => return check,
+        inline .all, .any => |items, tag| {
+            var out: std.ArrayList(Check) = .empty;
+            for (items) |item| {
+                const c = try settle(arena, item, places);
+                // Decides alone, and says nothing
+                const ends: Check = if (tag == .all) .never else .unknown;
+                const empty: Check = if (tag == .all) .unknown else .never;
+                if (std.meta.activeTag(c) == std.meta.activeTag(ends)) return ends;
+                if (std.meta.activeTag(c) != std.meta.activeTag(empty)) try out.append(arena, c);
+            }
+            if (out.items.len == 0) return if (tag == .all) .unknown else .never;
+            return @unionInit(Check, @tagName(tag), out.items);
+        },
+        inline .is_null, .is_not_null => |column, tag| switch (places.of(column)) {
+            .column => |at| return @unionInit(Check, @tagName(tag), at),
+            .value => |v| return known(check, v),
+        },
+        .compare => |c| switch (places.of(c.operand.column)) {
+            .column => |at| return .{ .compare = .{ .operand = .{ .column = at, .types = c.operand.types }, .op = c.op, .value = c.value } },
+            .value => |v| return known(check, v),
+        },
+    }
+}
+
+/// Where a column of a scan is, for `settle`
+pub const Place = union(enum) { column: usize, value: Value };
+
+fn known(check: Check, v: Value) Check {
+    const One = struct {
+        value: Value,
+        pub fn facts(o: @This(), _: usize) Facts {
+            return if (o.value == .null) .{ .rows = 1, .nulls = 1 } else .{ .rows = 1, .nulls = 0, .bounds = .{ o.value, o.value } };
+        }
+    };
+    return if (mayBeTrue(check, One{ .value = v })) .unknown else .never;
+}
+
+test settle {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const Places = struct {
+        // Column 0 is 5, column 1 is null, and column 2 the first of the file
+        pub fn of(_: @This(), column: usize) Place {
+            return switch (column) {
+                0 => .{ .value = .{ .int = 5 } },
+                1 => .{ .value = .null },
+                else => .{ .column = column - 2 },
+            };
+        }
+    };
+    const is = struct {
+        fn is(column: usize, op: Op, n: i128) Check {
+            return .{ .compare = .{ .operand = .{ .column = column, .types = &.{.int64} }, .op = op, .value = .{ .int = n } } };
+        }
+    }.is;
+    const cases = [_]struct { Check, Check }{
+        .{ is(0, .eq, 5), .unknown },
+        .{ is(0, .gt, 5), .never },
+        .{ is(1, .eq, 5), .never },
+        .{ .{ .is_null = 1 }, .unknown },
+        .{ .{ .is_null = 0 }, .never },
+        .{ .{ .is_not_null = 1 }, .never },
+        .{ .{ .is_not_null = 2 }, .{ .is_not_null = 0 } },
+        .{ .{ .all = &.{ is(0, .eq, 5), is(2, .lt, 9) } }, .{ .all = &.{is(0, .lt, 9)} } },
+        .{ .{ .all = &.{ is(2, .lt, 9), is(0, .ne, 5) } }, .never },
+        .{ .{ .any = &.{ is(2, .lt, 9), is(0, .eq, 5) } }, .unknown },
+        .{ .{ .any = &.{ is(0, .eq, 4), is(3, .ge, 1) } }, .{ .any = &.{is(1, .ge, 1)} } },
+        .{ .{ .any = &.{ is(0, .eq, 4), is(1, .eq, 4) } }, .never },
+    };
+    for (cases) |case| try testing.expectEqualDeep(case[1], try settle(arena.allocator(), case[0], Places{}));
+}
+
 fn hasFilters(comptime Source: type) bool {
     return @hasDecl(switch (@typeInfo(Source)) {
         .pointer => |p| p.child,

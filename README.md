@@ -39,6 +39,7 @@ These parts work today:
 
 - Query files in a shell with history and completion, or in a script. It writes tables, CSV, JSON and Parquet.
 - Read and write Parquet, CSV and JSON files.
+- Take columns from folders such as `year=2024/month=5`, and open only the files that a query needs. `EXPLAIN ANALYZE` shows what was read.
 - Read a folder of Markdown files as a table, with their front matter as columns.
 - Keep files on a local disk or in S3 storage, tested with MinIO.
 - Parse SQL, and point at the mistakes in it.

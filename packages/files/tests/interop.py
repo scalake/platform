@@ -1,6 +1,6 @@
 """Runs queries on files and compares the rows with DuckDB's.
 
-Parts, all by default: random, prune, tpch, s3, cancel, groups, queries. random-1 and random-2 are the
+Parts, all by default: random, prune, tpch, s3, cancel, groups, queries, clickbench, folders. random-1 and random-2 are the
 halves of random, for two machines, as prune-1 and prune-2 are of prune."""
 
 import ctypes
@@ -31,6 +31,7 @@ from s3_server import NAME, s3 as s3_server  # noqa: E402
 
 lib = ctypes.CDLL(str(PACKAGE / "zig-out/lib/libinterop.so"))
 lib.open.restype = ctypes.c_void_p
+lib.files_skipped.restype = ctypes.c_uint64
 lib.start.restype = lib.next.restype = ctypes.c_char_p
 
 
@@ -69,6 +70,9 @@ class Session:
         out = (ctypes.c_uint64 * 6)()
         lib.pruned(self.handle, out)
         return list(out)
+
+    def files_skipped(self):
+        return lib.files_skipped(self.handle)
 
     def cancel(self):
         lib.cancel(self.handle)
@@ -641,6 +645,84 @@ def prune_part(half):
     assert counts["the same"] > (10000 if half is None else 5000) and counts["skipped"] > counts["row groups"] / 5 and counts["left out by a bloom filter"] > 500 and counts["rows skipped by it"] > counts["rows with a page index"] / 50 and counts["fails"] < counts["the same"] / 20, counts
 
 
+def folder_tree(rnd, db, root):
+    """Files in folders like key=value, and what is the same for all of them"""
+    kind = rnd.choice(["parquet", "parquet", "parquet", "csv", "json"])
+    day = lambda: f"2024-0{rnd.randint(1, 9)}-1{rnd.randint(0, 9)}"
+    makers = {
+        "year": lambda: str(rnd.randint(2020, 2024)),
+        "month": lambda: f"{rnd.randint(1, 12):02}",
+        "day": day,
+        "name": lambda: rnd.choice(["a", "b%20c", "1%2F2", "é", "x y", "%zz"]),
+        "n": lambda: str(rnd.randint(-5, 5)),
+        "S": lambda: str(rnd.randint(1, 3)),  # the files have a column s
+        "at": lambda: rnd.choice([day() + " 03:04:05", day() + " 23:59:59.5"]),
+    }
+    keys = rnd.sample(list(makers), rnd.randint(1, 3))
+    files = set()
+    for _ in range(rnd.randint(1, 12)):
+        some = keys if rnd.random() < 0.8 else rnd.sample(keys, len(keys))
+        parts = [f"{k}={'__HIVE_DEFAULT_PARTITION__' if rnd.random() < 0.1 else makers[k]()}" for k in some]
+        folder = Path(root, *parts)
+        folder.mkdir(parents=True, exist_ok=True)
+        files.add(folder / f"{rnd.randint(1, 3)}.{kind}")
+    for i, file in enumerate(sorted(files)):
+        rows = rnd.choice([1, 5, 3000])
+        db.sql(f"copy (select {i} * 10000 + i as id, 's' || i % 7 as s, i % 50 as k from range({rows}) r(i)) to '{file}' (format {kind})")
+    return kind, keys, len(files)
+
+
+def folder_condition(rnd, db, t, columns):
+    column, kind = rnd.choice(columns)
+    if rnd.random() < 0.15:
+        return f'"{column}" is {rnd.choice(["", "not "])}null'
+    values = [v for v, in db.sql(f'select distinct "{column}"::varchar from {t} where "{column}" is not null order by 1 limit 20').fetchall()] or ["1"]
+    literal = lambda: f"cast('{rnd.choice(values)}' as {kind})" if kind != "VARCHAR" else f"'{rnd.choice(values)}'"
+    if rnd.random() < 0.2:
+        return f'"{column}" in ({literal()}, {literal()})'
+    return f'"{column}" {rnd.choice(["=", "=", "<", ">=", "<>"])} {literal()}'
+
+
+def folder_queries(seed):
+    rnd, db, counts = random.Random(seed), duck(), Counter()
+    ours = Session()
+    for _ in range(6):
+        with tempfile.TemporaryDirectory() as root:
+            kind, keys, files = folder_tree(rnd, db, root)
+            pattern = f"'{root}{'/*' * len(keys)}/*.{kind}'"
+            t = f"(from {pattern})"
+            described = [(name, str(type)) for name, type, *_ in db.sql(f"describe from {pattern}").fetchall()]
+            found = [name for name, _ in described]
+            batch = next(iter(ours.batches(f"select * from {pattern}")))
+            assert batch.schema.names == found, f"seed {seed}: {batch.schema.names}, but DuckDB has {found}"
+            for _ in range(25):
+                columns = ", ".join(f'"{n}"' for n in dict.fromkeys(["id", *rnd.sample(found, rnd.randint(0, len(found)))]))
+                both = [folder_condition(rnd, db, t, described) for _ in range(rnd.randint(0, 3))]
+                where = " where " + rnd.choice([" and ", " or "]).join(both) if both else ""
+                query = f"select {columns} from {pattern}{where}"
+                expected = sorted(db.sql(query).fetchall(), key=lambda r: r[0])
+                rows = sorted(ours.rows(query, rnd.choice([7, 1000, 8192])), key=lambda r: r[0])
+                assert rows == expected, f"seed {seed}: {query}: {len(rows)} rows, DuckDB has {len(expected)}: {rows[:3]} {expected[:3]}"
+                counts["the same"] += 1
+                counts["files"] += files
+                counts["files skipped"] += ours.files_skipped()
+            # Without the folders
+            query = f"select count(*) as n, min(id) as low from {{}}({pattern}, hive_partitioning = false)".format({"parquet": "read_parquet", "csv": "read_csv", "json": "read_json"}[kind])
+            assert ours.rows(query) == db.sql(query).fetchall(), query
+    return counts
+
+
+def folders_part():
+    from multiprocessing import Pool
+
+    first, counts = int(os.environ.get("SEED", "0")), Counter()
+    with Pool(min(8, os.cpu_count())) as pool:
+        for c in pool.imap_unordered(folder_queries, range(first, first + 48)):
+            counts += c
+    print("folders:", json.dumps(dict(counts)), flush=True)
+    assert counts["the same"] == 48 * 6 * 25 and counts["files skipped"] > counts["files"] / 10, counts
+
+
 def random_part(half):
     from multiprocessing import Pool
 
@@ -656,14 +738,16 @@ def random_part(half):
 
 
 def main():
-    parts = sys.argv[1:] or ["random", "prune", "tpch", "s3", "cancel", "groups", "queries", "clickbench"]
-    assert set(parts) <= {"random", "prune", "prune-1", "prune-2", "random-1", "random-2", "tpch", "s3", "cancel", "groups", "queries", "clickbench"}, parts
+    parts = sys.argv[1:] or ["random", "prune", "tpch", "s3", "cancel", "groups", "queries", "clickbench", "folders"]
+    assert set(parts) <= {"random", "prune", "prune-1", "prune-2", "random-1", "random-2", "tpch", "s3", "cancel", "groups", "queries", "clickbench", "folders"}, parts
     for name, half in {"random": None, "random-1": 1, "random-2": 2}.items():
         if name in parts:
             random_part(half)
     for name, half in {"prune": None, "prune-1": 1, "prune-2": 2}.items():
         if name in parts:
             prune_part(half)
+    if "folders" in parts:
+        folders_part()
     if "groups" in parts:
         groups()
     if "clickbench" in parts:

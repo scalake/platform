@@ -5,6 +5,7 @@ const iceberg = @import("iceberg");
 const markdown = @import("markdown");
 const parquet = @import("parquet");
 const plan = @import("plan");
+const folders = @import("folders.zig");
 const storage = @import("storage");
 const textfile = @import("textfile");
 const types = @import("types");
@@ -166,6 +167,15 @@ const File = struct {
     key: []const u8,
     /// The path as it would be written
     path: []const u8,
+    /// Of the folders that it is in, as `Table.places` numbers them
+    values: []const Value = &.{},
+};
+
+/// Where a column of a table comes from
+const Place = union(enum) {
+    /// The number of the column in each file
+    file: usize,
+    folder: usize,
 };
 
 /// All that is known of a table before it is read. It lives in the arena of the
@@ -175,6 +185,12 @@ const Table = struct {
     kind: Kind,
     list: []const File = &.{},
     columns: []const Field = &.{},
+    /// What the files have
+    file_columns: []const Field = &.{},
+    /// For each column. Null if there are only those of the files.
+    places: ?[]const Place = null,
+    /// Whether folders are columns. Null: if all files have the same keys
+    by_folder: ?bool = null,
     parquet: parquet.File.OpenOptions = .{},
     csv: textfile.csv.Options = .{},
     json: textfile.json.Options = .{},
@@ -238,6 +254,7 @@ const Look = struct {
             if (paths.len != 1 or paths[0] != .bytes) return look.refuse("{s} takes one folder", .{if (shown.len == 0) "iceberg_scan" else shown});
             try look.loadIceberg(t, paths[0].bytes, null);
             t.kind = .parquet;
+            t.file_columns = t.columns;
             t.source = .{ .context = t, .open = open, .split = Pieces.split };
             return .{ .name = if (request.name != null) shown else paths[0].bytes, .columns = t.columns, .source = &t.source };
         }
@@ -272,6 +289,8 @@ const Look = struct {
         for (t.columns, 0..) |a, i| for (t.columns[0..i]) |b| {
             if (std.mem.eql(u8, a.name, b.name)) return look.refuse("{s}: two columns are called {s}", .{ t.list[0].path, a.name });
         };
+        t.file_columns = t.columns;
+        if (t.kind != .markdown) try look.addFolders(t, shown);
         if (whyOnlyHere(t, paths[0].bytes)) |why| look.files.only_here = why;
         t.source = .{ .context = t, .open = open, .split = if (t.kind == .parquet) Pieces.split else null };
         return .{ .name = if (request.name != null) shown else paths[0].bytes, .columns = t.columns, .source = &t.source };
@@ -281,6 +300,7 @@ const Look = struct {
     fn whyOnlyHere(t: *const Table, path: []const u8) ?[]const u8 {
         if (t.kind != .parquet or t.list.len != 1 or !std.mem.eql(u8, t.list[0].path, path)) return "it reads a table from one Parquet file";
         if (std.mem.indexOf(u8, path, "://") != null) return "it reads local files only";
+        if (t.places != null) return "it takes no columns from folders";
         for (t.columns) |c| switch (c.type) {
             .boolean, .int8, .int16, .int32, .int64, .float64, .date, .timestamp, .string => {},
             .decimal => |d| if (d.precision > 18) return "a file has decimals of more than 18 digits",
@@ -289,9 +309,62 @@ const Look = struct {
         return null;
     }
 
+    /// Columns that a file has as well keep their place, and get the value of the
+    /// folder.
+    fn addFolders(look: *Look, t: *Table, shown: []const u8) Error!void {
+        if (t.by_folder == false) return;
+        const arena = look.arena;
+        const found = try arena.alloc([]const folders.Folder, t.list.len);
+        for (found, t.list) |*f, file| f.* = folders.of(arena, file.path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidUtf8 => return look.refuse("{s}: the name of a folder is not UTF-8", .{file.path}),
+        };
+        const keys = found[0];
+        const is_same = same: for (found) |f| {
+            if (f.len != keys.len) break false;
+            for (keys) |key| if (folders.find(f, key.name) == null) break :same false;
+        } else true;
+        if (!is_same or keys.len == 0) {
+            if (t.by_folder == null) return;
+            return look.refuse("{s}: the files are not all in folders like key=value with the same keys", .{shown});
+        }
+        var columns: std.ArrayList(Field) = .empty;
+        var at: std.ArrayList(Place) = .empty;
+        for (t.columns, 0..) |c, i| {
+            try columns.append(arena, c);
+            try at.append(arena, .{ .file = i });
+        }
+        const list = try arena.dupe(File, t.list);
+        const all = try arena.alloc(Value, list.len * keys.len);
+        for (list, 0..) |*file, i| file.values = all[i * keys.len ..][0..keys.len];
+        const texts = try arena.alloc(?[]const u8, list.len);
+        for (keys, 0..) |key, k| {
+            for (texts, found) |*text, f| text.* = folders.find(f, key.name).?.text;
+            const kind = folders.typeOf(texts);
+            for (texts, 0..) |text, i| all[i * keys.len + k] = if (text) |x| folders.valueOf(x, kind).? else .null;
+            const own: Field = .{ .name = key.name, .type = kind, .nullable = true };
+            for (columns.items, at.items) |*c, *place| {
+                if (!std.ascii.eqlIgnoreCase(c.name, key.name)) continue;
+                c.* = .{ .name = c.name, .type = kind, .nullable = true };
+                place.* = .{ .folder = k };
+                break;
+            } else {
+                try columns.append(arena, own);
+                try at.append(arena, .{ .folder = k });
+            }
+        }
+        t.list = list;
+        t.columns = columns.items;
+        t.places = at.items;
+    }
+
     fn setOption(look: *Look, t: *Table, shown: []const u8, name: []const u8, value: Value) Error!void {
         if (t.kind == .parquet and std.ascii.eqlIgnoreCase(name, "binary_as_string")) {
             t.parquet.binary_as_string = if (value == .boolean) value.boolean else return look.refuse("binary_as_string is true or false", .{});
+            return;
+        }
+        if (t.kind != .markdown and std.ascii.eqlIgnoreCase(name, "hive_partitioning")) {
+            t.by_folder = if (value == .boolean) value.boolean else return look.refuse("hive_partitioning is true or false", .{});
             return;
         }
         const Option = enum { header, delim, sep, quote, escape, nullstr };
@@ -431,6 +504,95 @@ fn describeIceberg(err: anyerror) ?[]const u8 {
 
 // Reading
 
+/// What a scan takes from the files, and what from their folders
+const Shape = struct {
+    /// For each column of the scan, `file` counting those that `positions` has
+    places: ?[]const Place = null,
+    /// Among the columns of the files
+    positions: []const usize,
+
+    /// `deinit` frees it. Without folders nothing is copied.
+    fn init(gpa: Allocator, t: *const Table, wanted: []const usize) Allocator.Error!Shape {
+        const all = t.places orelse return .{ .positions = wanted };
+        const chosen = try gpa.alloc(Place, wanted.len);
+        errdefer gpa.free(chosen);
+        var positions: std.ArrayList(usize) = .empty;
+        errdefer positions.deinit(gpa);
+        for (chosen, wanted) |*place, w| {
+            place.* = all[w];
+            if (place.* == .folder) continue;
+            try positions.append(gpa, place.file);
+            place.file = positions.items.len - 1;
+        }
+        return .{ .places = chosen, .positions = try positions.toOwnedSlice(gpa) };
+    }
+
+    fn deinit(self: Shape, gpa: Allocator) void {
+        gpa.free(self.places orelse return);
+        gpa.free(self.positions);
+    }
+
+    /// The condition for the rows of one file. `.never` if it needs none.
+    fn settle(self: Shape, arena: Allocator, check: ?exec.prune.Check, file: File) Allocator.Error!?exec.prune.Check {
+        const Places = struct {
+            places: []const Place,
+            values: []const Value,
+
+            pub fn of(p: @This(), column: usize) exec.prune.Place {
+                return switch (p.places[column]) {
+                    .file => |at| .{ .column = at },
+                    .folder => |k| .{ .value = p.values[k] },
+                };
+            }
+        };
+        const all = self.places orelse return check;
+        const own = try exec.prune.settle(arena, check orelse return null, Places{ .places = all, .values = file.values });
+        return if (own == .unknown) null else own;
+    }
+};
+
+/// Puts the columns of folders between those of a file.
+const Filler = struct {
+    arena: std.heap.ArenaAllocator,
+    columns: []Array = &.{},
+    /// The file and the number of rows that `columns` has values for
+    file: ?usize = null,
+    rows: usize = 0,
+
+    /// Valid until the next call
+    fn fill(self: *Filler, t: *const Table, shape: Shape, wanted: []const usize, file: usize, from: []const Array, length: usize) Allocator.Error![]const Array {
+        const kinds = shape.places orelse return from;
+        if (self.file != file or self.rows < length) {
+            _ = self.arena.reset(.retain_capacity);
+            self.file = null;
+            const arena = self.arena.allocator();
+            self.columns = try arena.alloc(Array, kinds.len * 2);
+            const picks = try arena.alloc(columnar.Pick, length);
+            @memset(picks, .{ .row = 0 });
+            for (self.columns[kinds.len..], kinds, wanted) |*all, place, w| {
+                if (place == .file) continue;
+                const kind = t.columns[w].type;
+                var one: columnar.ValueBuilder = try .init(arena, kind);
+                one.append(t.list[file].values[place.folder]) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => unreachable, // it was made for this type
+                };
+                all.* = columnar.gather(arena, kind, &.{try one.finish()}, picks) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => unreachable,
+                };
+            }
+            self.file = file;
+            self.rows = length;
+        }
+        for (self.columns[0..kinds.len], self.columns[kinds.len..], kinds) |*column, all, place| column.* = switch (place) {
+            .file => |at| from[at],
+            .folder => all.slice(0, length),
+        };
+        return self.columns[0..kinds.len];
+    }
+};
+
 /// Reads the files of a table one after the other.
 const TableReader = struct {
     gpa: Allocator,
@@ -449,7 +611,13 @@ const TableReader = struct {
         markdown: markdown.Source,
     } = .none,
     batch: ?*columnar.Batch = null,
+    /// Of the files
     columns: []Array,
+    shape: Shape,
+    filler: Filler,
+    /// What is left of `check` for the file that is read
+    own_check: ?exec.prune.Check = null,
+    check_arena: std.heap.ArenaAllocator,
 
     fn next(self: *TableReader, ctx: *exec.Context, max_rows: usize) exec.Error!?exec.Reader.Rows {
         self.release();
@@ -462,8 +630,9 @@ const TableReader = struct {
             };
             self.batch = batch;
             const all = self.current != .parquet;
-            for (self.columns, self.positions, 0..) |*column, position, i| column.* = batch.columns[if (all) position else i];
-            return .{ .columns = self.columns, .length = batch.length };
+            for (self.columns, self.shape.positions, 0..) |*column, position, i| column.* = batch.columns[if (all) position else i];
+            const columns = try self.filler.fill(self.table, self.shape, self.positions, self.index - 1, self.columns, batch.length);
+            return .{ .columns = columns, .length = batch.length };
         }
     }
 
@@ -472,9 +641,9 @@ const TableReader = struct {
             .none => unreachable,
             .parquet => |*p| while (true) {
                 if (p.reader == null) {
-                    p.group = nextGroup(self.counts, &p.file, p.columns, self.check, p.group);
+                    p.group = nextGroup(self.counts, &p.file, p.columns, self.own_check, p.group);
                     if (p.group == p.file.row_groups.len) return null;
-                    p.reader = try openGroup(self.counts, self.gpa, &p.file, p.columns, self.check, p.group);
+                    p.reader = try openGroup(self.counts, self.gpa, &p.file, p.columns, self.own_check, p.group);
                     p.group += 1;
                     if (p.reader == null) continue;
                 }
@@ -503,15 +672,20 @@ const TableReader = struct {
             self.current = .{ .markdown = source };
             return true;
         }
-        if (self.index == t.list.len) return false;
-        const file = t.list[self.index];
-        self.index += 1;
+        const file = while (self.index < t.list.len) {
+            const file = t.list[self.index];
+            self.index += 1;
+            _ = self.check_arena.reset(.retain_capacity);
+            self.own_check = try self.shape.settle(self.check_arena.allocator(), self.check, file);
+            if (self.own_check == null or self.own_check.? != .never) break file;
+            Counts.add(self.counts, .files_skipped, 1);
+        } else return false;
         self.object = openCounted(self.gpa, file, self.counts) catch |err| return self.failed(ctx, err);
         const object = self.object.?;
         switch (t.kind) {
             .iceberg => unreachable,
             .parquet => {
-                const opened = try openParquet(self.gpa, ctx, t, file, object, self.positions);
+                const opened = try openParquet(self.gpa, ctx, t, file, object, self.shape.positions);
                 self.current = .{ .parquet = .{ .file = opened.file, .columns = opened.columns } };
             },
             .csv => {
@@ -544,7 +718,7 @@ const TableReader = struct {
                     path,
                     reject.line,
                     if (reject.column != null) ", column " else "",
-                    if (reject.column) |c| self.table.columns[c].name else "",
+                    if (reject.column) |c| self.table.file_columns[c].name else "",
                     reasonText(reject.reason),
                 });
             },
@@ -585,6 +759,9 @@ const TableReader = struct {
         const self: *TableReader = @ptrCast(@alignCast(context));
         self.release();
         self.closeFile();
+        self.shape.deinit(self.gpa);
+        self.filler.arena.deinit();
+        self.check_arena.deinit();
         self.gpa.free(self.columns);
         self.gpa.destroy(self);
     }
@@ -739,9 +916,9 @@ fn openParquet(gpa: Allocator, ctx: *exec.Context, t: *const Table, file: File, 
     errdefer gpa.free(columns);
     var opened = parquet.File.openAs(gpa, object, t.parquet) catch |err| return unreadable(ctx, file, null, err);
     errdefer opened.deinit();
-    if (opened.columns.len != t.columns.len) return ctx.fail(nowhere, "{s} has {d} columns, but {s} has {d}", .{ file.path, opened.columns.len, t.list[0].path, t.columns.len });
+    if (opened.columns.len != t.file_columns.len) return ctx.fail(nowhere, "{s} has {d} columns, but {s} has {d}", .{ file.path, opened.columns.len, t.list[0].path, t.file_columns.len });
     for (columns, positions) |*c, position| {
-        const wanted = t.columns[position];
+        const wanted = t.file_columns[position];
         c.* = for (opened.columns, 0..) |column, i| {
             if (std.mem.eql(u8, column.name, wanted.name)) break i;
         } else return ctx.fail(nowhere, "{s} has no column {s}, but {s} has", .{ file.path, wanted.name, t.list[0].path });
@@ -769,6 +946,7 @@ const Pieces = struct {
     positions: []const usize,
     check: ?exec.prune.Check,
     counts: ?*Counts,
+    shape: Shape,
     mutex: std.Io.Mutex = .init,
     /// The next row group, and its file
     group: usize = 0,
@@ -781,6 +959,9 @@ const Pieces = struct {
         object: storage.Object,
         file: parquet.File,
         columns: []usize,
+        check: ?exec.prune.Check,
+        /// Has the condition
+        arena: std.heap.ArenaAllocator,
         users: std.atomic.Value(usize) = .init(1),
 
         fn release(o: *Opened) void {
@@ -788,6 +969,7 @@ const Pieces = struct {
             o.file.deinit();
             o.object.close();
             o.gpa.free(o.columns);
+            o.arena.deinit();
             o.gpa.destroy(o);
         }
     };
@@ -796,26 +978,39 @@ const Pieces = struct {
     fn split(context: *const anyopaque, ctx: *exec.Context, request: exec.Source.Request) exec.Error!exec.Split {
         const t: *const Table = @ptrCast(@alignCast(context));
         const gpa = ctx.allocator();
-        const self = try gpa.create(Pieces);
-        self.* = .{ .gpa = gpa, .table = t, .positions = request.positions, .check = request.check, .counts = request.counts };
+        const shape: Shape = try .init(gpa, t, request.positions);
+        const self = gpa.create(Pieces) catch |err| {
+            shape.deinit(gpa);
+            return err;
+        };
+        self.* = .{ .gpa = gpa, .table = t, .positions = request.positions, .check = request.check, .counts = request.counts, .shape = shape };
         errdefer close(self);
         // Only the number of files is known of more than one
         var orders: u64 = @as(u64, t.list.len) << 32;
         if (t.list.len == 1) {
             self.current = try self.open(ctx, 0);
-            orders = self.current.?.file.row_groups.len;
+            orders = if (self.current) |o| o.file.row_groups.len else 0;
         }
         return .{ .context = self, .vtable = &.{ .reader = reader, .close = close }, .orders = orders };
     }
 
-    fn open(self: *Pieces, ctx: *exec.Context, index: usize) exec.Error!*Opened {
+    /// Null if no row of the file is wanted
+    fn open(self: *Pieces, ctx: *exec.Context, index: usize) exec.Error!?*Opened {
         const file = self.table.list[index];
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        errdefer arena.deinit();
+        const check = try self.shape.settle(arena.allocator(), self.check, file);
+        if (check != null and check.? == .never) {
+            Counts.add(self.counts, .files_skipped, 1);
+            arena.deinit();
+            return null;
+        }
         const object = openCounted(self.gpa, file, self.counts) catch |err| return unreadable(ctx, file, null, err);
         errdefer object.close();
         const o = try self.gpa.create(Opened);
         errdefer self.gpa.destroy(o);
-        const opened = try openParquet(self.gpa, ctx, self.table, file, object, self.positions);
-        o.* = .{ .gpa = self.gpa, .object = object, .file = opened.file, .columns = opened.columns };
+        const opened = try openParquet(self.gpa, ctx, self.table, file, object, self.shape.positions);
+        o.* = .{ .gpa = self.gpa, .object = object, .file = opened.file, .columns = opened.columns, .check = check, .arena = arena };
         return o;
     }
 
@@ -827,10 +1022,13 @@ const Pieces = struct {
         while (self.index < self.table.list.len) {
             if (self.current == null) {
                 ctx.order = @as(u64, self.index) << 32;
-                self.current = try self.open(ctx, self.index);
+                self.current = try self.open(ctx, self.index) orelse {
+                    self.index += 1;
+                    continue;
+                };
             }
             const o = self.current.?;
-            self.group = nextGroup(self.counts, &o.file, o.columns, self.check, self.group);
+            self.group = nextGroup(self.counts, &o.file, o.columns, o.check, self.group);
             if (self.group < o.file.row_groups.len) {
                 defer self.group += 1;
                 _ = o.users.fetchAdd(1, .monotonic);
@@ -847,13 +1045,14 @@ const Pieces = struct {
     fn reader(context: *anyopaque, ctx: *exec.Context) exec.Error!exec.Reader {
         const self: *Pieces = @ptrCast(@alignCast(context));
         const r = try ctx.allocator().create(PieceReader);
-        r.* = .{ .gpa = ctx.allocator(), .pieces = self };
+        r.* = .{ .gpa = ctx.allocator(), .pieces = self, .filler = .{ .arena = .init(ctx.allocator()) } };
         return .{ .context = r, .vtable = &.{ .next = PieceReader.next, .close = PieceReader.close } };
     }
 
     fn close(context: *anyopaque) void {
         const self: *Pieces = @ptrCast(@alignCast(context));
         if (self.current) |o| o.release();
+        self.shape.deinit(self.gpa);
         self.gpa.destroy(self);
     }
 };
@@ -864,6 +1063,7 @@ const PieceReader = struct {
     piece: ?Pieces.Piece = null,
     rows: ?parquet.RowGroup = null,
     batch: ?*columnar.Batch = null,
+    filler: Filler,
 
     fn next(context: *anyopaque, ctx: *exec.Context, max_rows: usize) exec.Error!?exec.Reader.Rows {
         const self: *PieceReader = @ptrCast(@alignCast(context));
@@ -877,14 +1077,17 @@ const PieceReader = struct {
             ctx.order = order;
             if (self.rows == null) {
                 try ctx.check();
-                self.rows = openGroup(self.pieces.counts, self.gpa, &p.opened.file, p.opened.columns, self.pieces.check, p.group) catch |err| return unreadable(ctx, file, null, err);
+                self.rows = openGroup(self.pieces.counts, self.gpa, &p.opened.file, p.opened.columns, p.opened.check, p.group) catch |err| return unreadable(ctx, file, null, err);
                 if (self.rows == null) {
                     self.done();
                     continue;
                 }
             }
             self.batch = self.rows.?.next(max_rows) catch |err| return unreadable(ctx, file, self.rows.?.failed, err);
-            if (self.batch) |batch| return .{ .columns = batch.columns, .length = batch.length, .order = order };
+            if (self.batch) |batch| {
+                const columns = try self.filler.fill(self.pieces.table, self.pieces.shape, self.pieces.positions, p.index, batch.columns, batch.length);
+                return .{ .columns = columns, .length = batch.length, .order = order };
+            }
             self.done();
         }
     }
@@ -900,6 +1103,7 @@ const PieceReader = struct {
         const self: *PieceReader = @ptrCast(@alignCast(context));
         if (self.batch) |batch| batch.release();
         self.done();
+        self.filler.arena.deinit();
         self.gpa.destroy(self);
     }
 };
@@ -927,8 +1131,11 @@ fn reasonText(reason: textfile.Reason) []const u8 {
 
 fn open(context: *const anyopaque, ctx: *exec.Context, request: exec.Source.Request) exec.Error!exec.Reader {
     const t: *const Table = @ptrCast(@alignCast(context));
-    const self = try ctx.allocator().create(TableReader);
-    errdefer ctx.allocator().destroy(self);
-    self.* = .{ .gpa = ctx.allocator(), .table = t, .positions = request.positions, .check = request.check, .counts = request.counts, .columns = try ctx.allocator().alloc(Array, request.positions.len) };
+    const gpa = ctx.allocator();
+    const self = try gpa.create(TableReader);
+    errdefer gpa.destroy(self);
+    const shape: Shape = try .init(gpa, t, request.positions);
+    errdefer shape.deinit(gpa);
+    self.* = .{ .gpa = gpa, .table = t, .positions = request.positions, .check = request.check, .counts = request.counts, .columns = try gpa.alloc(Array, shape.positions.len), .shape = shape, .filler = .{ .arena = .init(gpa) }, .check_arena = .init(gpa) };
     return .{ .context = self, .vtable = &.{ .next = TableReader.nextRows, .close = TableReader.close } };
 }
