@@ -1,5 +1,6 @@
 const std = @import("std");
 const cli = @import("cli.zig");
+const fill = @import("fill.zig");
 const commit = @import("build_options").commit;
 
 pub fn main(init: std.process.Init) !u8 {
@@ -29,8 +30,13 @@ fn execute(init: std.process.Init, args: []const []const u8, stdout: *std.Io.Wri
     return exit;
 }
 
+comptime {
+    _ = fill;
+}
+
 test {
     _ = cli;
+    _ = fill;
     _ = @import("width.zig");
     _ = @import("keys.zig");
     _ = @import("editor.zig");
