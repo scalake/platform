@@ -6,6 +6,7 @@ const types = @import("types");
 const catalog = @import("catalog.zig");
 const coerce = @import("coerce.zig");
 const functions = @import("functions.zig");
+const macros = @import("macros.zig");
 const logical = @import("logical.zig");
 const ast = sql.ast;
 const Allocator = std.mem.Allocator;
@@ -142,6 +143,9 @@ const Cte = struct {
 
 const Frame = struct { depth: usize, outer: std.ArrayList(Id) = .empty };
 
+/// Its arguments, which are named a, b and c
+const BoundMacro = struct { arguments: []const Expr, span: Span };
+
 const Binder = struct {
     arena: Allocator,
     tables: catalog.Catalog,
@@ -157,11 +161,13 @@ const Binder = struct {
     scope: ?*Scope = null,
     clause: Clause = .select,
     capture: ?*Capture = null,
+    /// The function of `macros.zig` that is being bound
+    macro: ?*const BoundMacro = null,
     /// Within the arguments of an aggregate, a window function or UNNEST, or in a LAMBDA
     inside: enum { none, aggregate, window, unnest, lambda } = .none,
 
     fn fail(b: *Binder, span: Span, comptime format: []const u8, args: anytype) Error {
-        b.fault = .{ .span = span, .message = try std.fmt.allocPrint(b.arena, format, args) };
+        b.fault = .{ .span = if (b.macro) |m| m.span else span, .message = try std.fmt.allocPrint(b.arena, format, args) };
         return error.Refused;
     }
 
@@ -261,6 +267,7 @@ const Binder = struct {
                 return e;
             }
         }
+        if (b.macro) |m| if (path.len == 1 and path[0].text.len == 1 and path[0].text[0] -% 'a' < m.arguments.len) return m.arguments[path[0].text[0] - 'a'];
         // After the columns, so that an alias never hides one
         if (path.len == 1) {
             if (b.capture) |capture| for (capture.aliases.items) |a| {
@@ -439,7 +446,7 @@ const Binder = struct {
 
     fn bindExpr(b: *Binder, e: ast.Expr) Error!Expr {
         var out = try b.exprInner(e);
-        out.span = e.span;
+        out.span = if (b.macro) |m| m.span else e.span;
         return out;
     }
 
@@ -805,6 +812,7 @@ const Binder = struct {
             }
         }
         if (same(name, "unnest")) return b.unnestList(try b.unnestArgument(c, span), span);
+        if (plain) if (try b.listFunction(name, c, span)) |e| return e;
         for (each_functions) |f| if (same(name, f[0])) {
             if (!plain) return b.fail(span, "{s} is no aggregate: DISTINCT, ORDER BY, FILTER and OVER cannot stand here", .{name});
             return b.bindEach(f[1], c, name, span);
@@ -828,6 +836,143 @@ const Binder = struct {
             };
         }
         return b.resolve(candidates, name, arguments, span);
+    }
+
+    /// Functions of lists and maps that no overload describes, and those that stand
+    /// for an expression. Null if it is none of them.
+    fn listFunction(b: *Binder, name: []const u8, c: ast.Call, span: Span) Error!?Expr {
+        if (macros.find(name, c.arguments.len)) |m| {
+            const parsed = try sql.parse(b.arena, try std.mem.concat(b.arena, u8, &.{ "SELECT ", m[2] }));
+            const bound: BoundMacro = .{ .arguments = try b.bindArguments(c), .span = span };
+            const saved = .{ b.scope, b.macro };
+            defer b.scope, b.macro = saved;
+            // It sees nothing of the query
+            var scope: Scope = .{ .parent = null, .depth = if (b.scope) |s| s.depth else 0, .items = &.{} };
+            b.scope = &scope;
+            b.macro = &bound;
+            return try b.bindExpr(parsed.statements[0].kind.query.body.select.items[0].expr);
+        }
+        const is = struct {
+            fn f(x: []const u8, names: []const []const u8) bool {
+                for (names) |n| if (same(n, x)) return true;
+                return false;
+            }
+        }.f;
+        if (is(name, &.{ "list_aggregate", "list_aggr", "array_aggregate", "array_aggr", "aggregate" })) {
+            if (c.arguments.len < 2) return b.fail(span, "{s} takes a list, the name of an aggregate, and what that takes besides", .{name});
+            const which = c.arguments[1].value;
+            if (which.kind != .string) return b.fail(which.span, "{s} needs the name of an aggregate in quotes", .{name});
+            const arguments = try b.bindArguments(c);
+            return try b.aggregateList(which.kind.string, arguments[0], arguments[2..], span);
+        }
+        // `list_sum(list)`
+        if (c.arguments.len == 1 and std.ascii.startsWithIgnoreCase(name, "list_") and functions.overloads(name).len == 0) {
+            const candidates = functions.overloads(name[5..]);
+            if (candidates.len > 0 and candidates[0].kind == .aggregate) return try b.aggregateList(name[5..], try b.bindExpr(c.arguments[0].value), &.{}, span);
+        }
+        if (is(name, &.{ "list_concat", "list_cat", "array_concat", "array_cat" })) {
+            const lists = try b.bindArguments(c);
+            if (lists.len == 0) return b.fail(span, "{s} takes lists", .{name});
+            // Nothing is an empty list here
+            var out: ?Expr = null;
+            for (lists) |l| {
+                if (l.type != .list and !l.isNull()) return b.fail(l.span, "{s} takes lists, not {s}", .{ name, try b.describe(l) });
+                const empty: Expr = .{ .type = try functions.listOf(b.arena, .int32), .nullable = false, .span = l.span, .kind = .{ .list = &.{} } };
+                const there = if (l.isNull()) empty else try b.resolve(functions.overloads("coalesce"), "coalesce", &.{ l, try b.cast(empty, l.type, false) }, span);
+                out = if (out) |before| try b.resolve(functions.overloads("||"), "||", &.{ before, there }, span) else there;
+            }
+            return out.?;
+        }
+        const reversed = is(name, &.{ "list_reverse_sort", "array_reverse_sort" });
+        if (reversed or is(name, &.{ "list_sort", "array_sort", "list_grade_up", "array_grade_up", "grade_up" })) {
+            if (c.arguments.len == 0 or c.arguments.len > 3) return b.fail(span, "{s} takes a list, and how to sort it: 'DESC', 'NULLS FIRST'", .{name});
+            var how: i128 = @intFromBool(reversed);
+            for (c.arguments[1..], 0..) |a, i| {
+                const word = if (a.value.kind == .string) a.value.kind.string else "";
+                if (same(word, "desc") and i == 0) how ^= 1 else if (same(word, "nulls first")) how |= 2 else if (!same(word, "asc") and !same(word, "nulls last")) {
+                    return b.fail(a.value.span, "this has to be 'ASC' or 'DESC', or 'NULLS FIRST' or 'NULLS LAST' after it", .{});
+                }
+            }
+            const list = try b.bindExpr(c.arguments[0].value);
+            return try b.resolve(functions.overloads(if (reversed) "list_sort" else name), name, if (how == 0) &.{list} else &.{ list, constant(.{ .int = how }, .int64, span) }, span);
+        }
+        if (is(name, &.{ "list_where", "array_where", "list_select", "array_select", "list_inner_product", "list_dot_product", "list_cosine_similarity", "list_distance" })) {
+            if (c.arguments.len != 2) return b.fail(span, "{s} takes two lists", .{name});
+            const lists = try b.bindArguments(c);
+            for (lists) |*l| {
+                if (l.isNull()) l.* = constant(.null, try functions.listOf(b.arena, .int32), l.span);
+                if (l.type != .list) return b.fail(l.span, "{s} takes two lists, not {s}", .{ name, try b.describe(l.*) });
+            }
+            if (is(name, &.{ "list_where", "array_where" })) {
+                lists[1] = try b.cast(lists[1], try functions.listOf(b.arena, .boolean), false);
+            } else if (is(name, &.{ "list_select", "array_select" })) {
+                lists[1] = try b.cast(lists[1], try functions.listOf(b.arena, .int64), false);
+            } else {
+                for (lists) |l| if (!coerce.isNumber(l.type.list.element)) return b.fail(l.span, "{s} takes two lists of numbers, not {s}", .{ name, try b.describe(l) });
+                const single = lists[0].type.list.element == .float32 and lists[1].type.list.element == .float32;
+                for (lists) |*l| l.* = try b.cast(l.*, try functions.listOf(b.arena, if (single) .float32 else .float64), false);
+            }
+            return try b.resolve(functions.overloads(name), name, lists, span);
+        }
+        if (same(name, "range") or same(name, "generate_series")) {
+            if (c.arguments.len == 0 or c.arguments.len > 3) return b.fail(span, "{s} takes where to start, where to end, and the step", .{name});
+            var all: [3]Expr = .{ constant(.{ .int = 0 }, .int64, span), undefined, constant(.{ .int = 1 }, .int64, span) };
+            const given = try b.bindArguments(c);
+            if (given.len == 1) all[1] = given[0] else @memcpy(all[0..given.len], given);
+            return try b.resolve(functions.overloads(name), name, &all, span);
+        }
+        if (same(name, "flatten") and c.arguments.len == 1) {
+            const list = try b.bindExpr(c.arguments[0].value);
+            if (!list.isNull() and (list.type != .list or list.type.list.element != .list)) return b.fail(list.span, "flatten takes a list of lists, not {s}", .{try b.describe(list)});
+            if (list.isNull()) return list;
+            return try b.resolve(functions.overloads(name), name, &.{list}, span);
+        }
+        if (same(name, "map_entries") and c.arguments.len == 1) {
+            const m = try b.bindExpr(c.arguments[0].value);
+            if (m.type != .map) return b.fail(m.span, "map_entries takes a map, not {s}", .{try b.describe(m)});
+            const fields = try b.arena.dupe(DataType.Field, &.{ .{ .name = "key", .type = m.type.map.key, .nullable = false }, .{ .name = "value", .type = m.type.map.value, .nullable = true } });
+            return try b.bindCall(functions.get("map_entries"), span, &.{m}, try functions.listOf(b.arena, .{ .@"struct" = fields }), m.nullable);
+        }
+        if (same(name, "map_from_entries") and c.arguments.len == 1) {
+            const l = try b.bindExpr(c.arguments[0].value);
+            if (l.type != .list or l.type.list.element != .@"struct" or l.type.list.element.@"struct".len != 2) return b.fail(l.span, "map_from_entries takes a list of structs of a key and a value, not {s}", .{try b.describe(l)});
+            const fields = l.type.list.element.@"struct";
+            const m: DataType.Map = .{ .key = fields[0].type, .value = fields[1].type };
+            return try b.bindCall(functions.get("map_from_entries"), span, &.{l}, .{ .map = try b.new(m) }, l.nullable);
+        }
+        return null;
+    }
+
+    /// `name` over the elements of a list. `more` are its other arguments.
+    fn aggregateList(b: *Binder, name: []const u8, given: Expr, more: []const Expr, span: Span) Error!Expr {
+        const candidates = functions.overloads(name);
+        if (candidates.len == 0 or candidates[0].kind != .aggregate or std.mem.eql(u8, candidates[0].name, "grouping")) return b.fail(span, "there is no aggregate {s}", .{name});
+        const list = if (given.isNull()) constant(.null, try functions.listOf(b.arena, .int32), given.span) else given;
+        if (list.type != .list) return b.fail(list.span, "the elements of a list can be put together, not {s}", .{try b.describe(list)});
+        const column: Column = .{ .id = b.id(), .name = "x", .type = list.type.list.element };
+        var arguments: std.ArrayList(Expr) = .empty;
+        try arguments.append(b.arena, .{ .type = column.type, .span = span, .kind = .{ .column = column } });
+        for (more) |m| {
+            if (m.kind != .constant) return b.fail(m.span, "{s} needs a constant here", .{name});
+            try arguments.append(b.arena, m);
+        }
+        if (std.mem.eql(u8, candidates[0].name, "string_agg")) {
+            arguments.items[0] = try b.cast(arguments.items[0], .string, false);
+            if (more.len == 0) try arguments.append(b.arena, constant(.{ .bytes = "," }, .string, span));
+        }
+        const m = try b.match(candidates, name, arguments.items, span);
+        const fields = try b.arena.alloc(DataType.Field, m.types.len);
+        for (arguments.items, m.types, fields) |*a, t, *f| {
+            a.* = try b.cast(a.*, t, false);
+            f.* = .{ .name = "", .type = t, .nullable = true };
+        }
+        return .{ .type = m.result, .nullable = list.nullable or !m.function.never_null, .span = span, .kind = .{ .each = .{
+            .op = .aggregate,
+            .function = m.function,
+            .list = try b.new(list),
+            .parameters = try b.arena.dupe(Column, &.{column}),
+            .body = try b.new(Expr{ .type = .{ .@"struct" = fields }, .nullable = false, .span = span, .kind = .{ .@"struct" = arguments.items } }),
+        } } };
     }
 
     const EachOp = @FieldType(Expr.Each, "op");
@@ -1666,10 +1811,14 @@ const Binder = struct {
         // The result
         const columns = try b.arena.alloc(Column, items.items.len);
         const literals = try b.arena.alloc(?Expr, items.items.len);
-        for (items.items, columns, literals) |*item, *c, *l| {
+        for (items.items, columns, literals, 0..) |*item, *c, *l, i| {
             l.* = if (item.expr.is_literal) item.expr else null;
             item.expr.is_literal = false;
-            c.* = .{ .id = if (item.expr.kind == .column) item.expr.kind.column.id else b.id(), .name = item.column.name, .type = item.expr.type, .nullable = item.expr.nullable };
+            // A column that is there twice becomes two: ROLLUP can take one of them away
+            const again = item.expr.kind == .column and for (columns[0..i]) |before| {
+                if (before.id == item.expr.kind.column.id) break true;
+            } else false;
+            c.* = .{ .id = if (item.expr.kind == .column and !again) item.expr.kind.column.id else b.id(), .name = item.column.name, .type = item.expr.type, .nullable = item.expr.nullable };
             item.column = c.*;
         }
         // What only ORDER BY and DISTINCT ON need goes along, and is dropped at the end
@@ -2326,7 +2475,7 @@ fn alike(a: Expr, b: Expr, twins: ?*const Twins) bool {
         .field => |x| x.index == b.kind.field.index and alike(x.operand.*, b.kind.field.operand.*, twins),
         .each => |x| {
             const y = b.kind.each;
-            if (x.op != y.op or x.parameters.len != y.parameters.len or (x.initial == null) != (y.initial == null)) return false;
+            if (x.op != y.op or x.function != y.function or x.parameters.len != y.parameters.len or (x.initial == null) != (y.initial == null)) return false;
             if (x.initial) |i| if (!alike(i.*, y.initial.?.*, twins)) return false;
             for (x.parameters, y.parameters) |p, q| if (!p.type.eql(q.type)) return false;
             return alike(x.list.*, y.list.*, twins) and alike(x.body.*, y.body.*, &.{ .a = x.parameters, .b = y.parameters, .around = twins });

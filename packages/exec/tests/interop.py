@@ -1486,6 +1486,20 @@ NEW = {
     "make_time": ["hour", "sixty", "second"], "make_timestamp ": ["year", "month", "dayno", "hour", "sixty", "second"],
     **{"to_" + n: ["small"] for n in ("microseconds", "milliseconds", "seconds", "minutes", "hours", "days", "weeks", "months", "quarters", "years", "decades", "centuries", "millennia")},
 }
+# Of lists and maps
+LISTS = [
+    *[f"{f}({{}}, {{}})" for f in ["list_append", "array_push_back", "list_position", "array_has"]], "list_resize({}, abs({}))",
+    *[f"{f}({{}})" for f in ["list_reverse", "list_unique", "array_pop_back", "array_pop_front", "list_grade_up", "list_reverse_sort", "list_sum", "list_avg", "list_count", "list_min", "list_max", "list_first", "list_last", "list_any_value", "list_median",
+        "list_product", "list_entropy", "list_stddev_pop", "list_var_samp", "list_bit_or", "list_bit_xor", "list_string_agg", "list_approx_count_distinct", "list_sem", "list_mad"]],
+    "list_prepend({1}, {0})", "array_push_front({}, {})", "list_resize({}, abs({}), 7)", "list_grade_up({}, 'desc')", "list_sort({}, 'desc')", "list_sort({}, 'desc', 'nulls first')", "list_sort({}, 'asc', 'nulls first')", "array_to_string({}, '-')",
+    "list_aggregate({}, 'string_agg', '|')", "list_aggregate({}, 'quantile_cont', 0.3)", "list_aggregate({}, 'max')", "list_bool_and(list_transform({}, LAMBDA x: x > 0))", "list_bool_or(list_transform({}, LAMBDA x: x > 0))",
+    "range({1})", "range({1}, 5)", "generate_series({1}, 6, 2)", "generate_series(5, {1}, -2)", "list_sum(list_filter({}, LAMBDA x: x > {}))", "list_inner_product([{1}, 2, 3]::DOUBLE[], [4, 5, {1}])", "list_distance([{1}, 2, 3]::DOUBLE[], [4, 5, {1}])",
+    "list_cosine_similarity(range(1, 12)::DOUBLE[], range({1} + 1, {1} + 12)::DOUBLE[])", "list_cosine_similarity([1, 2]::FLOAT[], [{1}, 4]::FLOAT[])::DOUBLE", "list_negative_inner_product([{1}, 2]::DOUBLE[], [4, 5])", "list_cosine_distance([1, 2, 3]::DOUBLE[], [4, 5, {1}])",
+    "map_contains(MAP {{1: 2, 3: 4}}, {1})", "map_extract(MAP {{1: 2, 3: 4}}, {1})", "map_extract_value(MAP {{1: 2, 3: 4}}, {1})", "map_contains_value(MAP {{1: 2, 3: 4}}, {1})", "map_contains_entry(MAP {{1: 2, 3: 4}}, {1}, 4)", "map_values(map_from_entries([{{'k': 1, 'v': {1}}}]))",
+    "add({1}, 1)", "multiply({1}, 2)", "subtract({1}, 2)",
+]
+TWO_LISTS = [f"{f}({{}}, {{}})" for f in ["list_concat", "array_cat", "list_has_any", "list_has_all"]] + ["list_sort(list_intersect({}, {}))", "flatten([{}, {}])", "list_where({}, list_transform({}, LAMBDA x: coalesce(x > 0, true)))", "list_select({}, list_filter({}, LAMBDA x: x <> 0))", "list_concat({}, {}, [8])"]
+NEW |= {name: ("list", "element") for name in LISTS} | {name: ("list", "list") for name in TWO_LISTS}
 NEW_AGGREGATES = {
     **{n: ["int"] for n in ("bit_and", "bit_or", "bit_xor", "entropy", "mode")}, "mode ": ["s"], "entropy ": ["s"],
     **{n: ["tenth"] for n in ("product", "sem", "skewness", "kurtosis", "kurtosis_pop", "mad", "fsum", "favg", "kahan_sum")}, "geomean": ["share"],
@@ -1508,6 +1522,8 @@ NEW_KINDS = {
     "hour": ("BIGINT", lambda r: r.randrange(24)), "sixty": ("BIGINT", lambda r: r.randrange(61)), "second": ("DOUBLE", lambda r: r.randrange(61 * 8) / 8),
     "year": ("BIGINT", lambda r: r.randrange(1900, 2100)), "month": ("BIGINT", lambda r: r.randrange(1, 14)), "dayno": ("BIGINT", lambda r: r.randrange(1, 33)),
 }
+
+NEW_KINDS |= {"list": ("INTEGER[]", lambda r: [r.choice([None, 0, 1, 2, 3, -2, 5]) for _ in range(r.choice([0, 1, 2, 3, 6]))]), "element": ("INTEGER", lambda r: r.randrange(-1, 8))}
 
 
 def functions_run(seed):
@@ -1557,7 +1573,7 @@ def functions_run(seed):
 
     for name, kinds in NEW.items():
         rows = [tuple(None if k != "bool" and r.random() < 0.04 else NEW_KINDS[k][1](r) for k in kinds) + (0,) for _ in range(60)]
-        call = name.format("a0", "a1") if "{}" in name else f"{name.strip()}({', '.join(f'a{i}' for i in range(len(kinds)))})"
+        call = name.format("a0", "a1") if "{" in name else f"{name.strip()}({', '.join(f'a{i}' for i in range(len(kinds)))})"
         text, mine, theirs = both(call, kinds, rows)
         if not isinstance(mine, str) and not isinstance(theirs, str):
             judge(text, "all", mine, theirs)

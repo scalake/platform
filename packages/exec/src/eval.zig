@@ -9,6 +9,7 @@ const casts = @import("casts.zig");
 const functions = @import("functions.zig");
 const lists = @import("lists.zig");
 const kernels = @import("kernels.zig");
+const operators = @import("operators.zig");
 const Allocator = std.mem.Allocator;
 const Array = columnar.Array;
 const DataType = types.DataType;
@@ -69,6 +70,8 @@ pub const Input = struct {
 };
 
 pub const Evaluator = struct {
+    /// Of the query, for aggregates over lists. None while a query is planned.
+    ctx: ?*operators.Context = null,
     /// Holds the results and all in between
     arena: Allocator,
     zone: types.Zone = .utc,
@@ -463,6 +466,16 @@ fn isTrue(d: Datum, i: usize) bool {
     return !d.isNull(i) and d.array.value(.boolean, d.row(i));
 }
 
+/// Of whole numbers only 0 fails, and -1 where the result is one too large.
+fn dividesByConstant(name: []const u8, arguments: []const Expr) bool {
+    if (!std.mem.eql(u8, name, "%") and !std.mem.eql(u8, name, "//")) return false;
+    const by = arguments[1];
+    return switch (by.type) {
+        .int8, .int16, .int32, .int64, .uint8, .uint16, .uint32, .uint64 => by.kind == .constant and by.kind.constant == .int and by.kind.constant.int > 0,
+        else => false,
+    };
+}
+
 /// Whether a value may be impossible to compute. True when in doubt.
 pub fn mayFail(e: Expr) bool {
     const any = struct {
@@ -474,7 +487,7 @@ pub fn mayFail(e: Expr) bool {
     return switch (e.kind) {
         .constant, .column => false,
         .cast => |c| !(c.is_try or casts.isSafe(c.operand.type, e.type)) or mayFail(c.operand.*),
-        .call => |c| !(functions.isSafe(c.function.name, e.type) or functions.isLikeWithoutEscape(c.function.name, c.arguments.len)) or any(c.arguments),
+        .call => |c| !(dividesByConstant(c.function.name, c.arguments) or functions.isSafe(c.function.name, e.type) or functions.isLikeWithoutEscape(c.function.name, c.arguments.len)) or any(c.arguments),
         .@"and", .@"or", .@"struct", .list => |items| any(items),
         .not, .is_null => |x| mayFail(x.*),
         .distinct => |d| mayFail(d.left.*) or mayFail(d.right.*),
@@ -483,7 +496,7 @@ pub fn mayFail(e: Expr) bool {
             if (mayFail(b.when) or mayFail(b.then)) break true;
         } else mayFail(c.otherwise.*),
         .field => |f| mayFail(f.operand.*),
-        .each => |x| x.op == .reduce or mayFail(x.list.*) or mayFail(x.body.*),
+        .each => |x| x.op == .reduce or x.op == .aggregate or mayFail(x.list.*) or mayFail(x.body.*),
         .map, .subquery => true,
     };
 }

@@ -242,6 +242,11 @@ pub const Lexer = struct {
                 l.i += 2;
                 return l.token(.@"=", start);
             },
+            // `f(a := 1)`, in which DuckDB sees the same as in =>
+            ':' => if (l.at(1) == '=') {
+                l.i += 2;
+                return l.token(.@"=>", start);
+            },
             else => {},
         }
         inline for (.{ 3, 2, 1 }) |len| if (start + len <= l.s.len) {

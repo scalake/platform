@@ -178,6 +178,20 @@ const handlers: std.StaticStringMap(Handler) = .initComptime(.{
     .{ "slice", &slice },
     .{ "list_sort", &listSort },
     .{ "list_distinct", &listDistinct },
+    .{ "list_grade_up", &gradeUp },
+    .{ "list_reverse", &listReverse },
+    .{ "list_position", &listPosition },
+    .{ "list_resize", &listResize },
+    .{ "list_where", &listWhere },
+    .{ "list_select", &listSelect },
+    .{ "flatten", &flatten },
+    .{ "list_inner_product", vectors(.product) },
+    .{ "list_cosine_similarity", vectors(.cosine) },
+    .{ "list_distance", vectors(.distance) },
+    .{ "range", series(false) },
+    .{ "generate_series", series(true) },
+    .{ "map_entries", &mapEntries },
+    .{ "map_from_entries", &mapFromEntries },
     .{ "map_at", &mapAt },
     .{ "map_keys", entries(0) },
     .{ "map_values", entries(1) },
@@ -1334,24 +1348,279 @@ fn slice(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datu
 
 const ListOrder = struct {
     list: Array,
+    descending: bool,
+    nulls_first: bool,
     fn before(s: ListOrder, a: usize, b: usize) bool {
-        return eval.orderNullable(s.list, a, s.list, b) == .lt;
+        const x, const y = .{ s.list.isNull(a), s.list.isNull(b) };
+        if (x or y) return x != y and x == s.nulls_first;
+        return eval.order(s.list, a, s.list, b) == @as(std.math.Order, if (s.descending) .gt else .lt);
     }
 };
 
-fn sorted(ev: *Evaluator, list: Array) Error![]usize {
+/// `how` as LIST_SORT takes it
+fn sorted(ev: *Evaluator, list: Array, how: i64) Error![]usize {
     const out = try ev.arena.alloc(usize, list.length);
     for (out, 0..) |*o, i| o.* = i;
-    std.mem.sort(usize, out, ListOrder{ .list = list }, ListOrder.before);
+    std.mem.sort(usize, out, ListOrder{ .list = list, .descending = how & 1 != 0, .nulls_first = how & 2 != 0 }, ListOrder.before);
     return out;
 }
 
 fn listSort(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
     return pickElements(ev, e, data, length, struct {
         fn f(ev_: *Evaluator, d: []const Datum, i: usize, picks: *Picker) Error!void {
-            for (try sorted(ev_, argument(Array, d[0], i))) |k| try picks.add(0, d[0], i, k);
+            for (try sorted(ev_, argument(Array, d[0], i), if (d.len > 1) argument(i64, d[1], i) else 0)) |k| try picks.add(0, d[0], i, k);
         }
     }.f);
+}
+
+/// Where the elements of the sorted list were
+fn gradeUp(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
+    for (data) |d| if (d.isNothing()) return ev.nothing(e.type);
+    var out: Lists = try .init(ev, data, length);
+    var numbers: std.ArrayListAligned(i64, .@"64") = .empty;
+    for (0..out.length) |i| {
+        if (!out.isNull(i)) for (try sorted(ev, argument(Array, data[0], i), if (data.len > 1) argument(i64, data[1], i) else 0)) |k| try numbers.append(ev.arena, @intCast(k + 1));
+        out.offsets[i + 1] = std.math.cast(i32, numbers.items.len) orelse return failed(ev, e, error.TooLong);
+    }
+    return out.finish(ev, e.type, wholeNumbers(.int64, numbers.items));
+}
+
+fn wholeNumbers(t: DataType, values: []align(64) const i64) Array {
+    return .{ .type = t, .length = values.len, .data = @ptrCast(values.ptr) };
+}
+
+fn listReverse(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
+    return pickElements(ev, e, data, length, struct {
+        fn f(_: *Evaluator, d: []const Datum, i: usize, picks: *Picker) Error!void {
+            var k = argument(Array, d[0], i).length;
+            while (k > 0) : (k -= 1) try picks.add(0, d[0], i, k - 1);
+        }
+    }.f);
+}
+
+/// Nulls can be found too
+fn listPosition(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
+    if (data[0].isNothing()) return ev.nothing(e.type);
+    const is_constant = eval.allConstant(data);
+    var out: columnar.ValueBuilder = try .init(ev.arena, e.type);
+    for (0..if (is_constant) 1 else length) |i| {
+        const at: ?usize = if (data[0].isNull(i)) null else blk: {
+            const list = argument(Array, data[0], i);
+            for (0..list.length) |k| if (eval.orderNullable(list, k, data[1].array, data[1].row(i)) == .eq) break :blk k + 1;
+            break :blk null;
+        };
+        out.append(if (at) |n| .{ .int = n } else .null) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => unreachable,
+        };
+    }
+    return .{ .array = try out.finish(), .constant = is_constant };
+}
+
+fn listResize(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
+    if (data[0].isNothing()) return ev.nothing(e.type);
+    // Only a list that is null gives null
+    const is_constant = eval.allConstant(data);
+    const count = if (is_constant) 1 else length;
+    const offsets = try columnar.allocUnfilled(ev.arena, i32, .@"64", count + 1);
+    offsets[0] = 0;
+    var outer: Array = .{ .type = .boolean, .length = count, .data = @ptrCast(offsets.ptr) };
+    try setValidity(ev, &outer, data[0..1]);
+    var picks: std.ArrayList(Pick) = .empty;
+    for (0..count) |i| {
+        if (!data[0].isNull(i)) {
+            const range = data[0].array.offsets()[data[0].row(i)..][0..2];
+            const have: usize = @intCast(range[1] - range[0]);
+            const wanted = if (data[1].isNull(i)) 0 else argument(i64, data[1], i);
+            const n = std.math.cast(u31, wanted) orelse return ev.fail(e.span, "a list cannot have {d} elements", .{wanted});
+            for (0..n) |k| try picks.append(ev.arena, if (k < have) .{ .row = @intCast(@as(usize, @intCast(range[0])) + k) } else if (data.len > 2) .{ .part = 1, .row = @intCast(data[2].row(i)) } else .none);
+        }
+        offsets[i + 1] = std.math.cast(i32, picks.items.len) orelse return failed(ev, e, error.TooLong);
+    }
+    const parts = [_]Array{ data[0].array.children[0], if (data.len > 2) data[2].array else undefined };
+    outer.type = e.type;
+    outer.children = try ev.arena.dupe(Array, &.{try ev.gather(e.type.list.element, parts[0..if (data.len > 2) 2 else 1], picks.items)});
+    return .{ .array = outer, .constant = is_constant };
+}
+
+/// The elements where the other list is true
+fn listWhere(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
+    return choose(ev, e, data, length, struct {
+        fn f(mask: Array, k: usize) ?i64 {
+            return if (mask.value(.boolean, k)) @intCast(k + 1) else null;
+        }
+    }.f);
+}
+
+/// The elements at the numbers of the other list
+fn listSelect(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
+    return choose(ev, e, data, length, struct {
+        fn f(numbers: Array, k: usize) ?i64 {
+            return numbers.value(.int64, k);
+        }
+    }.f);
+}
+
+fn choose(ev: *Evaluator, e: Expr, data: []const Datum, length: usize, comptime which: fn (Array, usize) ?i64) Error!Datum {
+    for (data) |d| if (d.isNothing()) return ev.nothing(e.type);
+    var out: Lists = try .init(ev, data, length);
+    var picks: std.ArrayList(Pick) = .empty;
+    for (0..out.length) |i| {
+        if (!out.isNull(i)) {
+            const range = data[0].array.offsets()[data[0].row(i)..][0..2];
+            const by = argument(Array, data[1], i);
+            for (0..by.length) |k| {
+                if (by.isNull(k)) return ev.fail(e.span, "the second list has a NULL in it, which chooses nothing", .{});
+                const number = which(by, k) orelse continue;
+                const at = if (number > 0) place(number, @intCast(range[1] - range[0])) else null;
+                try picks.append(ev.arena, if (at) |n| .{ .row = @intCast(@as(usize, @intCast(range[0])) + n) } else .none);
+            }
+        }
+        out.offsets[i + 1] = std.math.cast(i32, picks.items.len) orelse return failed(ev, e, error.TooLong);
+    }
+    return out.finish(ev, e.type, try ev.gather(e.type.list.element, data[0].array.children[0..1], picks.items));
+}
+
+/// A list of lists as one list
+fn flatten(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
+    if (data[0].isNothing()) return ev.nothing(e.type);
+    var out: Lists = try .init(ev, data, length);
+    const inner = data[0].array.children[0];
+    var picks: std.ArrayList(u32) = .empty;
+    for (0..out.length) |i| {
+        if (!out.isNull(i)) {
+            const range = data[0].array.offsets()[data[0].row(i)..][0..2];
+            for (@intCast(range[0])..@intCast(range[1])) |l| {
+                if (inner.isNull(l)) continue;
+                const own = inner.offsets()[l..][0..2];
+                for (@intCast(own[0])..@intCast(own[1])) |k| try picks.append(ev.arena, @intCast(k));
+            }
+        }
+        out.offsets[i + 1] = std.math.cast(i32, picks.items.len) orelse return failed(ev, e, error.TooLong);
+    }
+    return out.finish(ev, e.type, try ev.take(inner.children[0], picks.items));
+}
+
+/// Two lists of numbers of one length
+fn vectors(comptime what: enum { product, cosine, distance }) Handler {
+    return &struct {
+        fn run(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
+            return if (e.type == .float32) of(f32, .float32, ev, e, data, length) else of(f64, .float64, ev, e, data, length);
+        }
+
+        fn of(comptime T: type, comptime k: std.meta.Tag(DataType), ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
+            for (data) |d| if (d.isNothing()) return ev.nothing(e.type);
+            const is_constant = eval.allConstant(data);
+            const values = try columnar.allocUnfilled(ev.arena, T, .@"64", if (is_constant) 1 else length);
+            var out: Array = .{ .type = e.type, .length = values.len, .data = @ptrCast(values.ptr) };
+            try setValidity(ev, &out, data);
+            for (values, 0..) |*v, i| {
+                v.* = 0;
+                if (out.isNull(i)) continue;
+                const a = argument(Array, data[0], i);
+                const b = argument(Array, data[1], i);
+                if (a.length != b.length) return ev.fail(e.span, "the lists have {d} and {d} elements, but need the same number", .{ a.length, b.length });
+                if (a.null_count > 0 or b.null_count > 0) for (0..a.length) |n| if (a.isNull(n) or b.isNull(n)) return ev.fail(e.span, "a list with a NULL in it is no vector", .{});
+                v.* = compute(T, a.values(k), b.values(k));
+            }
+            return .{ .array = out, .constant = is_constant };
+        }
+
+        /// Eight sums at once
+        fn compute(comptime T: type, a: []const T, b: []const T) T {
+            const V = @Vector(8, T);
+            var sums: [3]V = @splat(@splat(0));
+            var i: usize = 0;
+            while (i < a.len) : (i += 8) {
+                var x: [8]T = @splat(0);
+                var y: [8]T = @splat(0);
+                const n = @min(8, a.len - i);
+                @memcpy(x[0..n], a[i..][0..n]);
+                @memcpy(y[0..n], b[i..][0..n]);
+                const p: V = x;
+                const q: V = y;
+                switch (what) {
+                    .product => sums[0] += p * q,
+                    .distance => sums[0] += (p - q) * (p - q),
+                    .cosine => {
+                        sums[0] += p * q;
+                        sums[1] += p * p;
+                        sums[2] += q * q;
+                    },
+                }
+            }
+            const total = @reduce(.Add, sums[0]);
+            return switch (what) {
+                .product => total,
+                .distance => @sqrt(total),
+                .cosine => std.math.clamp(total / @sqrt(@reduce(.Add, sums[1]) * @reduce(.Add, sums[2])), -1, 1),
+            };
+        }
+    }.run;
+}
+
+/// A list from the first value to the second. `inclusive`: with the second.
+fn series(comptime inclusive: bool) Handler {
+    return &struct {
+        fn run(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
+            for (data) |d| if (d.isNothing()) return ev.nothing(e.type);
+            var out: Lists = try .init(ev, data, length);
+            var values: std.ArrayListAligned(i64, .@"64") = .empty;
+            const is_time = e.type.list.element != .int64;
+            for (0..out.length) |i| {
+                if (!out.isNull(i)) {
+                    const start = argument(i64, data[0], i);
+                    const end = argument(i64, data[1], i);
+                    if (is_time) {
+                        const step = argument(types.Interval, data[2], i);
+                        const up = step.months >= 0 and step.days >= 0 and step.micros >= 0;
+                        const down = step.months <= 0 and step.days <= 0 and step.micros <= 0;
+                        if (!up and !down) return ev.fail(e.span, "the step goes up and down at once", .{});
+                        if (!(up and down)) {
+                            var at = start;
+                            while (if (up) at < end or inclusive and at == end else at > end or inclusive and at == end) {
+                                try values.append(ev.arena, at);
+                                at = dates.addLocal(at, step) catch |err| return failed(ev, e, err);
+                            }
+                        }
+                    } else {
+                        const step = argument(i64, data[2], i);
+                        var at: i128 = start;
+                        if (step != 0) while (if (step > 0) at < end or inclusive and at == end else at > end or inclusive and at == end) : (at += step) try values.append(ev.arena, @intCast(at));
+                    }
+                }
+                out.offsets[i + 1] = std.math.cast(i32, values.items.len) orelse return failed(ev, e, error.TooLong);
+            }
+            return out.finish(ev, e.type, wholeNumbers(e.type.list.element, values.items));
+        }
+    }.run;
+}
+
+fn mapEntries(ev: *Evaluator, e: Expr, data: []const Datum, _: usize) Error!Datum {
+    var out = data[0].array;
+    out.type = e.type;
+    var pairs = out.children[0];
+    pairs.type = e.type.list.element;
+    out.children = try ev.arena.dupe(Array, &.{pairs});
+    return .{ .array = out, .constant = data[0].constant };
+}
+
+fn mapFromEntries(ev: *Evaluator, e: Expr, data: []const Datum, _: usize) Error!Datum {
+    var out = data[0].array;
+    var pairs = out.children[0];
+    const keys = pairs.field(0);
+    for (0..out.length) |i| {
+        if (out.isNull(i)) continue;
+        const range = out.offsets()[i..][0..2];
+        for (@intCast(range[0])..@intCast(range[1])) |k| {
+            if (pairs.isNull(k) or keys.isNull(k)) return ev.fail(e.span, "a key of a map cannot be NULL", .{});
+            for (@intCast(range[0])..k) |before| if (eval.order(keys, before, keys, k) == .eq) return ev.fail(e.span, "a map has the same key twice", .{});
+        }
+    }
+    out.type = e.type;
+    pairs.type = try columnar.builder.entriesType(ev.arena, e.type);
+    out.children = try ev.arena.dupe(Array, &.{pairs});
+    return .{ .array = out, .constant = data[0].constant };
 }
 
 /// The first of equal ones stays, and nulls go
@@ -1359,7 +1628,7 @@ fn listDistinct(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Err
     return pickElements(ev, e, data, length, struct {
         fn f(ev_: *Evaluator, d: []const Datum, i: usize, picks: *Picker) Error!void {
             const list = argument(Array, d[0], i);
-            const by_value = try sorted(ev_, list);
+            const by_value = try sorted(ev_, list, 0);
             const keep = try ev_.arena.alloc(bool, list.length);
             for (by_value, 0..) |k, n| {
                 // The sort is stable: the first of equal ones comes first

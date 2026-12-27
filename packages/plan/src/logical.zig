@@ -50,7 +50,9 @@ pub const Expr = struct {
 
     /// Computes `body` for the elements of a list
     pub const Each = struct {
-        op: enum { transform, filter, reduce },
+        op: enum { transform, filter, reduce, aggregate },
+        /// Of `aggregate`: `body` is a struct of its arguments
+        function: ?*const functions.Function = null,
         list: *const Expr,
         /// Columns that only `body` has: the element, and its number from 1 on. Of
         /// `reduce` the result so far, and the element.

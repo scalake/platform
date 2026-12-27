@@ -51,7 +51,7 @@ fn addMonths(days: i32, months: i32) RowError!i32 {
     return calendar.daysFromCivil(@intCast(year), month, @min(from.day, calendar.daysInMonth(@intCast(year), month)));
 }
 
-fn addLocal(at: i64, v: Interval) RowError!i64 {
+pub fn addLocal(at: i64, v: Interval) RowError!i64 {
     return timestamp(@as(i64, try addMonths(dayOf(at), v.months)) + v.days, std.math.add(i64, timeOf(at), v.micros) catch return error.OutOfRange);
 }
 

@@ -326,7 +326,7 @@ pub const Base = struct {
     }
 
     pub fn evaluator(base: *Base) eval.Evaluator {
-        return .{ .arena = base.arena.allocator(), .zone = base.ctx.zone, .now = base.ctx.now };
+        return .{ .ctx = base.ctx, .arena = base.arena.allocator(), .zone = base.ctx.zone, .now = base.ctx.now };
     }
 
     /// Keeps the message of an evaluator when its memory goes
@@ -1197,6 +1197,8 @@ test "groups" {
         .{ "select sum(distinct x % 4)::bigint from t", &[_]i64{6} },
         .{ "select count(*) filter (where x > 35) + count(distinct x // 10) from t", &[_]i64{8} },
         .{ "select count(*) from t group by rollup (x % 2)", &[_]i64{ 20, 20, 40 } },
+        // A column that is there twice, of which ROLLUP takes one away
+        .{ "select coalesce(b, -1) from (select k as a, k as b from (select x % 2 as k from t) u) v group by rollup (a, b)", &[_]i64{ -1, -1, -1, 0, 1 } },
         .{ "select count(*) from t where x < 0 group by x", &[_]i64{} },
         .{ "select count(*) from t where x < 0 group by rollup (x)", &[_]i64{0} },
         .{ "select grouping(x % 2, x) from t where x = 1 group by cube (x % 2, x)", &[_]i64{ 0, 1, 2, 3 } },
@@ -1382,6 +1384,10 @@ test "subqueries, WITH and windows" {
         .{ "select unnest([y * x + i for y, i in [3, null, 4] if y > 3])::bigint from t where x < 3", &[_]i64{ 3, 7, 11 } },
         .{ "select list_reduce([x, 2, 3], lambda a, y: a * 10 + y)::bigint from t where x in (1, 4)", &[_]i64{ 123, 423 } },
         .{ "select length(list_filter(list_transform([1, 2, 3], lambda y: [y, x]), lambda l: length(list_filter(l, lambda z: z > x)) > 0)) from t where x < 4", &[_]i64{ 3, 2, 1, 0 } },
+        .{ "select list_sum([x, 2, null])::bigint + list_count([x, null]) + length(list_concat([x], null, [1, 2])) from t where x < 3", &[_]i64{ 6, 7, 8 } },
+        .{ "select coalesce(list_max(list_filter([1, x], lambda y: y > 1)), -1) from t where x < 4", &[_]i64{ -1, -1, 2, 3 } },
+        .{ "select list_aggregate(range(x), 'quantile_disc', 0.5) from t where x between 3 and 5", &[_]i64{ 1, 1, 2 } },
+        .{ "select unnest(list_reverse(generate_series(x, x + 2))) from t where x < 2", &[_]i64{ 2, 1, 0, 3, 2, 1 } },
         .{ "select list_reduce([]::bigint[], lambda a, y: a + y, x) from t where x < 2", &[_]i64{ 0, 1 } },
     };
     inline for (cases) |case| {
@@ -1440,6 +1446,7 @@ test "a query stops at its limit, wherever it is, and gives everything back" {
     try stopsAnywhere("select x from t order by x || ' and more than twelve' desc limit 9", 9, 200);
     try stopsAnywhere("select x from t except all select range from range(3) intersect select 5", 40, 200);
     try stopsAnywhere("select sum(x) over (partition by x % 3 order by x rows between 1 preceding and 1 following exclude current row)::bigint from t where exists (select 1 from range(9) r(y) where y = x)", 9, 600);
+    try stopsAnywhere("select list_mode(range(x)) + length(list_aggregate(range(x), 'string_agg', '-')) from t where x > 30", 9, 1500);
     try stopsAnywhere("select y * 100 + z from t, unnest(list_transform([x, 1, 2], lambda v: v + x)) u(y), (select max(b.x) as z from range(40) b(x) where b.x < y) c where x > 36", 9, 3000);
     try stopsAnywhere("with recursive a(n) as (select x from t where x < 3 union select n + 1 from a where n < 8) select n from a", 9, 600);
 }

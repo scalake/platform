@@ -507,3 +507,57 @@ select * from range(3) with ordinality
 line 1, column 15: WITH ORDINALITY is only for UNNEST
   select * from range(3) with ordinality
                 ^^^^^^^^^^^^^^^^^^^^^^^^
+
+select list_sum(1)
+----
+line 1, column 17: the elements of a list can be put together, not INTEGER
+  select list_sum(1)
+                  ^
+
+select list_aggregate([1], 'nope')
+----
+line 1, column 8: there is no aggregate nope
+  select list_aggregate([1], 'nope')
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+select list_sum(['a'])
+----
+line 1, column 8: sum takes (NUMBER) or (INTERVAL), not (VARCHAR)
+  select list_sum(['a'])
+         ^^^^^^^^^^^^^^^
+
+select list_sort([1], 'up')
+----
+line 1, column 23: this has to be 'ASC' or 'DESC', or 'NULLS FIRST' or 'NULLS LAST' after it
+  select list_sort([1], 'up')
+                        ^^^^
+
+select list_append(1, 2)
+----
+line 1, column 8: list_concat takes lists, not INTEGER
+  select list_append(1, 2)
+         ^^^^^^^^^^^^^^^^^
+
+select list_has_any([1], ['a'])
+----
+line 1, column 8: contains takes (VARCHAR, VARCHAR) or (LIST, any), not (VARCHAR[], INTEGER)
+  select list_has_any([1], ['a'])
+         ^^^^^^^^^^^^^^^^^^^^^^^^
+
+select flatten([1])
+----
+line 1, column 16: flatten takes a list of lists, not INTEGER[]
+  select flatten([1])
+                 ^^^
+
+select map_extract([1], 1)
+----
+line 1, column 8: map_keys takes (MAP), not (INTEGER[])
+  select map_extract([1], 1)
+         ^^^^^^^^^^^^^^^^^^^
+
+select list_inner_product([1], ['a'])
+----
+line 1, column 32: list_inner_product takes two lists of numbers, not VARCHAR[]
+  select list_inner_product([1], ['a'])
+                                 ^^^^^

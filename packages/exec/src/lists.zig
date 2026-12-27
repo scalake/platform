@@ -4,6 +4,7 @@ const std = @import("std");
 const columnar = @import("columnar");
 const plan = @import("plan");
 const eval = @import("eval.zig");
+const group = @import("group.zig");
 const operators = @import("operators.zig");
 const Allocator = std.mem.Allocator;
 const Array = columnar.Array;
@@ -43,6 +44,7 @@ pub fn each(ev: *Evaluator, e: Expr, x: Expr.Each, input: *Input) eval.Error!Dat
     var own = [_]Array{ values, .{ .type = .int64, .length = total, .data = @ptrCast(numbers.ptr) } };
     var inner = try around(ev, x, input, parents, own[0..x.parameters.len]);
 
+    if (x.op == .aggregate) return aggregate(ev, e, x, list, parents, &inner);
     var out: Array = .{ .type = e.type, .length = input.length, .data = @ptrCast(offsets.ptr) };
     if (list.null_count > 0) {
         const validity = try columnar.allocBuffer(ev.arena, (input.length + 7) / 8);
@@ -63,6 +65,45 @@ pub fn each(ev: *Evaluator, e: Expr, x: Expr.Each, input: *Input) eval.Error!Dat
         end.* = @intCast(at);
     }
     return .{ .array = out };
+}
+
+/// Each list is a group of its elements
+fn aggregate(ev: *Evaluator, e: Expr, x: Expr.Each, list: Array, parents: []const u32, inner: *Input) eval.Error!Datum {
+    const ctx = ev.ctx orelse return ev.fail(e.span, "an aggregate over a list cannot be computed here", .{});
+    const arguments = x.body.kind.@"struct";
+    var call = try group.Call.init(ctx, ev.arena, .{
+        .column = .{ .id = 0, .name = "", .type = e.type },
+        .function = x.function.?,
+        .arguments = arguments,
+    });
+    defer call.deinit(ctx.allocator());
+    const failed = struct {
+        fn f(ev_: *Evaluator, c: *const operators.Context, err: operators.Error) eval.Error {
+            switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Failed => ev_.fault = c.fault,
+                error.Canceled => ev_.fault = .{ .span = .{ .start = 0, .end = 0 }, .message = "the query was cancelled" },
+            }
+            return error.Failed;
+        }
+    }.f;
+    try call.grow(ctx.allocator(), list.length);
+    if (parents.len > 0) {
+        const values = try ev.arena.alloc(Array, arguments.len);
+        for (values, arguments) |*v, a| v.* = try ev.evaluate(a, inner);
+        var u: @typeInfo(@typeInfo(@TypeOf(group.Call.add)).@"fn".params[1].type.?).pointer.child = .{ .ctx = ctx, .scratch = ev.arena, .groups = parents, .rows = null, .args = values, .span = e.span };
+        call.add(&u) catch |err| return failed(ev, ctx, err);
+    }
+    try call.end(ctx.allocator(), list.length);
+    var out: columnar.ValueBuilder = try .init(ev.arena, e.type);
+    for (0..list.length) |i| {
+        out.append(if (list.isNull(i)) .null else try call.finish(ev.arena, i)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ValueTooLong => return ev.fail(e.span, "a column has more than 2 GB in one batch", .{}),
+            else => unreachable,
+        };
+    }
+    return .{ .array = try out.finish() };
 }
 
 /// What the body of a LAMBDA sees: its parameters, and the columns of `rows`

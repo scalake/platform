@@ -390,7 +390,7 @@ fn expr(w: *Writer, e: Expr, depth: usize) Error!void {
             try w.print(".{s}", .{f.operand.type.@"struct"[f.index].name});
         },
         .each => |x| {
-            try w.print("list_{t}(", .{x.op});
+            if (x.function) |f| try w.print("list_{s}(", .{f.name}) else try w.print("list_{t}(", .{x.op});
             try expr(w, x.list.*, depth);
             try w.writeAll(", lambda ");
             for (x.parameters, 0..) |p, i| try w.print("{s}{s}", .{ if (i > 0) ", " else "", p.name });
