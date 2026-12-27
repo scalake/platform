@@ -483,6 +483,219 @@ test "keys of every length" {
     }
 }
 
+/// Remembers the numbers of keys that came lately. For few groups that is all of
+/// them, so most rows need no table. Only for keys that fit into 16 bytes, where
+/// equal keys have equal bytes.
+pub const Recent = struct {
+    keys: [size]u128 = undefined,
+    numbers: [size]u32 = @splat(Table.missing),
+    count: usize = 0,
+    /// Bytes that each text can use, with one for its length
+    room: usize,
+    is_on: bool = true,
+    /// Of the chunks so far: more that needed the table than not?
+    score: i32 = 0,
+
+    const size = 512;
+    /// Rows at a time, as their keys lie on the stack
+    const block = 512;
+    /// Half of the slots stay free, so that a search is short
+    const most_keys = size / 2;
+
+    /// Null if such keys do not fit
+    pub fn of(column_types: []const DataType) ?Recent {
+        var fixed: usize = 0;
+        var texts: usize = 0;
+        for (column_types) |t| switch (t) {
+            // Different bytes can be equal
+            .float32, .float64, .interval, .list, .@"struct", .map => return null,
+            .string, .binary => texts += 1,
+            else => fixed += 1 + fixedSize(t).?,
+        };
+        if (fixed + 2 * texts > 16 or column_types.len == 0) return null;
+        return .{ .room = if (texts == 0) 0 else @min((16 - fixed) / texts, 1 + columnar.View.inline_max) };
+    }
+
+    /// Once the numbers mean other groups
+    pub fn forget(r: *Recent) void {
+        r.numbers = @splat(Table.missing);
+        r.count = 0;
+    }
+
+    /// Each key in 16 bytes. False if a text is too long.
+    fn pack(r: *const Recent, columns: []const ?Array, column_types: []const DataType, from: usize, out: []u128) bool {
+        @memset(out, 0);
+        var at: usize = 0;
+        for (columns, column_types) |column, t| {
+            const shift: u7 = @intCast(at * 8);
+            const a = column.?.slice(from, out.len);
+            switch (t) {
+                .float32, .float64, .interval, .list, .@"struct", .map => unreachable,
+                .string, .binary => {
+                    at += r.room;
+                    const most = r.room - 1;
+                    var is_long = false;
+                    // The length comes after the text, 255 for null
+                    const after: u7 = @intCast(most * 8);
+                    for (out, a.views(), 0..) |*o, *view, i| {
+                        if (a.null_count > 0 and a.isNull(i)) {
+                            o.* |= @as(u128, 255) << after << shift;
+                            continue;
+                        }
+                        const n: u32 = @bitCast(view.len);
+                        if (n > most) {
+                            is_long = true;
+                            continue;
+                        }
+                        const bits = @as(u128, @bitCast(view.*)) >> 32 & masks[n];
+                        o.* |= (bits | @as(u128, n) << after) << shift;
+                    }
+                    if (is_long) return false;
+                },
+                .boolean => {
+                    at += 2;
+                    for (out, 0..) |*o, i| if (!a.isNull(i)) {
+                        o.* |= @as(u128, 1 | @as(u16, @intFromBool(a.value(.boolean, i))) << 8) << shift;
+                    };
+                },
+                inline else => |_, k| {
+                    const values = a.values(k);
+                    const T = std.meta.Int(.unsigned, @bitSizeOf(@TypeOf(values[0])));
+                    at += 1 + @sizeOf(T);
+                    // No number of 16 bytes fits next to its mark
+                    if (@sizeOf(T) == 16) unreachable else for (out, values, 0..) |*o, v, i| {
+                        if (a.null_count == 0 or !a.isNull(i)) o.* |= (1 | @as(u128, @as(T, @bitCast(v))) << 8) << shift;
+                    }
+                },
+            }
+        }
+        return true;
+    }
+
+    const masks: [columnar.View.inline_max + 1]u128 = blk: {
+        var all: [columnar.View.inline_max + 1]u128 = undefined;
+        for (&all, 0..) |*m, n| m.* = (1 << (8 * n)) - 1;
+        break :blk all;
+    };
+
+    /// Where it is, or could go
+    fn slotOf(r: *const Recent, key: u128) usize {
+        var slot = firstSlot(key);
+        while (r.numbers[slot] != Table.missing and r.keys[slot] != key) slot = (slot + 1) % size;
+        return slot;
+    }
+
+    fn firstSlot(key: u128) usize {
+        const low: u64 = @truncate(key);
+        const high: u64 = @truncate(key >> 64);
+        return @intCast(((low ^ high *% 0x9e37_79b9_7f4a_7c15) *% 0xd6e8_feb8_6659_fd93) >> 55);
+    }
+
+    /// The numbers of the rows. False if one is not known, and then none counts.
+    pub fn lookup(r: *Recent, columns: []const ?Array, column_types: []const DataType, numbers: []u32) bool {
+        const found = r.lookupAll(columns, column_types, numbers);
+        r.judge(found);
+        return found;
+    }
+
+    fn lookupAll(r: *const Recent, columns: []const ?Array, column_types: []const DataType, numbers: []u32) bool {
+        var some: [block]u128 = undefined;
+        var at: usize = 0;
+        while (at < numbers.len) : (at += block) {
+            const part = numbers[at..@min(at + block, numbers.len)];
+            if (!r.pack(columns, column_types, at, some[0..part.len])) return false;
+            var worst: u32 = 0;
+            for (some[0..part.len], part) |key, *number| {
+                number.* = r.numbers[r.slotOf(key)];
+                worst = @max(worst, number.*);
+            }
+            if (worst == Table.missing) return false;
+        }
+        return true;
+    }
+
+    /// What the table found
+    pub fn learn(r: *Recent, columns: []const ?Array, column_types: []const DataType, numbers: []const u32) void {
+        var some: [block]u128 = undefined;
+        var at: usize = 0;
+        while (at < numbers.len) : (at += block) {
+            const part = numbers[at..@min(at + block, numbers.len)];
+            if (!r.pack(columns, column_types, at, some[0..part.len])) return;
+            for (some[0..part.len], part) |key, number| {
+                const slot = r.slotOf(key);
+                if (r.numbers[slot] != Table.missing) continue;
+                if (r.count == most_keys) return;
+                r.keys[slot] = key;
+                r.numbers[slot] = number;
+                r.count += 1;
+            }
+        }
+    }
+
+    /// Keeps count, and gives up where most chunks need the table
+    fn judge(r: *Recent, found: bool) void {
+        r.score = std.math.clamp(r.score + @as(i32, if (found) -1 else 1), -16, 16);
+        if (r.score >= 16) r.is_on = false;
+    }
+};
+
+test "recent keys have the numbers of the table" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var prng: std.Random.DefaultPrng = .init(3);
+    const random = prng.random();
+    try std.testing.expect(Recent.of(&.{ .int64, .int64 }) == null);
+    try std.testing.expect(Recent.of(&.{.float64}) == null);
+    try std.testing.expect(Recent.of(&.{.{ .decimal = .{ .precision = 38, .scale = 0 } }}) == null);
+    for ([_][]const DataType{ &.{ .string, .string }, &.{.string}, &.{ .int32, .boolean, .date }, &.{ .int8, .string, .uint16 }, &.{ .binary, .int64 } }) |column_types| {
+        for ([_]usize{ 2, 40, 3000 }) |different| {
+            var t: Table = .{ .gpa = gpa };
+            defer t.deinit();
+            var r = Recent.of(column_types).?;
+            var found_all: usize = 0;
+            for (0..40) |_| {
+                const columns = try arena.alloc(?Array, column_types.len);
+                for (columns, column_types) |*c, column_type| {
+                    var b: columnar.ValueBuilder = try .init(arena, column_type);
+                    for (0..200) |_| {
+                        const n = random.uintLessThan(usize, different);
+                        try b.append(if (n == 1) .null else switch (column_type) {
+                            .boolean => .{ .boolean = n % 2 == 0 },
+                            // Also "", and texts that differ only by a zero at the end
+                            .string, .binary => .{ .bytes = switch (n) {
+                                0 => "",
+                                2 => "\x00",
+                                3 => "\x00\x00",
+                                else => try std.fmt.allocPrint(arena, "{d}", .{n}),
+                            } },
+                            .date => .{ .date = @intCast(n) },
+                            .int8 => .{ .int = @as(i8, @truncate(@as(i64, @intCast(n)))) },
+                            else => .{ .int = n },
+                        });
+                    }
+                    c.* = try b.finish();
+                }
+                var expected: [200]u32 = undefined;
+                try t.findAll(try encodeAll(arena, null, columns, column_types, 200), &expected);
+                var numbers: [200]u32 = undefined;
+                if (r.lookup(columns, column_types, &numbers)) {
+                    found_all += 1;
+                    try std.testing.expectEqualSlices(u32, &expected, &numbers);
+                } else r.learn(columns, column_types, &expected);
+            }
+            if (different == 2) try std.testing.expect(found_all == 39);
+        }
+    }
+    // One too long for its place
+    var b: columnar.ValueBuilder = try .init(arena, .string);
+    try b.append(.{ .bytes = "12345678" });
+    const long = try b.finish();
+    var one: [1]u128 = undefined;
+    try std.testing.expect(!Recent.of(&.{ .string, .string }).?.pack(&.{ long, long }, &.{ .string, .string }, 0, &one));
+}
+
 test "the table numbers keys as a map does" {
     const gpa = std.testing.allocator;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);

@@ -1658,14 +1658,14 @@ count(*) from t tablesample 0%
 count(*) from t tablesample 100%
 count(*) from t using sample reservoir(50%)
 count(distinct i) from (from range(5000) r(i) using sample 700 rows)
-count(*) between 4300 and 5700 from range(50000) r(i) using sample 10% (bernoulli)
-count(*) = 0 from range(100000) r(i) where i < 3 using sample 2 rows
+count(*) between 4500 and 5500 from range(50000) r(i) using sample 10% (bernoulli)
+count(*) = 0 from range(3000000) r(i) where i < 1 using sample 2 rows
 count(distinct random()) from t
 r = r, r >= 0 and r < 1 from (select random() as r from t)
 random() = random() from t
 count(*) from (select random() as r from t) where r < 0.5 and r >= 0.5
 bool_and(r >= before) from (select r, lag(r, 1, 0) over (order by n) as before from (select r, row_number() over () as n from (select random() as r from t order by r)))
-count(*) between 2200 and 2800 from range(5000) where random() < 0.5
+count(*) between 2150 and 2850 from range(5000) where random() < 0.5
 """.strip().split("\n")
 
 

@@ -162,6 +162,8 @@ pub const Group = struct {
     /// each group
     originals: []?aggregates.State,
     table: keys.Table,
+    /// Before the table is asked. Null for keys that are too large, or several sets.
+    recent: ?*keys.Recent = null,
     /// How many groups there are
     count: usize = 0,
     /// The next group to hand out. Null until all rows came.
@@ -204,7 +206,12 @@ pub const Group = struct {
                 c.* = .{ .call = call, .types = &.{}, .how = .{ .grouping = masks } };
             } else c.* = try .init(ctx, arena, call);
         }
-        return .{ .base = .init(ctx), .input = input, .ids = ids, .column_types = column_types, .node = node, .key_types = key_types, .calls = calls, .originals = originals, .table = .{ .gpa = ctx.allocator() } };
+        var recent: ?*keys.Recent = null;
+        if (input != null and node.sets.len == 1 and node.sets[0].len == node.keys.len) if (keys.Recent.of(key_types)) |r| {
+            recent = try arena.create(keys.Recent);
+            recent.?.* = r;
+        };
+        return .{ .base = .init(ctx), .recent = recent, .input = input, .ids = ids, .column_types = column_types, .node = node, .key_types = key_types, .calls = calls, .originals = originals, .table = .{ .gpa = ctx.allocator() } };
     }
 
     pub fn close(op: *Group) void {
@@ -244,6 +251,7 @@ pub const Group = struct {
         for (op.calls) |*c| c.renew(op.base.ctx);
         op.table.deinit();
         op.table = .{ .gpa = gpa };
+        if (op.recent) |r| r.forget();
         op.count = 0;
         op.at = null;
     }
@@ -355,6 +363,7 @@ pub const Group = struct {
         for (op.originals) |*original| if (original.*) |*o| o.clear(gpa);
         for (op.calls) |*c| if (c.how == .state) c.how.state.clear(gpa);
         op.table.clear();
+        if (op.recent) |r| r.forget();
         op.count = 0;
     }
 
@@ -414,8 +423,11 @@ pub const Group = struct {
             const used = try arena.alloc(?Array, columns.len);
             @memset(used, null);
             for (set) |k| used[k] = columns[k];
+            const recent = if (op.recent) |x| (if (x.is_on) x else null) else null;
+            if (recent) |x| if (x.lookup(used, op.key_types, groups)) continue;
             const encoded = try keys.encodeAll(arena, try op.prefix(arena, first + s, n), used, op.key_types, n);
             op.table.findAll(encoded, groups[s * n ..][0..n]) catch |err| return tooMany(ctx, err);
+            if (recent) |x| x.learn(used, op.key_types, groups);
             op.count = op.table.count;
         }
         const gpa = ctx.allocator();
