@@ -53,9 +53,10 @@ pub const Output = struct {
     /// Starts a new batch and keeps the memory.
     pub fn reset(self: *Output, arena: Allocator) void {
         self.arena = arena;
-        self.defs.clearRetainingCapacity();
-        self.reps.clearRetainingCapacity();
-        self.slots.clearRetainingCapacity();
+        // `clearRetainingCapacity` would fill them
+        self.defs.items.len = 0;
+        self.reps.items.len = 0;
+        self.slots.items.len = 0;
         self.places = 0;
         self.values = 0;
         self.blocks = .{};

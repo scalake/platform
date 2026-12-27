@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const array = @import("array.zig");
 const types = @import("types");
 const Array = array.Array;
@@ -14,9 +15,45 @@ pub const Pick = struct {
 
 /// Zeroed memory of whole vectors.
 pub fn allocBuffer(arena: Allocator, bytes: usize) Allocator.Error![]align(64) u8 {
-    const out = try arena.alignedAlloc(u8, array.alignment, array.alignment.forward(@max(1, bytes)));
+    const out = try allocUnfilled(arena, u8, array.alignment, array.alignment.forward(@max(1, bytes)));
     @memset(out, 0);
     return out;
+}
+
+/// Memory that is about to be written as a whole. A safe build fills what
+/// `Allocator.alloc` gives, which for the buffers of every batch takes longer
+/// than some of the work on them. A debug build, and so the tests, still does.
+pub fn allocUnfilled(gpa: Allocator, comptime T: type, comptime alignment: ?std.mem.Alignment, n: usize) Allocator.Error![]align(if (alignment) |a| a.toByteUnits() else @alignOf(T)) T {
+    if (builtin.mode == .Debug or n == 0) return gpa.alignedAlloc(T, alignment, n);
+    const size = std.math.mul(usize, n, @sizeOf(T)) catch return error.OutOfMemory;
+    const bytes = gpa.rawAlloc(size, alignment orelse .of(T), @returnAddress()) orelse return error.OutOfMemory;
+    return @as([*]align(if (alignment) |a| a.toByteUnits() else @alignOf(T)) T, @ptrCast(@alignCast(bytes)))[0..n];
+}
+
+/// For memory of `alloc` or `allocUnfilled`
+pub fn freeUnfilled(gpa: Allocator, memory: anytype) void {
+    const slice = @typeInfo(@TypeOf(memory)).pointer;
+    if (builtin.mode == .Debug or memory.len == 0) return gpa.free(memory);
+    gpa.rawFree(@ptrCast(@constCast(memory)), .fromByteUnits(slice.alignment orelse @alignOf(slice.child)), @returnAddress());
+}
+
+/// A new column made of these rows of one
+pub fn take(arena: Allocator, from: Array, rows: []const u32) (Allocator.Error || error{ValueTooLong})!Array {
+    if (from.null_count == 0 and array.Layout.of(from.type) == .fixed) switch (array.slotSize(from.type)) {
+        inline 1, 2, 4, 8, 16 => |size| {
+            const T = std.meta.Int(.unsigned, size * 8);
+            const data = try allocUnfilled(arena, u8, array.alignment, array.alignment.forward(@max(1, rows.len * size)));
+            @memset(data[rows.len * size ..], 0);
+            const to: [*]T = @ptrCast(data.ptr);
+            const values: []const T = @as([*]const T, @ptrCast(@alignCast(from.data)))[from.offset..][0..from.length];
+            for (rows, to) |row, *slot| slot.* = values[row];
+            return .{ .type = from.type, .length = rows.len, .data = data.ptr };
+        },
+        else => unreachable,
+    };
+    const picks = try allocUnfilled(arena, Pick, null, rows.len);
+    for (picks, rows) |*p, row| p.* = .{ .row = row };
+    return gather(arena, from.type, &.{from}, picks);
 }
 
 /// A new column made of the picked rows. All parts have the type `t`. Long

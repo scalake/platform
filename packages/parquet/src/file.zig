@@ -229,8 +229,8 @@ pub const File = struct {
                     p.leaves.len += 1;
                     continue;
                 }
-                const bytes = try gpa.alloc(u8, size);
-                errdefer gpa.free(bytes);
+                const bytes = try columnar.allocUnfilled(gpa, u8, null, size);
+                errdefer columnar.freeUnfilled(gpa, bytes);
                 try ranges.append(gpa, .{ .offset = offset, .buffer = bytes });
                 ready.* = .{
                     .chunk = bytes,
@@ -277,8 +277,8 @@ pub const File = struct {
             try chosen.append(gpa, i);
             size += @intCast(page.compressed_page_size);
         }
-        const bytes = try gpa.alloc(u8, size);
-        errdefer gpa.free(bytes);
+        const bytes = try columnar.allocUnfilled(gpa, u8, null, size);
+        errdefer columnar.freeUnfilled(gpa, bytes);
         const page_rows = try gpa.alloc(u64, chosen.items.len);
         errdefer gpa.free(page_rows);
         // Rows of those pages that come before each range and after the one before it
@@ -393,7 +393,7 @@ const Picked = struct {
 
     fn deinit(self: *Picked, gpa: Allocator) void {
         for (self.leaves) |*leaf| {
-            gpa.free(leaf.chunk);
+            columnar.freeUnfilled(gpa, leaf.chunk);
             gpa.free(leaf.page_rows);
             gpa.free(leaf.chosen);
             gpa.free(leaf.skips);

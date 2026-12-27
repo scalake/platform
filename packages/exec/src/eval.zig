@@ -48,9 +48,7 @@ pub const Input = struct {
         const at = std.mem.indexOfScalar(Id, in.ids, id).?;
         const rows = in.rows orelse return in.columns[at];
         if (in.taken[at] == null) {
-            const picks = try ev.arena.alloc(Pick, rows.len);
-            for (picks, rows) |*p, r| p.* = .{ .row = r };
-            in.taken[at] = try ev.gather(in.columns[at].type, in.columns[at .. at + 1], picks);
+            in.taken[at] = try ev.take(in.columns[at], rows);
         }
         return in.taken[at].?;
     }
@@ -61,7 +59,7 @@ pub const Input = struct {
         @memset(taken, null);
         var rows = positions;
         if (in.rows) |before| {
-            const both = try ev.arena.alloc(u32, positions.len);
+            const both = try columnar.allocUnfilled(ev.arena, u32, null, positions.len);
             for (both, positions) |*b, p| b.* = before[p];
             rows = both;
         }
@@ -111,11 +109,19 @@ pub const Evaluator = struct {
         return out.written();
     }
 
-    pub fn gather(ev: *Evaluator, t: DataType, parts: []const Array, picks: []const Pick) Error!Array {
-        return columnar.gather(ev.arena, t, parts, picks) catch |err| switch (err) {
+    pub fn take(ev: *Evaluator, from: Array, rows: []const u32) Error!Array {
+        return columnar.take(ev.arena, from, rows) catch |err| ev.gatherFailed(err);
+    }
+
+    fn gatherFailed(ev: *Evaluator, err: (Allocator.Error || error{ValueTooLong})) Error {
+        return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.ValueTooLong => ev.fail(.{ .start = 0, .end = 0 }, "a column has more than 2 GB in one batch", .{}),
         };
+    }
+
+    pub fn gather(ev: *Evaluator, t: DataType, parts: []const Array, picks: []const Pick) Error!Array {
+        return columnar.gather(ev.arena, t, parts, picks) catch |err| ev.gatherFailed(err);
     }
 
     pub fn expand(ev: *Evaluator, d: Datum, length: usize) Error!Array {

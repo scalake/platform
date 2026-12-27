@@ -54,7 +54,7 @@ pub fn build(arena: Allocator, node: *const Node, outputs: []const Output, first
 fn buffer(arena: Allocator, comptime T: type, n: usize) Allocator.Error![]T {
     const alignment = columnar.array.alignment;
     const size = alignment.forward(@max(1, n * @sizeOf(T)));
-    const bytes = try arena.alignedAlloc(u8, alignment, size);
+    const bytes = try columnar.allocUnfilled(arena, u8, alignment, size);
     @memset(bytes[n * @sizeOf(T) ..], 0);
     return @as([*]T, @ptrCast(bytes.ptr))[0..n];
 }

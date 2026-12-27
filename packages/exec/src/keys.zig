@@ -191,6 +191,9 @@ pub fn encodeAll(arena: Allocator, prefix: ?[]const u32, columns: []const ?Array
         }
         return .{ .bytes = bytes, .stride = stride, .ends = &.{} };
     }
+    if (for (column_types) |t| {
+        if (fixedSize(t) == null and t != .string and t != .binary) break false;
+    } else true) return encodeTexts(arena, prefix, columns, column_types, length);
     var out: std.ArrayList(u8) = .empty;
     const ends = try arena.alloc(usize, length);
     for (ends, 0..) |*end, i| {
@@ -199,6 +202,71 @@ pub fn encodeAll(arena: Allocator, prefix: ?[]const u32, columns: []const ?Array
         end.* = out.items.len;
     }
     return .{ .bytes = out.items, .stride = 0, .ends = ends };
+}
+
+/// The same bytes as from `encode`, column by column: first how long each key
+/// is, and then all that goes into it.
+fn encodeTexts(arena: Allocator, prefix: ?[]const u32, columns: []const ?Array, column_types: []const DataType, length: usize) Allocator.Error!Encoded {
+    const ends = try columnar.allocUnfilled(arena, usize, null, length);
+    @memset(ends, columns.len + @as(usize, if (prefix != null) 4 else 0));
+    for (columns, column_types) |column, t| {
+        const a = column orelse continue;
+        if (fixedSize(t)) |size| {
+            for (ends, 0..) |*end, i| end.* += if (a.isNull(i)) 0 else size;
+        } else for (ends, a.views(), 0..) |*end, *view, i| end.* += if (a.isNull(i)) 0 else 4 + @as(usize, @intCast(view.len));
+    }
+    // Where the next piece of each key goes. At last this is where it ends.
+    var total: usize = 0;
+    for (ends) |*end| {
+        const size = end.*;
+        end.* = total;
+        total += size;
+    }
+    const bytes = try columnar.allocUnfilled(arena, u8, null, total);
+    if (prefix) |values| for (values, ends) |v, *end| {
+        bytes[end.*..][0..4].* = std.mem.toBytes(v);
+        end.* += 4;
+    };
+    for (columns, column_types) |column, t| {
+        const a = column orelse {
+            for (ends) |*end| {
+                bytes[end.*] = 0;
+                end.* += 1;
+            }
+            continue;
+        };
+        switch (t) {
+            .list, .map, .@"struct" => unreachable,
+            inline else => |_, k| for (ends, 0..) |*end, i| {
+                const is_null = a.isNull(i);
+                bytes[end.*] = @intFromBool(!is_null);
+                end.* += 1;
+                if (is_null) continue;
+                const to = bytes[end.*..];
+                switch (k) {
+                    .string, .binary => {
+                        const text = a.value(k, i);
+                        to[0..4].* = std.mem.toBytes(@as(u32, @intCast(text.len)));
+                        // Most are short, and a call for a few bytes takes longer than they do
+                        if (text.len < 8) {
+                            for (text, to[4..][0..text.len]) |c, *slot| slot.* = c;
+                        } else @memcpy(to[4..][0..text.len], text);
+                        end.* += 4 + text.len;
+                    },
+                    .boolean => {
+                        to[0] = @intFromBool(a.value(.boolean, i));
+                        end.* += 1;
+                    },
+                    else => {
+                        const v = bitsOf(a.value(k, i), .equal);
+                        to[0..@sizeOf(@TypeOf(v))].* = std.mem.toBytes(v);
+                        end.* += @sizeOf(@TypeOf(v));
+                    },
+                }
+            },
+        }
+    }
+    return .{ .bytes = bytes, .stride = 0, .ends = ends };
 }
 
 /// Numbers keys in the order in which they first come. All must have been
@@ -278,7 +346,7 @@ pub const Table = struct {
             const slot = t.slots[i];
             if (slot >> 32 != h >> 32) continue;
             const number: u32 = @intCast((slot & 0xffff_ffff) - 1);
-            if (std.mem.eql(u8, t.key(number), wanted)) return number;
+            if (eql(t.key(number), wanted)) return number;
         }
         if (t.count == std.math.maxInt(u32) - 1) return error.TooManyGroups;
         if (t.stride == 0) try t.ends.ensureUnusedCapacity(t.gpa, 1);
@@ -346,7 +414,7 @@ pub fn lookupIn(tables: []const Table, wanted: Encoded, numbers: []u32, found_in
             while (t.slots[i] != 0) : (i = (i + 1) & mask) {
                 if (t.slots[i] >> 32 != h >> 32) continue;
                 const found: u32 = @intCast((t.slots[i] & 0xffff_ffff) - 1);
-                if (std.mem.eql(u8, t.key(found), wanted.get(k))) {
+                if (eql(t.key(found), wanted.get(k))) {
                     number.* = found;
                     break;
                 }
@@ -361,8 +429,58 @@ pub fn partOf(key: []const u8, depth: u32, count: usize) u8 {
     return @intCast(std.hash.Wyhash.hash(depth + 1, key) & (count - 1));
 }
 
+/// Most keys are one or two numbers, for which this is wyhash without its loops
 pub fn hash(bytes: []const u8) u64 {
-    return std.hash.Wyhash.hash(0, bytes);
+    const n = bytes.len;
+    if (n > 16) return std.hash.Wyhash.hash(0, bytes);
+    var a: u64 = 0;
+    var b: u64 = 0;
+    if (n >= 8) {
+        a = std.mem.readInt(u64, bytes[0..8], .little);
+        b = std.mem.readInt(u64, bytes[n - 8 ..][0..8], .little);
+    } else if (n >= 4) {
+        a = std.mem.readInt(u32, bytes[0..4], .little);
+        b = std.mem.readInt(u32, bytes[n - 4 ..][0..4], .little);
+    } else if (n > 0) {
+        a = @as(u64, bytes[0]) << 16 | @as(u64, bytes[n / 2]) << 8 | bytes[n - 1];
+    }
+    const first = mixed(a ^ 0xa0761d6478bd642f, b ^ 0xe7037ed1a0b428db);
+    return mixed(first ^ n, 0x8ebc6af09c88c6e3);
+}
+
+inline fn mixed(a: u64, b: u64) u64 {
+    const both = @as(u128, a) * b;
+    return @as(u64, @truncate(both)) ^ @as(u64, @intCast(both >> 64));
+}
+
+/// `std.mem.eql` for keys, most of which are short
+inline fn eql(a: []const u8, b: []const u8) bool {
+    const n = a.len;
+    if (n != b.len) return false;
+    if (n > 16) return std.mem.eql(u8, a, b);
+    if (n >= 8) return (std.mem.readInt(u64, a[0..8], .little) ^ std.mem.readInt(u64, b[0..8], .little)) |
+        (std.mem.readInt(u64, a[n - 8 ..][0..8], .little) ^ std.mem.readInt(u64, b[n - 8 ..][0..8], .little)) == 0;
+    if (n >= 4) return (std.mem.readInt(u32, a[0..4], .little) ^ std.mem.readInt(u32, b[0..4], .little)) |
+        (std.mem.readInt(u32, a[n - 4 ..][0..4], .little) ^ std.mem.readInt(u32, b[n - 4 ..][0..4], .little)) == 0;
+    for (a, b) |x, y| if (x != y) return false;
+    return true;
+}
+
+test "keys of every length" {
+    var a: [40]u8 = undefined;
+    for (&a, 0..) |*c, i| c.* = @truncate(i * 7);
+    for (0..a.len) |n| {
+        var b = a;
+        try std.testing.expect(eql(a[0..n], b[0..n]));
+        try std.testing.expect(!eql(a[0..n], b[0 .. n + 1]));
+        for (0..n) |i| {
+            b[i] ^= 0x10;
+            try std.testing.expect(!eql(a[0..n], b[0..n]));
+            try std.testing.expect(hash(a[0..n]) != hash(b[0..n]));
+            b[i] ^= 0x10;
+        }
+        try std.testing.expectEqual(hash(a[0..n]), hash(b[0..n]));
+    }
 }
 
 test "the table numbers keys as a map does" {

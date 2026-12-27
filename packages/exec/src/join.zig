@@ -772,10 +772,12 @@ pub const Join = struct {
             return null;
         }
         const max = ctx.batch_rows;
-        var a: std.ArrayList(Pick) = .empty;
-        var b: std.ArrayList(Pick) = .empty;
-        var from: std.ArrayList(u32) = .empty;
-        var to: std.ArrayList(u32) = .empty;
+        // Room for a batch, or for a pair of each row if that is less. It grows.
+        const room = @min(max, chunk.length - op.row);
+        var a = try listOf(Pick, arena, room);
+        var b = try listOf(Pick, arena, room);
+        var from = try listOf(u32, arena, room);
+        var to = try listOf(u32, arena, room);
         while (op.row < chunk.length and a.items.len < max) {
             // One partner is enough
             if (op.candidate == none or (!op.givesPairs() and op.left_found[op.row])) {
@@ -783,10 +785,17 @@ pub const Join = struct {
                 op.candidate = if (op.row < chunk.length) op.starts[op.row] else none;
                 continue;
             }
-            try a.append(arena, .{ .row = rowOf(chunk, op.row) });
-            try b.append(arena, right.rows[op.candidate]);
-            try from.append(arena, @intCast(op.row));
-            try to.append(arena, op.candidate);
+            if (a.items.len == a.capacity) {
+                const more = @min(max, a.capacity * 2);
+                a = try longer(Pick, arena, a, more);
+                b = try longer(Pick, arena, b, more);
+                from = try longer(u32, arena, from, more);
+                to = try longer(u32, arena, to, more);
+            }
+            a.appendAssumeCapacity(.{ .row = rowOf(chunk, op.row) });
+            b.appendAssumeCapacity(right.rows[op.candidate]);
+            from.appendAssumeCapacity(@intCast(op.row));
+            to.appendAssumeCapacity(op.candidate);
             op.candidate = right.after[op.candidate];
         }
         if (a.items.len == 0) return null;
@@ -817,6 +826,16 @@ pub const Join = struct {
         };
         if (a.items.len == 0 or !op.givesPairs()) return null;
         return try op.give(chunk, a.items, b.items);
+    }
+
+    fn listOf(comptime T: type, arena: Allocator, room: usize) Allocator.Error!std.ArrayList(T) {
+        return .initBuffer(try columnar.allocUnfilled(arena, T, null, room));
+    }
+
+    fn longer(comptime T: type, arena: Allocator, list: std.ArrayList(T), room: usize) Allocator.Error!std.ArrayList(T) {
+        var out = try listOf(T, arena, room);
+        out.appendSliceAssumeCapacity(list.items);
+        return out;
     }
 
     /// Looks up the rows of a new left chunk
