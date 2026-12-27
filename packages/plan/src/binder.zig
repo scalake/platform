@@ -143,6 +143,15 @@ const Cte = struct {
 
 const Frame = struct { depth: usize, outer: std.ArrayList(Id) = .empty };
 
+/// For which of its columns an expression with COLUMNS is being bound
+const Choice = struct {
+    index: usize = 0,
+    /// Null if there was no COLUMNS
+    count: ?usize = null,
+    name: []const u8 = "",
+    pattern: ?[]const u8 = null,
+};
+
 /// Its arguments, which are named a, b and c
 const BoundMacro = struct { arguments: []const Expr, span: Span };
 
@@ -163,6 +172,10 @@ const Binder = struct {
     capture: ?*Capture = null,
     /// The function of `macros.zig` that is being bound
     macro: ?*const BoundMacro = null,
+    /// Where COLUMNS can stand
+    choice: ?*Choice = null,
+    /// Within TRY: whether a value turned out to be impossible
+    trying: ?*bool = null,
     /// Within the arguments of an aggregate, a window function or UNNEST, or in a LAMBDA
     inside: enum { none, aggregate, window, unnest, lambda } = .none,
 
@@ -381,6 +394,10 @@ const Binder = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     if (is_try) return .{ .type = to, .span = e.span, .kind = .{ .constant = .null } };
+                    if (b.trying) |failed| {
+                        failed.* = true;
+                        return .{ .type = to, .span = e.span, .kind = .{ .constant = .null } };
+                    }
                     if (err == error.OutOfRange) return b.fail(e.span, "this value is too large for {s}", .{try b.typeName(to)});
                     return b.fail(e.span, "this is no {s}", .{try b.typeName(to)});
                 },
@@ -463,6 +480,10 @@ const Binder = struct {
             .column => |path| return b.bindColumn(path),
             .unary => |u| return b.bindUnary(u.op, u.operand.*, span),
             .binary => |x| {
+                if (x.left.kind == .row and x.right.kind == .row) {
+                    const sides = try b.bindAlike(&.{ x.left.*, x.right.* });
+                    return b.bindBinary(x.op, sides[0], sides[1], span);
+                }
                 const l = try b.bindExpr(x.left.*);
                 return b.bindBinary(x.op, l, try b.bindExpr(x.right.*), span);
             },
@@ -478,21 +499,19 @@ const Binder = struct {
             .not => |inner| return b.bindNot(try b.bindBoolean(try b.bindExpr(inner.*), "NOT")),
             .is => |i| return b.bindIs(try b.bindExpr(i.operand.*), i, span),
             .is_distinct => |d| {
-                var sides = [_]Expr{ try b.bindExpr(d.left.*), try b.bindExpr(d.right.*) };
-                _ = try b.unify(&sides, "both sides of IS DISTINCT FROM");
+                const sides = try b.bindAlike(&.{ d.left.*, d.right.* });
+                _ = try b.unify(sides, "both sides of IS DISTINCT FROM");
                 return .{ .type = .boolean, .nullable = false, .span = span, .kind = .{ .distinct = .{ .left = try b.new(sides[0]), .right = try b.new(sides[1]), .negated = d.negated } } };
             },
             .between => |x| {
-                const operand = try b.bindExpr(x.operand.*);
-                const low = try b.bindBinary(.@">=", operand, try b.bindExpr(x.low.*), span);
-                const high = try b.bindBinary(.@"<=", operand, try b.bindExpr(x.high.*), span);
+                const all = try b.bindAlike(&.{ x.operand.*, x.low.*, x.high.* });
+                const low = try b.bindBinary(.@">=", all[0], all[1], span);
+                const high = try b.bindBinary(.@"<=", all[0], all[2], span);
                 const both: Expr = .{ .type = .boolean, .nullable = low.nullable or high.nullable, .span = span, .kind = .{ .@"and" = try b.arena.dupe(Expr, &.{ low, high }) } };
                 return if (x.negated) b.bindNot(both) else both;
             },
             .in_list => |x| {
-                const items = try b.arena.alloc(Expr, x.items.len + 1);
-                items[0] = try b.bindExpr(x.operand.*);
-                for (items[1..], x.items) |*out, item| out.* = try b.bindExpr(item);
+                const items = try b.bindAlike(try std.mem.concat(b.arena, ast.Expr, &.{ &.{x.operand.*}, x.items }));
                 _ = try b.unify(items, "the values of IN");
                 var nullable = false;
                 for (items) |item| nullable = nullable or item.nullable;
@@ -560,11 +579,206 @@ const Binder = struct {
             .field => |f| return b.bindField(try b.bindExpr(f.operand.*), f.name),
             .star => return b.fail(span, "* can only stand in the list of SELECT and in COUNT(*)", .{}),
             .default => return b.fail(span, "DEFAULT can only stand in what is stored", .{}),
-            .row => return b.fail(span, "a row of values can only stand before IN (SELECT ...)", .{}),
+            .row => |items| return b.rowOf(try b.bindAll(items), span),
             .parameter => return b.fail(span, "parameters are not supported yet", .{}),
             .collate => return b.fail(span, "COLLATE is not supported yet", .{}),
             .lambda => return b.fail(span, "a LAMBDA can only stand in functions like LIST_TRANSFORM", .{}),
         }
+    }
+
+    fn random(b: *Binder, span: Span) Error!Expr {
+        return b.bindCall(functions.get("random"), span, &.{constant(.{ .int = b.id() }, .int64, span)}, .float64, false);
+    }
+
+    /// Any of the rows, as many as asked for
+    fn sampled(b: *Binder, input: *const Node, s: ast.Sample) Error!*const Node {
+        const count = std.fmt.parseFloat(f64, s.count) catch return b.fail(s.span, "a sample needs a number", .{});
+        if (s.is_percent and count > 100) return b.fail(s.span, "a sample has at most 100 percent of the rows", .{});
+        const any = try b.random(s.span);
+        if (s.is_percent and s.method != .reservoir) {
+            const share = constant(.{ .float = count / 100 }, .float64, s.span);
+            return b.node(.{ .filter = .{ .input = input, .predicate = try b.bindBinary(.@"<", any, share, s.span) } });
+        }
+        const mixed = try b.node(.{ .sort = .{ .input = input, .by = try b.arena.dupe(Order, &.{direction(any, null, null)}) } });
+        if (s.is_percent) return b.percentOf(mixed, count, 0, .nearest, s.span);
+        if (s.method == .bernoulli or s.method == .system) return b.fail(s.span, "{t} needs a percentage. RESERVOIR takes a number of rows", .{s.method.?});
+        const rows = std.fmt.parseInt(u64, s.count, 10) catch return b.fail(s.span, "a sample needs a whole number of rows", .{});
+        return b.node(.{ .limit = .{ .input = mixed, .limit = rows, .offset = 0 } });
+    }
+
+    /// The numbers of the rows, from 1, in a column next to the others
+    fn numbered(b: *Binder, input: *const Node, with_count: ?*Column) Error!struct { node: *const Node, column: Column } {
+        const number: Column = .{ .id = b.id(), .name = "number", .type = .int64, .nullable = false };
+        var calls: std.ArrayList(logical.WindowCall) = .empty;
+        const frame: @FieldType(logical.WindowCall, "frame") = .{ .unit = .range, .start = .unbounded_preceding, .end = .unbounded_following };
+        try calls.append(b.arena, .{ .column = number, .function = functions.get("row_number"), .arguments = &.{}, .partition_by = &.{}, .order_by = &.{}, .frame = frame });
+        if (with_count) |c| {
+            c.* = .{ .id = b.id(), .name = "count", .type = .int64, .nullable = false };
+            try calls.append(b.arena, .{ .column = c.*, .function = functions.get("count_star"), .arguments = &.{}, .partition_by = &.{}, .order_by = &.{}, .frame = frame });
+        }
+        return .{ .node = try b.node(.{ .window = .{ .input = input, .calls = calls.items } }), .column = number };
+    }
+
+    /// The first rows, as many as this share of all
+    fn percentOf(b: *Binder, input: *const Node, percent: f64, offset: u64, rounding: enum { down, nearest }, span: Span) Error!*const Node {
+        var count: Column = undefined;
+        const rows = try b.numbered(input, &count);
+        const number = try b.columnExpr(rows.column, span);
+        var share = try b.bindBinary(.@"*", constant(.{ .float = percent / 100 }, .float64, span), try b.cast(try b.columnExpr(count, span), .float64, false), span);
+        if (rounding == .nearest) share = try b.bindBinary(.@"+", share, constant(.{ .float = 0.5 }, .float64, span), span);
+        const whole = try b.resolve(functions.overloads("floor"), "floor", &.{share}, span);
+        const skipped = constant(.{ .int = offset }, .int64, span);
+        const end = try b.bindBinary(.@"+", whole, try b.cast(skipped, .float64, false), span);
+        const both = try b.arena.dupe(Expr, &.{
+            try b.bindBinary(.@"<=", try b.cast(number, .float64, false), end, span),
+            try b.bindBinary(.@">", number, skipped, span),
+        });
+        return b.node(.{ .filter = .{ .input = rows.node, .predicate = .{ .type = .boolean, .nullable = false, .span = span, .kind = .{ .@"and" = both } } } });
+    }
+
+    /// Values that are compared. Of rows, each place gets one type.
+    fn bindAlike(b: *Binder, items: []const ast.Expr) Error![]Expr {
+        const width = if (items[0].kind == .row) items[0].kind.row.len else 0;
+        for (items) |i| if (width == 0 or i.kind != .row or i.kind.row.len != width) return b.bindAll(items);
+        const rows = try b.arena.alloc([]Expr, items.len);
+        for (rows, items) |*row, i| row.* = try b.bindAll(i.kind.row);
+        const place = try b.arena.alloc(Expr, items.len);
+        for (0..width) |k| {
+            for (place, rows) |*p, row| p.* = row[k];
+            _ = try b.unify(place, "the values that are compared");
+            for (place, rows) |p, row| row[k] = p;
+        }
+        const out = try b.arena.alloc(Expr, items.len);
+        for (out, rows, items) |*o, row, i| o.* = try b.rowOf(row, i.span);
+        return out;
+    }
+
+    /// `(1, 'a')`: a struct whose fields have no names
+    fn rowOf(b: *Binder, items: []Expr, span: Span) Error!Expr {
+        if (items.len == 0) return b.fail(span, "a row needs a value", .{});
+        const fields = try b.arena.alloc(DataType.Field, items.len);
+        for (items, fields) |*i, *f| {
+            i.* = try b.cast(i.*, i.type, false);
+            f.* = .{ .name = "", .type = i.type, .nullable = true };
+        }
+        return .{ .type = .{ .@"struct" = fields }, .nullable = false, .span = span, .kind = .{ .@"struct" = items } };
+    }
+
+    /// The columns that COLUMNS stands for
+    fn chosen(b: *Binder, c: ast.Call, span: Span) Error![]const Named {
+        if (b.inside == .lambda) return b.fail(span, "COLUMNS cannot stand in a LAMBDA", .{});
+        if (c.arguments.len != 1) return b.fail(span, "COLUMNS takes *, a pattern in quotes, or a list of names", .{});
+        const scope = b.scope orelse return b.fail(span, "COLUMNS needs a FROM", .{});
+        var out: std.ArrayList(Named) = .empty;
+        const what = c.arguments[0].value;
+        switch (what.kind) {
+            .star => |s| try b.bindStar(s, what.span, scope, &out),
+            .string => |pattern| {
+                const r = try b.compilePattern(pattern, what.span);
+                for (scope.items) |item| if (!item.hidden and try b.matches(&r, item.column.name, false, &.{}, what.span)) {
+                    try out.append(b.arena, .{ .column = item.column, .expr = try b.columnExpr(item.column, span) });
+                };
+                if (out.items.len == 0) return b.fail(what.span, "no column has a name like this", .{});
+            },
+            .array => |names| {
+                const found = try b.arena.alloc(bool, names.len);
+                @memset(found, false);
+                for (names) |n| if (n.kind != .string) return b.fail(n.span, "this has to be the name of a column in quotes", .{});
+                // In the order of the table
+                for (scope.items) |item| if (!item.hidden) {
+                    var wanted = false;
+                    for (names, found) |n, *was| if (same(n.kind.string, item.column.name)) {
+                        was.* = true;
+                        wanted = true;
+                    };
+                    if (wanted) try out.append(b.arena, .{ .column = item.column, .expr = try b.columnExpr(item.column, span) });
+                };
+                for (names, found) |n, was| if (!was) return b.fail(n.span, "there is no column {s}", .{n.kind.string});
+            },
+            .lambda => return b.fail(what.span, "COLUMNS with a LAMBDA is not supported yet. A pattern in quotes can choose names", .{}),
+            else => return b.fail(what.span, "COLUMNS takes *, a pattern in quotes, or a list of names", .{}),
+        }
+        if (out.items.len == 0) return b.fail(span, "COLUMNS needs at least one column", .{});
+        return out.items;
+    }
+
+    fn compilePattern(b: *Binder, pattern: []const u8, span: Span) Error!types.regex.Regex {
+        var message: []const u8 = "";
+        return types.regex.Regex.compile(b.arena, pattern, .{}, &message) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Invalid => return b.fail(span, "this is no regular expression: {s}", .{message}),
+        };
+    }
+
+    fn matches(b: *Binder, r: *const types.regex.Regex, name: []const u8, whole: bool, slots: []types.regex.Slot, span: Span) Error!bool {
+        var m: types.regex.Matcher = .{ .gpa = b.arena };
+        return m.match(r, name, 0, whole, slots) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.TooLong => return b.fail(span, "this pattern takes too much memory", .{}),
+        };
+    }
+
+    /// Once for each column that COLUMNS in it stands for
+    fn bindEvery(b: *Binder, e: ast.Expr, alias: ?ast.Name, out: *std.ArrayList(Named)) Error!void {
+        var choice: Choice = .{};
+        const saved = b.choice;
+        defer b.choice = saved;
+        b.choice = &choice;
+        while (true) {
+            const x = try b.bindExpr(e);
+            const name = if (choice.count == null) (if (alias) |a| a.text else try b.nameOf(e)) else if (alias) |a| try b.aliasOf(a, choice) else choice.name;
+            try out.append(b.arena, .{ .expr = x, .column = .{ .id = 0, .name = name, .type = x.type, .nullable = x.nullable } });
+            choice.index += 1;
+            if (choice.index >= choice.count orelse 1) return;
+        }
+    }
+
+    /// `\1` in the alias of COLUMNS is the first group of its pattern
+    fn aliasOf(b: *Binder, alias: ast.Name, choice: Choice) Error![]const u8 {
+        const pattern = choice.pattern orelse return alias.text;
+        if (std.mem.indexOfScalar(u8, alias.text, '\\') == null) return alias.text;
+        const r = try b.compilePattern(pattern, alias.span);
+        var slots: [20]types.regex.Slot = undefined;
+        _ = try b.matches(&r, choice.name, false, &slots, alias.span);
+        var out: std.ArrayList(u8) = .empty;
+        var i: usize = 0;
+        while (i < alias.text.len) : (i += 1) {
+            if (alias.text[i] == '\\' and i + 1 < alias.text.len and std.ascii.isDigit(alias.text[i + 1])) {
+                i += 1;
+                const g = alias.text[i] - '0';
+                if (g >= r.groups) return b.fail(alias.span, "the pattern has no group {d}", .{g});
+                if (slots[2 * g] != types.regex.unset) try out.appendSlice(b.arena, choice.name[slots[2 * g]..slots[2 * g + 1]]);
+            } else try out.append(b.arena, alias.text[i]);
+        }
+        return out.items;
+    }
+
+    /// A condition. With COLUMNS it has to be true for each of them.
+    fn bindCondition(b: *Binder, e: ast.Expr, what: []const u8) Error!Expr {
+        var all: std.ArrayList(Named) = .empty;
+        try b.bindEvery(e, .{ .text = "", .span = e.span }, &all);
+        const out = try b.arena.alloc(Expr, all.items.len);
+        var nullable = false;
+        for (out, all.items) |*o, x| {
+            o.* = try b.bindBoolean(x.expr, what);
+            nullable = nullable or o.nullable;
+        }
+        if (out.len == 1) return out[0];
+        return .{ .type = .boolean, .nullable = nullable, .span = e.span, .kind = .{ .@"and" = out } };
+    }
+
+    /// A list of what the only column of a query has
+    fn arrayOf(b: *Binder, q: *const ast.Query, span: Span) Error!Expr {
+        const s = try b.bindSubquery(q);
+        if (s.bound.columns.len != 1) return b.fail(q.span, "ARRAY needs a query with one column, this one has {d}", .{s.bound.columns.len});
+        const from = s.bound.columns[0];
+        const m = try b.match(functions.overloads("list"), "list", &.{try b.columnExpr(from, span)}, span);
+        const column: Column = .{ .id = b.id(), .name = "array", .type = m.result };
+        const calls = try b.arena.dupe(logical.Aggregate, &.{.{ .column = column, .function = m.function, .arguments = try b.arena.dupe(Expr, &.{try b.cast(try b.columnExpr(from, span), m.types[0], false)}) }});
+        const plan = try b.node(.{ .aggregate = .{ .input = s.bound.node, .keys = &.{}, .sets = &.{&.{}}, .calls = calls } });
+        const list: Expr = .{ .type = m.result, .span = span, .kind = .{ .subquery = .{ .plan = plan, .columns = try b.arena.dupe(Column, &.{column}), .outer = s.outer, .kind = .scalar } } };
+        const empty: Expr = .{ .type = m.result, .nullable = false, .span = span, .kind = .{ .list = &.{} } };
+        return b.resolve(functions.overloads("coalesce"), "coalesce", &.{ list, empty }, span);
     }
 
     fn bindNumber(b: *Binder, e: ast.Expr) Error!Expr {
@@ -727,7 +941,14 @@ const Binder = struct {
                 if (coerce.cost(index, m.key) == null) return b.fail(index.span, "the keys of this map are {s}, not {s}", .{ try b.typeName(m.key), try b.describe(index) });
                 return b.bindCall(functions.get("map_at"), span, &.{ operand, try b.cast(index, m.key, false) }, m.value, true);
             },
-            .@"struct" => {
+            .@"struct" => |fields| {
+                // A row has no names
+                if (fields.len > 0 and fields[0].name.len == 0) {
+                    const n = if (index.kind == .constant and index.kind.constant == .int) index.kind.constant.int else 0;
+                    if (n < 1 or n > fields.len) return b.fail(index.span, "this row has the fields 1 to {d}", .{fields.len});
+                    const f = fields[@intCast(n - 1)];
+                    return .{ .type = f.type, .nullable = operand.nullable or f.nullable, .span = span, .kind = .{ .field = .{ .operand = try b.new(operand), .index = @intCast(n - 1) } } };
+                }
                 if (index.kind != .constant or index.type != .string) return b.fail(index.span, "a field needs a name in quotes", .{});
                 return b.bindField(operand, .{ .text = index.kind.constant.bytes, .span = index.span });
             },
@@ -789,13 +1010,61 @@ const Binder = struct {
         return b.fail(span, "{s} takes {s}, not ({s})", .{ shown, wanted.items, list.items });
     }
 
-    fn functionCall(b: *Binder, c: ast.Call, span: Span) Error!Expr {
+    fn functionCall(b: *Binder, given: ast.Call, span: Span) Error!Expr {
+        var c = given;
+        for (given.arguments) |x| if (x.unpack) {
+            // As if the names were written there
+            var all: std.ArrayList(ast.Call.Argument) = .empty;
+            for (given.arguments) |a| {
+                if (!a.unpack) {
+                    try all.append(b.arena, a);
+                    continue;
+                }
+                const inner = a.value.kind.call;
+                if (inner.arguments.len == 1 and inner.arguments[0].value.kind == .star) {
+                    const s = inner.arguments[0].value.kind.star;
+                    if (s.replace.len + s.rename.len > 0) return b.fail(a.value.span, "REPLACE and RENAME are not supported in *COLUMNS", .{});
+                }
+                for (try b.chosen(inner, a.value.span)) |n| {
+                    const path = try b.arena.dupe(ast.Name, &.{.{ .text = n.column.name, .quoted = true, .span = a.value.span }});
+                    try all.append(b.arena, .{ .value = .{ .span = a.value.span, .kind = .{ .column = path } } });
+                }
+            }
+            c.arguments = all.items;
+            break;
+        };
         const last = c.name[c.name.len - 1];
         const name = last.text;
         if (c.name.len > 1) return b.fail(pathSpan(c.name), "functions in schemas are not supported", .{});
         for (c.arguments) |a| if (a.name) |n| return b.fail(n.span, "{s} has no named arguments", .{name});
         const plain = !c.distinct and c.order_by.len == 0 and c.filter == null and c.over == null and c.within_group.len == 0;
         if (plain) {
+            if (same(name, "columns")) {
+                const choice = b.choice orelse return b.fail(span, "COLUMNS cannot stand here", .{});
+                const all = try b.chosen(c, span);
+                if (choice.count) |n| if (n != all.len) return b.fail(span, "every COLUMNS of an expression needs as many columns, here {d} and {d}", .{ n, all.len });
+                choice.count = all.len;
+                choice.name = all[choice.index].column.name;
+                if (c.arguments[0].value.kind == .string) choice.pattern = c.arguments[0].value.kind.string;
+                return all[choice.index].expr;
+            }
+            if (same(name, "random")) {
+                if (c.arguments.len > 0) return b.fail(span, "RANDOM takes nothing", .{});
+                return b.random(span);
+            }
+            if (same(name, "array") and c.arguments.len == 1 and c.arguments[0].value.kind == .query) return b.arrayOf(c.arguments[0].value.kind.query, span);
+            if (same(name, "row") and c.arguments.len > 0) return b.rowOf(try b.bindArguments(c), span);
+            if (same(name, "struct_extract") and c.arguments.len == 2) return b.subscript(try b.bindExpr(c.arguments[0].value), try b.bindExpr(c.arguments[1].value), span);
+            if (same(name, "try")) {
+                if (c.arguments.len != 1) return b.fail(span, "TRY takes one value", .{});
+                var failed = false;
+                const saved = b.trying;
+                defer b.trying = saved;
+                b.trying = &failed;
+                const e = try b.bindExpr(c.arguments[0].value);
+                if (failed) return constant(.null, e.type, span);
+                return b.bindCall(functions.get("try"), span, &.{try b.cast(e, e.type, false)}, e.type, true);
+            }
             if (same(name, "if") or same(name, "iff")) {
                 if (c.arguments.len != 3) return b.fail(span, "{s} takes a condition and two values", .{name});
                 return b.bindCase(null, &.{.{ .when = c.arguments[0].value, .then = c.arguments[1].value }}, &c.arguments[2].value, span);
@@ -1286,8 +1555,10 @@ const Binder = struct {
 
     fn bindSubquery(b: *Binder, q: *const ast.Query) Error!struct { bound: Bound, outer: []const Id } {
         if (b.inside == .lambda) return b.fail(q.span, "a query cannot stand in a LAMBDA", .{});
-        const saved = .{ b.clause, b.capture, b.inside };
-        defer b.clause, b.capture, b.inside = saved;
+        if (b.trying != null) return b.fail(q.span, "a query cannot stand in TRY", .{});
+        const saved = .{ b.clause, b.capture, b.inside, b.choice };
+        defer b.clause, b.capture, b.inside, b.choice = saved;
+        b.choice = null;
         b.capture = null;
         b.inside = .none;
         var frame: Frame = .{ .depth = if (b.scope) |s| s.depth + 1 else 0 };
@@ -1432,8 +1703,15 @@ const Binder = struct {
             break :blk inner;
         };
         if (q.limit != null or q.offset != null) {
-            const limit: ?u64 = if (q.limit) |e| try b.bindCount(e.*, "LIMIT") else null;
             const offset: u64 = if (q.offset) |e| try b.bindCount(e.*, "OFFSET") else 0;
+            if (q.is_percent) {
+                const e = try b.bindExpr(q.limit.?.*);
+                const share = if (e.kind == .constant and coerce.isNumber(e.type)) try b.cast(e, .float64, false) else e;
+                if (share.kind != .constant or share.kind.constant != .float or !(share.kind.constant.float >= 0 and share.kind.constant.float <= 100)) return b.fail(q.limit.?.span, "LIMIT needs a number from 0 to 100 before %", .{});
+                out.node = try b.percentOf(out.node, share.kind.constant.float, offset, .down, q.limit.?.span);
+                return out;
+            }
+            const limit: ?u64 = if (q.limit) |e| try b.bindCount(e.*, "LIMIT") else null;
             out.node = try b.node(.{ .limit = .{ .input = out.node, .limit = limit, .offset = offset } });
         }
         return out;
@@ -1710,6 +1988,7 @@ const Binder = struct {
         b.inside = .none;
 
         var from = try b.fromClause(s.from);
+        if (s.sample) |x| from.node = try b.sampled(from.node, x);
         var scope: Scope = .{ .parent = b.scope, .depth = if (b.scope) |outer| outer.depth + 1 else 0, .items = from.items };
         b.scope = &scope;
         // Known without their expressions, for the message
@@ -1718,7 +1997,7 @@ const Binder = struct {
             for (s.items) |item| if (item.alias) |a| try capture.aliases.append(b.arena, .{ .column = .{ .id = 0, .name = a.text, .type = .int32 }, .expr = undefined });
             b.capture = &capture;
             b.clause = .where;
-            from.node = try b.node(.{ .filter = .{ .input = from.node, .predicate = try b.bindBoolean(try b.bindExpr(w.*), "WHERE") } });
+            from.node = try b.node(.{ .filter = .{ .input = from.node, .predicate = try b.bindCondition(w.*, "WHERE") } });
             capture.aliases = .empty;
         }
         b.capture = &capture;
@@ -1744,9 +2023,7 @@ const Binder = struct {
                 }
                 continue;
             }
-            const e = try b.bindExpr(item.expr);
-            const name = if (item.alias) |a| a.text else try b.nameOf(item.expr);
-            try items.append(b.arena, .{ .expr = e, .column = .{ .id = 0, .name = name, .type = e.type, .nullable = e.nullable } });
+            try b.bindEvery(item.expr, item.alias, &items);
         }
         // Only now, so that they do not see each other
         for (items.items, 0..) |item, i| {
@@ -1761,9 +2038,9 @@ const Binder = struct {
         for (groups.keys) |k| if (try capture.hasUnnest(b.arena, k.expr)) return b.fail(k.expr.span, "GROUP BY cannot use UNNEST of the same SELECT. Put UNNEST in FROM", .{});
         capture.groups = groups.keys;
         b.clause = .having;
-        var having: ?Expr = if (s.having) |e| try b.bindBoolean(try b.bindExpr(e.*), "HAVING") else null;
+        var having: ?Expr = if (s.having) |e| try b.bindCondition(e.*, "HAVING") else null;
         b.clause = .qualify;
-        var qualify: ?Expr = if (s.qualify) |e| try b.bindBoolean(try b.bindExpr(e.*), "QUALIFY") else null;
+        var qualify: ?Expr = if (s.qualify) |e| try b.bindCondition(e.*, "QUALIFY") else null;
         b.clause = .select;
         const on = if (s.distinct) |on| try b.bindAll(on) else &[_]Expr{};
         b.clause = .order;
@@ -1879,12 +2156,26 @@ const Binder = struct {
         const first = out.items.len;
         const seen = try b.arena.alloc(bool, s.exclude.len + s.replace.len + s.rename.len);
         @memset(seen, false);
+        const like: ?types.regex.Regex = if (s.like) |l| (if (l.kind == .similar) try b.compilePattern(l.pattern, span) else null) else null;
         next: for (scope.items) |item| {
             if (if (s.of.len > 0) !matchesTable(item, s.of) else item.hidden) continue;
             for (s.exclude, 0..) |n, i| if (same(n.text, item.column.name)) {
                 seen[i] = true;
                 continue :next;
             };
+            if (s.like) |l| {
+                const is_like = switch (l.kind) {
+                    .like => types.like.like(item.column.name, l.pattern, ""),
+                    .glob => types.like.glob(item.column.name, l.pattern),
+                    .similar => try b.matches(&like.?, item.column.name, true, &.{}, span),
+                    .ilike => blk: {
+                        var texts_: [2]std.ArrayList(u8) = .{ .empty, .empty };
+                        for (&texts_, [_][]const u8{ item.column.name, l.pattern }) |*to, from| try types.like.changeCase(b.arena, to, from, .lower);
+                        break :blk types.like.like(texts_[0].items, texts_[1].items, "");
+                    },
+                };
+                if (is_like == l.negated) continue;
+            }
             var c = item.column;
             var e = try b.columnExpr(c, span);
             for (s.replace, s.exclude.len..) |r, i| if (same(r.name.text, item.column.name)) {
@@ -1903,7 +2194,7 @@ const Binder = struct {
             return b.fail(n.span, "there is no column {s} in *", .{n.text});
         };
         if (out.items.len == first) {
-            if (s.exclude.len > 0) return b.fail(span, "nothing is left of *", .{});
+            if (s.exclude.len > 0 or s.like != null) return b.fail(span, "nothing is left of *", .{});
             return b.fail(span, "there is no table {s} in FROM", .{try b.pathText(s.of)});
         }
     }
@@ -2226,6 +2517,12 @@ const Binder = struct {
     }
 
     fn bindTable(b: *Binder, t: ast.Table) Error!From {
+        var out = try b.wholeTable(t);
+        if (t.sample) |s| out.node = try b.sampled(out.node, s);
+        return out;
+    }
+
+    fn wholeTable(b: *Binder, t: ast.Table) Error!From {
         if (t.ordinality and !same(t.kind.function.name[t.kind.function.name.len - 1].text, "unnest")) return b.fail(t.span, "WITH ORDINALITY is only for UNNEST", .{});
         switch (t.kind) {
             .join => |j| {
@@ -2360,9 +2657,22 @@ const Binder = struct {
     fn bindJoin(b: *Binder, j: *const ast.Join, span: Span) Error!From {
         const left = try b.bindTable(j.left);
         const right, const lateral = try b.bindBeside(left, j.right);
+        if (j.kind == .positional) {
+            if (lateral) return b.fail(j.right.span, "columns of the left side cannot be used here with POSITIONAL JOIN", .{});
+            const l = try b.numbered(left.node, null);
+            const r = try b.numbered(right.node, null);
+            const x = try b.columnExpr(l.column, span);
+            const y = try b.columnExpr(r.column, span);
+            const joined = try b.node(.{ .join = .{ .left = l.node, .right = r.node, .kind = .full, .condition = try b.bindBinary(.@"=", x, y, span) } });
+            const number = try b.bindCall(functions.get("coalesce"), span, &.{ x, y }, .int64, false);
+            const all = try b.arena.dupe(Item, try b.together(left.items, right.items, j.right.span));
+            for (all) |*item| item.column.nullable = true;
+            return .{ .node = try b.node(.{ .sort = .{ .input = joined, .by = try b.arena.dupe(Order, &.{direction(number, null, null)}) } }), .items = all };
+        }
         if (lateral and j.kind != .inner and j.kind != .left and j.kind != .cross) return b.fail(j.right.span, "columns of the left side can only be used here with INNER, LEFT or CROSS JOIN", .{});
         const items = try b.arena.dupe(Item, try b.together(left.items, right.items, j.right.span));
         const kind: Node.JoinKind = switch (j.kind) {
+            .positional => unreachable,
             inline else => |k| @field(Node.JoinKind, @tagName(k)),
         };
         // Columns with the same name on both sides

@@ -111,14 +111,18 @@ pub fn writeJson(arena: Allocator, out: *Out, value: Value, t: DataType, zone: t
             try out.writeByte(']');
         },
         .@"struct" => |fields| {
-            try out.writeByte('{');
+            // The fields of a row, `(1, 'a')`, have no names
+            const is_row = fields.len > 0 and fields[0].name.len == 0;
+            try out.writeByte(if (is_row) '[' else '{');
             for (value.items, fields, 0..) |item, field, i| {
                 if (i > 0) try out.writeByte(',');
-                try writeString(out, field.name);
-                try out.writeByte(':');
+                if (!is_row) {
+                    try writeString(out, field.name);
+                    try out.writeByte(':');
+                }
                 try writeJson(arena, out, item, field.type, zone);
             }
-            try out.writeByte('}');
+            try out.writeByte(if (is_row) ']' else '}');
         },
         .map => |map| {
             try out.writeByte('{');
@@ -167,4 +171,13 @@ fn writeString(out: *Out, s: []const u8) Out.Error!void {
     }
     try out.writeAll(s[start..]);
     try out.writeByte('"');
+}
+
+test "a row without names is an array" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var out: Out.Allocating = .init(arena_state.allocator());
+    const row: DataType = .{ .@"struct" = &.{ .{ .name = "", .type = .int32 }, .{ .name = "", .type = .string } } };
+    try writeJson(arena_state.allocator(), &out.writer, .{ .items = &.{ .{ .int = 1 }, .{ .bytes = "a" } } }, row, .utc);
+    try std.testing.expectEqualStrings("[1,\"a\"]", out.written());
 }

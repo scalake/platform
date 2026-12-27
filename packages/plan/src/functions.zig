@@ -217,6 +217,10 @@ pub const all: []const Function = blk: {
         .{ .name = "map_at", .params = &.{ .map, .any }, .result = .special },
         .{ .name = "map_keys", .params = &.{.map}, .result = .keys },
         .{ .name = "map_values", .params = &.{.map}, .result = .values },
+        // The argument tells the calls in a query apart: `random() = random()`
+        .{ .name = "random", .params = &.{.integer}, .result = double, .never_null = true },
+        // NULL where the argument cannot be computed
+        .{ .name = "try", .params = &.{.any}, .result = .first },
         .{ .name = "typeof", .params = &.{.any}, .result = string, .never_null = true },
         // Aggregates
         aggregateNeverNull("count_star", &.{}),

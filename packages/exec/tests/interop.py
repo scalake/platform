@@ -1590,6 +1590,123 @@ def functions_run(seed):
     return counts, failures
 
 
+# Forms of statements on the tables t (id, num, s, li) and u (id, num). `!` compares the names of columns too.
+FORMS = r"""
+array(select id from t order by id desc)
+array(select num from t where id > 900)
+id, array(select num from u where u.id = t.id order by num) from t
+id, length(array(select s from u where u.num < t.num)) from t
+(id, num) = (1, 10), (id, num) <> (1, 10), (id, num) < (3, 10), (num, id) >= (10, 2) from t
+(id, num) in ((1, 10), (2, null), (3, 4)) from t
+(id, num) not in ((1, 10), (3, 4)) from t
+(id, num) between (1, 10) and (4, 0) from t
+(id, num) is distinct from (1, null) from t
+(id, num) in (select id, num from u) from t
+(id, s)[1], (id, s)[2], row(id, s)[2], struct_extract((id, s), 1), struct_extract({'a': id}, 'a') from t
+id from t where (id, num) = (3, 30)
+(1, null) = (1, null), (1, null) = (1, 2), (1, 2) < (1, null), (1, null) < (1, 3)
+id = any([1, 2]), id > all([1, 2]), id < any([null, 3]), id = any(li), num > all(li) from t
+1 = any([]), 1 = all([])
+id from t where id <> all([1, 2, 3])
+!columns(*) from t
+!min(columns(*)), count(id) as n from t
+!columns('n|s') from t
+!columns('^(.)(.*)$') as 'x_\2_\1' from t
+!columns(* exclude (s, li)) + columns(* exclude (s, li)) from t
+!columns(* exclude (s, li)) + 1 as same from t
+!columns(['id', 's']) from t
+!columns(t.*), u.id as other from t join u on t.id = u.id
+!columns(* replace (id + 1 as id)) from t
+!sum(columns(* exclude (s, li))) over () from t
+!max(columns('id|num')) as 'max_\0' from t group by s
+!coalesce(*columns(['num', 'id'])) as c from t
+!greatest(*columns('id|num'), 5) as c from t
+!* like 'n%' from t
+!* not like 'n%' from t
+!* ilike 'N%' from t
+!* similar to 'n.*|id' from t
+!* not similar to 'n.*|id' from t
+!* glob 'n*' from t
+* from t where columns(*) is not null
+* from t where columns('id|num') > 3
+id from t where not (columns('id|num') > 3)
+try(10 // num), try(s::int), try(1 // 0), try('a'::int) from t
+try(id // (id - 2)) from t
+coalesce(try(s::int), -1) from t
+sum(try(id // (num - 10))) from t
+id from t where try(10 // (id - 1) > 2)
+try(list_sum([num, id])) from t
+try([id // (id - 1)]) from t
+try(columns('id|num') // 0) from t
+f.id, f.num from t f where (f.id, f.num) in ((1, 10))
+id from t order by id, num limit 50%
+id from t order by id, num limit 34 percent offset 1
+id from t order by id, num limit 0.5%
+id from t order by id, num limit 100% offset 3
+count(*) from (from t limit 7%)
+count(*) from (from t limit 29%)
+count(*) from (from t limit 57.3%)
+count(*) from (from t limit 101%)
+count(*) from (from t limit 0%)
+id from (from t order by id, num limit 40%) where id > 1
+!* from (from t order by all) a positional join (from u order by all) b
+a.id, b.id, c.x from (from t order by all) a positional join (from u order by all) b positional join (values (1), (2)) c(x) where c.x = 2
+count(*), count(a.id), count(b.id) from t a positional join u b
+count(*) from t using sample 3
+count(*) from t tablesample 4 rows
+count(*) from t tablesample 0%
+count(*) from t tablesample 100%
+count(*) from t using sample reservoir(50%)
+count(distinct i) from (from range(5000) r(i) using sample 700 rows)
+count(*) between 4300 and 5700 from range(50000) r(i) using sample 10% (bernoulli)
+count(*) = 0 from range(100000) r(i) where i < 3 using sample 2 rows
+count(distinct random()) from t
+r = r, r >= 0 and r < 1 from (select random() as r from t)
+random() = random() from t
+count(*) from (select random() as r from t) where r < 0.5 and r >= 0.5
+bool_and(r >= before) from (select r, lag(r, 1, 0) over (order by n) as before from (select r, row_number() over () as n from (select random() as r from t order by r)))
+count(*) between 2200 and 2800 from range(5000) where random() < 0.5
+""".strip().split("\n")
+
+
+def forms_run(seed):
+    r, counts, failures = random.Random(seed), Counter(), []
+    connection = duckdb.connect()
+    for _ in range(12):
+        null = lambda v: None if r.random() < 0.15 else v
+        n, m = r.choice([1, 5, 9, 200, 5000]), r.choice([0, 4, 60])
+        t = pa.table({
+            "id": pa.array([i if n < 10 else r.randrange(300) for i in range(1, n + 1)], pa.int64()), "num": pa.array([null(r.choice([10, 20, 30, i])) for i in range(n)], pa.int64()),
+            "s": pa.array([null(r.choice(["a", "b", "12", " 7", ""])) for _ in range(n)], pa.string()), "li": pa.array([null([null(r.randrange(9)) for _ in range(r.randrange(4))]) for _ in range(n)], pa.list_(pa.int64())),
+        })
+        u = pa.table({"id": pa.array([r.randrange(1, 9) for _ in range(m)], pa.int64()), "num": pa.array([null(r.randrange(40)) for _ in range(m)], pa.int64())})
+        ours = t.cast(pa.schema([("id", pa.int64()), ("num", pa.int64()), ("s", pa.string_view()), ("li", pa.list_(pa.int64()))]))
+        session = Session("CREATE TABLE t (id BIGINT, num BIGINT, s VARCHAR, li BIGINT[]); CREATE TABLE u (id BIGINT, num BIGINT);", {"t": ours, "u": u}, "UTC")
+        connection.register("t", t)
+        connection.register("u", u)
+        for form in FORMS:
+            text = "SELECT " + form.lstrip("!")
+            mine = session.run(text, threads=r.choice([1, 3]))
+            try:
+                theirs = connection.sql(text)
+                names, theirs = theirs.columns, theirs.fetchall()
+            except duckdb.Error as e:
+                theirs = str(e).splitlines()[0]
+            if isinstance(mine, str) or isinstance(theirs, str):
+                alike = isinstance(mine, str) and isinstance(theirs, str)
+                what = mine if isinstance(mine, str) else "rows"
+            else:
+                found = list(zip(*[c.to_pylist() for c in mine.columns])) if mine.num_columns else []
+                alike = len(found) == len(theirs) and all(all(map(near, a, b)) for a, b in zip(sorted(found, key=sort_key), sorted(theirs, key=sort_key)))
+                what = str(found)[:200]
+                if form[0] == "!" and mine.column_names != names:
+                    alike, what, theirs = False, mine.column_names, names
+            counts["different" if not alike else "both fail" if isinstance(mine, str) else "the same"] += 1
+            if not alike:
+                failures.append((text, f"{what}, DuckDB has {str(theirs)[:200]}"))
+    return counts, failures
+
+
 QUERIES = 2000
 SEED = int(os.environ.get("SEED", 0))
 
@@ -1604,7 +1721,7 @@ def main():
             if name in SUITES:
                 results = pool.map(logic_file, corpus(name))
             else:
-                results = pool.map({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "lists": lists_run, "windows": windows_run, "regex": regex_run, "optimizer": optimizer_run, "threads": threads_run, "spill": spill_run, "functions": functions_run}[name], range(SEED, SEED + 12))
+                results = pool.map({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "lists": lists_run, "windows": windows_run, "regex": regex_run, "optimizer": optimizer_run, "threads": threads_run, "spill": spill_run, "functions": functions_run, "forms": forms_run}[name], range(SEED, SEED + 12))
             counts, shown = Counter(), 0
             for count, failures in results:
                 counts.update(count)

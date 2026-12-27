@@ -10,8 +10,8 @@ const dates = @import("dates.zig");
 const eval = @import("eval.zig");
 const kernels = @import("kernels.zig");
 const more = @import("more.zig");
-const text = @import("like.zig");
-const regex = @import("regex.zig");
+const text = types.like;
+const regex = types.regex;
 const Array = columnar.Array;
 const DataType = types.DataType;
 const Datum = eval.Datum;
@@ -191,6 +191,7 @@ const handlers: std.StaticStringMap(Handler) = .initComptime(.{
     .{ "range", series(false) },
     .{ "generate_series", series(true) },
     .{ "map_entries", &mapEntries },
+    .{ "random", &random },
     .{ "map_from_entries", &mapFromEntries },
     .{ "map_at", &mapAt },
     .{ "map_keys", entries(0) },
@@ -1594,6 +1595,20 @@ fn series(comptime inclusive: bool) Handler {
             return out.finish(ev, e.type, wholeNumbers(e.type.list.element, values.items));
         }
     }.run;
+}
+
+/// From 0 to less than 1, new for each row
+fn random(ev: *Evaluator, e: Expr, _: []const Datum, length: usize) Error!Datum {
+    const ctx = ev.ctx orelse return ev.fail(e.span, "RANDOM cannot be computed here", .{});
+    if (ctx.random == null) {
+        var seed: u64 = @truncate(@as(u64, @bitCast(ctx.now)) ^ @intFromPtr(ctx));
+        if (ctx.io) |io| io.random(std.mem.asBytes(&seed));
+        ctx.random = .init(seed);
+    }
+    const values = try columnar.allocUnfilled(ev.arena, f64, .@"64", length);
+    const r = ctx.random.?.random();
+    for (values) |*v| v.* = r.float(f64);
+    return .{ .array = .{ .type = .float64, .length = length, .data = @ptrCast(values.ptr) } };
 }
 
 fn mapEntries(ev: *Evaluator, e: Expr, data: []const Datum, _: usize) Error!Datum {

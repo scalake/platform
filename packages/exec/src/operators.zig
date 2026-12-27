@@ -76,6 +76,8 @@ pub const Context = struct {
     analyze: bool = false,
     /// Of the rows that were read last
     order: u64 = 0,
+    /// For RANDOM. Each thread has its own.
+    random: ?std.Random.DefaultPrng = null,
     /// While operators are built: the rows of each `with` around them
     shared: shared.Map = .empty,
 
@@ -1384,6 +1386,15 @@ test "subqueries, WITH and windows" {
         .{ "select unnest([y * x + i for y, i in [3, null, 4] if y > 3])::bigint from t where x < 3", &[_]i64{ 3, 7, 11 } },
         .{ "select list_reduce([x, 2, 3], lambda a, y: a * 10 + y)::bigint from t where x in (1, 4)", &[_]i64{ 123, 423 } },
         .{ "select length(list_filter(list_transform([1, 2, 3], lambda y: [y, x]), lambda l: length(list_filter(l, lambda z: z > x)) > 0)) from t where x < 4", &[_]i64{ 3, 2, 1, 0 } },
+        .{ "select coalesce(try(12 // (x - 2)), -1) from t where x < 5", &[_]i64{ -12, -6, -1, 6, 12 } },
+        .{ "select length(array(select y from (values (1), (2)) b(y) where y <= x)) from t where x < 4", &[_]i64{ 0, 1, 2, 2 } },
+        .{ "select x from t where (x % 5, x) in ((2, 7), (3, 7), (0, 10))", &[_]i64{ 7, 10 } },
+        .{ "select columns(*) + 1 from (select x from t where x > 37) b", &[_]i64{ 39, 40 } },
+        .{ "select x from t where x > all([35, x // 2, 36])", &[_]i64{ 37, 38, 39 } },
+        .{ "select x from t limit 5% offset 1", &[_]i64{ 1, 2 } },
+        .{ "select coalesce(x, -1) + y * 100 from (select x from t limit 2) positional join (values (1), (2), (3)) b(y)", &[_]i64{ 100, 201, 299 } },
+        .{ "select count(x) from t using sample 7 rows", &[_]i64{7} },
+        .{ "select count(*) from (select random() as r from t) where r >= 0 and r < 1 and r = r", &[_]i64{40} },
         .{ "select list_sum([x, 2, null])::bigint + list_count([x, null]) + length(list_concat([x], null, [1, 2])) from t where x < 3", &[_]i64{ 6, 7, 8 } },
         .{ "select coalesce(list_max(list_filter([1, x], lambda y: y > 1)), -1) from t where x < 4", &[_]i64{ -1, -1, 2, 3 } },
         .{ "select list_aggregate(range(x), 'quantile_disc', 0.5) from t where x between 3 and 5", &[_]i64{ 1, 1, 2 } },
@@ -1446,6 +1457,7 @@ test "a query stops at its limit, wherever it is, and gives everything back" {
     try stopsAnywhere("select x from t order by x || ' and more than twelve' desc limit 9", 9, 200);
     try stopsAnywhere("select x from t except all select range from range(3) intersect select 5", 40, 200);
     try stopsAnywhere("select sum(x) over (partition by x % 3 order by x rows between 1 preceding and 1 following exclude current row)::bigint from t where exists (select 1 from range(9) r(y) where y = x)", 9, 600);
+    try stopsAnywhere("select sum(try(100 // (x % 3)))::bigint from t", 1, 700);
     try stopsAnywhere("select list_mode(range(x)) + length(list_aggregate(range(x), 'string_agg', '-')) from t where x > 30", 9, 1500);
     try stopsAnywhere("select y * 100 + z from t, unnest(list_transform([x, 1, 2], lambda v: v + x)) u(y), (select max(b.x) as z from range(40) b(x) where b.x < y) c where x > 36", 9, 3000);
     try stopsAnywhere("with recursive a(n) as (select x from t where x < 3 union select n + 1 from a where n < 8) select n from a", 9, 600);

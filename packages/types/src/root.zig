@@ -5,6 +5,8 @@
 
 pub const calendar = @import("calendar.zig");
 pub const decimal = @import("decimal.zig");
+pub const like = @import("like.zig");
+pub const regex = @import("regex.zig");
 pub const text = @import("text.zig");
 pub const value = @import("value.zig");
 pub const zone = @import("zone.zig");
@@ -23,6 +25,8 @@ test {
     _ = calendar;
     _ = casts;
     _ = decimal;
+    _ = like;
+    _ = regex;
     _ = text;
     _ = value;
     _ = zone;

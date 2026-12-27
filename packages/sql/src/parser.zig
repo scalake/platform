@@ -244,6 +244,7 @@ const Parser = struct {
     fn endClause(p: *Parser, expected: []const u8) Failure!void {
         const t = p.peek();
         if (t.kind == .end or t.kind == .@";" or t.kind == .@")" or isClause(t)) return;
+        if (p.at(.using) and p.isWord(1, "sample")) return;
         try p.refuseKnown();
         return p.unexpected(expected);
     }
@@ -595,7 +596,12 @@ const Parser = struct {
         if ((!all and !p.at(.any) and !p.at(.some)) or p.ahead(1).kind != .@"(") return null;
         _ = p.advance();
         _ = p.advance();
-        const q = try p.wantQuery();
+        // `ANY (list)` is ANY over its elements
+        const q = if (p.startsQuery() or p.peek().kind == .@"(") try p.wantQuery() else blk: {
+            const list = try p.expression();
+            const items = try p.arena.dupe(ast.Select.Item, &.{.{ .expr = .{ .span = list.span, .kind = try p.simpleCall("unnest", list.span, &.{list}) } }});
+            break :blk try p.new(ast.Query{ .span = list.span, .body = .{ .select = try p.new(ast.Select{ .items = items }) } });
+        };
         try p.expectKind(.@")");
         return .{ .quantified = .{ .op = op, .operand = try p.new(left), .all = all, .query = q } };
     }
@@ -768,7 +774,14 @@ const Parser = struct {
                 return (try p.prefix(min)).kind;
             } else if (is_call) {
                 const inner = p.ahead(2).keyword;
-                if (inner == .select or inner == .with) return p.unsupported(t.span, "ARRAY of a query");
+                if (inner == .select or inner == .with) {
+                    _ = p.advance();
+                    const q_start = p.i;
+                    _ = p.advance();
+                    const q = try p.readQuery();
+                    try p.expectKind(.@")");
+                    return p.simpleCall("array", t.span, &.{.{ .span = p.since(q_start), .kind = .{ .query = q } }});
+                }
             },
             .row => if (is_call) {
                 _ = p.advance();
@@ -984,7 +997,12 @@ const Parser = struct {
                 argument.name = try p.readName(.any);
                 _ = p.advance();
             }
-            argument.value = try p.starOr();
+            if (p.peek().kind == .@"*" and p.isWord(1, "columns") and p.ahead(2).kind == .@"(") {
+                _ = p.advance();
+                argument.unpack = true;
+                argument.value = try p.expression();
+                if (argument.value.kind != .call) return p.fail(argument.value.span, "only COLUMNS(...) can follow this *", .{});
+            } else argument.value = try p.starOr();
             try arguments.append(p.arena, argument);
             if (!p.another()) break;
         };
@@ -1066,6 +1084,22 @@ const Parser = struct {
             try p.expectKind(.@")");
             star.rename = items.items;
         }
+        const negated = p.at(.not);
+        if (p.ahead(@intFromBool(negated)).keyword) |k| switch (k) {
+            .like, .ilike, .similar, .glob => {
+                if (negated) _ = p.advance();
+                _ = p.advance();
+                if (k == .similar) try p.expect(.to);
+                if (!isString(p.peek())) return p.unexpected("a pattern in quotes");
+                star.like = .{ .pattern = try p.readString(), .negated = negated, .kind = switch (k) {
+                    .like => .like,
+                    .ilike => .ilike,
+                    .glob => .glob,
+                    else => .similar,
+                } };
+            },
+            else => {},
+        };
         return .{ .span = p.since(start), .kind = .{ .star = star } };
     }
 
@@ -1220,7 +1254,14 @@ const Parser = struct {
         }
         while (true) {
             if (q.limit == null and p.accept(.limit)) {
-                if (!p.accept(.all)) q.limit = try p.new(try p.expression());
+                if (p.isPercentage()) {
+                    q.limit = try p.new(try p.prefix(0));
+                    _ = p.advance();
+                    q.is_percent = true;
+                } else if (!p.accept(.all)) {
+                    q.limit = try p.new(try p.expression());
+                    q.is_percent = p.acceptWord("percent");
+                }
             } else if (q.offset == null and p.accept(.offset)) {
                 q.offset = try p.new(try p.expression());
                 if (!p.accept(.rows)) _ = p.accept(.row);
@@ -1236,6 +1277,19 @@ const Parser = struct {
         }
         const t = p.peek();
         if (isClause(t)) return p.fail(t.span, "{s} cannot stand here. The order is FROM, WHERE, GROUP BY, HAVING, WINDOW, QUALIFY, UNION, ORDER BY, LIMIT", .{try p.describe(t)});
+    }
+
+    /// `10%`, after which no number follows
+    fn isPercentage(p: *const Parser) bool {
+        if (p.peek().kind != .integer and p.peek().kind != .decimal or p.ahead(1).kind != .@"%") return false;
+        const after = p.ahead(2);
+        return switch (after.kind) {
+            .end, .@";", .@")" => true,
+            else => switch (after.keyword orelse return false) {
+                .offset, .@"union", .intersect, .except => true,
+                else => false,
+            },
+        };
     }
 
     fn readBody(p: *Parser, level: u8, first: ?ast.Query.Body) Failure!ast.Query.Body {
@@ -1353,6 +1407,11 @@ const Parser = struct {
         if (p.accept(.having)) p.filterClause(&s.having) catch |err| try p.recover(err, brackets);
         if (p.accept(.window)) p.namedWindows(&s) catch |err| try p.recover(err, brackets);
         if (p.accept(.qualify)) p.filterClause(&s.qualify) catch |err| try p.recover(err, brackets);
+        if (p.at(.using) and p.isWord(1, "sample")) {
+            _ = p.advance();
+            _ = p.advance();
+            s.sample = try p.readSample();
+        }
         return p.new(s);
     }
 
@@ -1369,7 +1428,12 @@ const Parser = struct {
         while (true) {
             var item: ast.Select.Item = .{ .expr = try p.starOr() };
             if (item.expr.kind != .star) {
-                if (p.accept(.as)) item.alias = try p.readName(.any) else if (isName(p.peek(), .free)) item.alias = try p.readName(.free);
+                // Of COLUMNS, `AS 'new_\1'` makes the names of a pattern
+                if (p.at(.as) and isString(p.ahead(1))) {
+                    _ = p.advance();
+                    const span = p.peek().span;
+                    item.alias = .{ .text = try p.readString(), .quoted = true, .span = span };
+                } else if (p.accept(.as)) item.alias = try p.readName(.any) else if (isName(p.peek(), .free)) item.alias = try p.readName(.free);
             }
             try items.append(p.arena, item);
             if (!p.another()) break;
@@ -1544,9 +1608,11 @@ const Parser = struct {
                 kind = if (k == .left) .left else if (k == .right) .right else .full;
                 if (k == .left and p.accept(.semi)) kind = .semi else if (k == .left and p.accept(.anti)) kind = .anti else _ = p.accept(.outer);
             },
-            .asof, .positional => {
-                return p.unsupported(t.span, if (t.keyword == .asof) "ASOF JOIN" else "POSITIONAL JOIN");
+            .positional => {
+                _ = p.advance();
+                kind = .positional;
             },
+            .asof => return p.unsupported(t.span, "ASOF JOIN"),
             else => return if (natural) p.unexpected("JOIN") else null,
         }
         try p.expect(.join);
@@ -1554,9 +1620,9 @@ const Parser = struct {
         var right = try p.simpleTable();
         var condition: @FieldType(ast.Join, "condition") = .none;
         if (natural) {
-            if (kind == .cross) return p.fail(t.span, "a CROSS JOIN cannot be NATURAL", .{});
+            if (kind == .cross or kind == .positional) return p.fail(t.span, "a {s} JOIN cannot be NATURAL", .{if (kind == .cross) "CROSS" else "POSITIONAL"});
             condition = .natural;
-        } else if (kind != .cross) {
+        } else if (kind != .cross and kind != .positional) {
             // `a JOIN b JOIN c ON … ON …`
             while (!p.at(.on) and !p.at(.using)) right = try p.joinWith(right, right_start) orelse return p.unexpected("ON or USING");
             condition = if (p.accept(.on)) .{ .on = try p.expression() } else blk: {
@@ -1617,9 +1683,41 @@ const Parser = struct {
             result.alias = try p.readName(.free);
             if (p.peek().kind == .@"(") result.columns = try p.nameList();
         }
-        if (p.at(.tablesample)) try p.refuseKnown();
+        if (p.accept(.tablesample)) result.sample = try p.readSample();
         result.span = p.since(start);
         return result;
+    }
+
+    /// `10`, `10%`, `10 ROWS (RESERVOIR)`, `BERNOULLI (10%)`
+    fn readSample(p: *Parser) Failure!ast.Sample {
+        const start = p.i;
+        const Method = @typeInfo(@FieldType(ast.Sample, "method")).optional.child;
+        var method: ?Method = try p.sampleMethod(Method);
+        const in_parentheses = p.acceptKind(.@"(");
+        if (method != null and !in_parentheses) return p.unexpected("(");
+        const number = p.peek();
+        if (number.kind != .integer and number.kind != .decimal) return p.unexpected("a number of rows or a percentage");
+        _ = p.advance();
+        const is_percent = p.acceptKind(.@"%") or p.acceptWord("percent");
+        if (!is_percent and !p.accept(.rows)) _ = p.accept(.row);
+        if (in_parentheses) try p.expectKind(.@")") else if (p.acceptKind(.@"(")) {
+            method = try p.sampleMethod(Method) orelse return p.unexpected("BERNOULLI, SYSTEM or RESERVOIR");
+            if (p.peek().kind == .@",") return p.unsupported(p.peek().span, "a seed for a sample");
+            try p.expectKind(.@")");
+        }
+        if (p.isWord(0, "repeatable")) return p.unsupported(p.peek().span, "REPEATABLE");
+        return .{ .span = p.since(start), .count = number.text(p.source), .is_percent = is_percent, .method = method };
+    }
+
+    fn sampleMethod(p: *Parser, comptime Method: type) Failure!?Method {
+        inline for (@typeInfo(Method).@"enum".fields) |f| if (p.acceptWord(f.name)) return @enumFromInt(f.value);
+        return null;
+    }
+
+    fn acceptWord(p: *Parser, word: []const u8) bool {
+        if (!p.isWord(0, word)) return false;
+        _ = p.advance();
+        return true;
     }
 
     // Statements

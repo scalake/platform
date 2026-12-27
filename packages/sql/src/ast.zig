@@ -60,7 +60,7 @@ pub const Expr = struct {
         in_query: struct { operand: *const Expr, query: *const Query, negated: bool },
         /// `a = ANY (SELECT …)`
         quantified: struct { op: Binary, operand: *const Expr, all: bool, query: *const Query },
-        like: struct { operand: *const Expr, pattern: *const Expr, escape: ?*const Expr, kind: enum { like, ilike, similar, glob }, negated: bool },
+        like: struct { operand: *const Expr, pattern: *const Expr, escape: ?*const Expr, kind: LikeKind, negated: bool },
         case: struct { operand: ?*const Expr, branches: []const Branch, otherwise: ?*const Expr },
         cast: struct { operand: *const Expr, type: DataType, is_try: bool },
         extract: struct { field: []const u8, operand: *const Expr },
@@ -79,6 +79,7 @@ pub const Expr = struct {
         lambda: struct { parameters: []const Name, body: *const Expr },
     };
 
+    pub const LikeKind = enum { like, ilike, similar, glob };
     pub const Branch = struct { when: Expr, then: Expr };
     pub const Entry = struct { name: Name, value: Expr };
     pub const Pair = struct { key: Expr, value: Expr };
@@ -87,6 +88,8 @@ pub const Expr = struct {
         exclude: []const Name = &.{},
         replace: []const Entry = &.{},
         rename: []const Rename = &.{},
+        /// `* LIKE 'a%'`: only columns with such a name
+        like: ?struct { pattern: []const u8, kind: LikeKind, negated: bool } = null,
         pub const Rename = struct { from: Name, to: Name };
     };
 };
@@ -103,7 +106,8 @@ pub const Call = struct {
     filter: ?*const Expr = null,
     over: ?Over = null,
 
-    pub const Argument = struct { name: ?Name = null, value: Expr };
+    /// `unpack`: `*COLUMNS(…)`, which stands for several
+    pub const Argument = struct { name: ?Name = null, value: Expr, unpack: bool = false };
     pub const Over = union(enum) { name: Name, window: Window };
 };
 
@@ -141,6 +145,8 @@ pub const Query = struct {
     body: Body,
     order_by: OrderBy = .{ .items = &.{} },
     limit: ?*const Expr = null,
+    /// `LIMIT 10%`
+    is_percent: bool = false,
     offset: ?*const Expr = null,
 
     pub const With = struct { name: Name, columns: []const Name, materialized: ?bool, query: *const Query };
@@ -165,6 +171,8 @@ pub const Select = struct {
     distinct: ?[]const Expr = null,
     items: []const Item,
     from: []const Table = &.{},
+    /// Of all that FROM gives
+    sample: ?Sample = null,
     where: ?*const Expr = null,
     group_by: Grouping = .{ .items = &.{} },
     having: ?*const Expr = null,
@@ -184,6 +192,14 @@ pub const Select = struct {
     };
 };
 
+/// `10%`, `BERNOULLI (10 PERCENT)`, `100 ROWS`
+pub const Sample = struct {
+    span: Span,
+    count: []const u8,
+    is_percent: bool,
+    method: ?enum { bernoulli, system, reservoir } = null,
+};
+
 pub const Table = struct {
     span: Span,
     kind: Kind,
@@ -192,6 +208,7 @@ pub const Table = struct {
     lateral: bool = false,
     /// A function WITH ORDINALITY
     ordinality: bool = false,
+    sample: ?Sample = null,
     /// `VERSION AS OF` a snapshot id
     version: ?*const Expr = null,
 
@@ -208,7 +225,7 @@ pub const Table = struct {
 pub const Join = struct {
     left: Table,
     right: Table,
-    kind: enum { inner, left, right, full, cross, semi, anti },
+    kind: enum { inner, left, right, full, cross, semi, anti, positional },
     condition: union(enum) { none, natural, on: Expr, using: []const Name },
 };
 

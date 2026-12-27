@@ -427,6 +427,16 @@ pub fn expression(w: *Writer, e: Expr) Error!void {
                 try name(w, r.to);
             }
             if (s.rename.len > 0) try w.writeByte(')');
+            if (s.like) |l| {
+                try w.writeAll(if (l.negated) " NOT " else " ");
+                try w.writeAll(switch (l.kind) {
+                    .like => "LIKE ",
+                    .ilike => "ILIKE ",
+                    .similar => "SIMILAR TO ",
+                    .glob => "GLOB ",
+                });
+                try string(w, l.pattern);
+            }
         },
         .unary => |u| {
             try w.writeAll(@tagName(u.op));
@@ -632,6 +642,7 @@ fn call(w: *Writer, c: ast.Call) Error!void {
             try name(w, n);
             try w.writeAll(" => ");
         }
+        if (a.unpack) try w.writeByte('*');
         try expression(w, a.value);
     }
     if (c.order_by.len > 0) try orderBy(w, c.order_by, c.arguments.len > 0);
@@ -751,6 +762,7 @@ pub fn query(w: *Writer, q: *const ast.Query) Error!void {
     if (q.limit) |e| {
         try w.writeAll(" LIMIT ");
         try operand(w, e.*);
+        if (q.is_percent) try w.writeAll(" PERCENT");
     }
     if (q.offset) |e| {
         try w.writeAll(" OFFSET ");
@@ -832,6 +844,7 @@ fn select(w: *Writer, s: *const ast.Select) Error!void {
         try window(w, n.window);
     }
     try clause(w, " QUALIFY ", s.qualify);
+    if (s.sample) |x| try sample(w, " USING SAMPLE ", x);
 }
 
 fn groups(w: *Writer, items: []const ast.Select.Group) Error!void {
@@ -887,6 +900,7 @@ fn table(w: *Writer, t: ast.Table) Error!void {
                 .cross => " CROSS JOIN ",
                 .semi => " SEMI JOIN ",
                 .anti => " ANTI JOIN ",
+                .positional => " POSITIONAL JOIN ",
             });
             try table(w, j.right);
             switch (j.condition) {
@@ -912,4 +926,12 @@ fn table(w: *Writer, t: ast.Table) Error!void {
         try name(w, a);
         if (t.columns.len > 0) try names(w, t.columns);
     }
+    if (t.sample) |s| try sample(w, " TABLESAMPLE ", s);
+}
+
+fn sample(w: *Writer, before: []const u8, s: ast.Sample) Error!void {
+    try w.writeAll(before);
+    if (s.method) |m| try w.print("{t} (", .{m});
+    try w.print("{s} {s}", .{ s.count, if (s.is_percent) "PERCENT" else "ROWS" });
+    if (s.method != null) try w.writeByte(')');
 }

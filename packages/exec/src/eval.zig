@@ -168,6 +168,7 @@ pub const Evaluator = struct {
             .cast => |c| return casts.cast(ev, e, try ev.eval(c.operand.*, input), c.is_try),
             .call => |c| {
                 if (std.mem.eql(u8, c.function.name, "coalesce")) return ev.coalesce(e, c.arguments, input);
+                if (std.mem.eql(u8, c.function.name, "try")) return ev.attempt(e, c.arguments[0], input);
                 const arguments = try ev.arena.alloc(Datum, c.arguments.len);
                 for (arguments, c.arguments) |*d, a| d.* = try ev.eval(a, input);
                 return functions.call(ev, e, arguments, input.length);
@@ -287,6 +288,43 @@ pub const Evaluator = struct {
             .data = (try columnar.allocBuffer(ev.arena, 0)).ptr,
             .children = try ev.arena.dupe(Array, &columns),
         }, width, input.length);
+    }
+
+    /// TRY: where `x` fails there is null.
+    fn attempt(ev: *Evaluator, e: Expr, x: Expr, input: *Input) Error!Datum {
+        if (ev.eval(x, input)) |d| return d else |err| if (err != error.Failed) return err;
+        // While a query is planned not all can be computed
+        if (ev.ctx == null) return error.Failed;
+        ev.fault = null;
+        var ids: std.ArrayList(plan.logical.Id) = .empty;
+        try plan.logical.columnsOf(ev.arena, x, &ids);
+        if (ids.items.len == 0) return ev.nothing(e.type);
+        const picks = try ev.arena.alloc(Pick, input.length);
+        @memset(picks, .none);
+        var parts: std.ArrayList(Array) = .empty;
+        const positions = try ev.arena.alloc(u32, input.length);
+        for (positions, 0..) |*p, i| p.* = @intCast(i);
+        try ev.attemptHalves(x, input, positions, picks, &parts);
+        if (parts.items.len == 0) return ev.nothing(e.type);
+        return .{ .array = try ev.gather(e.type, parts.items, picks) };
+    }
+
+    /// Some of these rows fail. The halves are tried until it is known which.
+    fn attemptHalves(ev: *Evaluator, x: Expr, input: *Input, rows: []const u32, picks: []Pick, parts: *std.ArrayList(Array)) Error!void {
+        if (rows.len <= 1) return;
+        for ([_][]const u32{ rows[0 .. rows.len / 2], rows[rows.len / 2 ..] }) |half| {
+            var some = try input.some(ev, half);
+            if (ev.eval(x, &some)) |d| {
+                for (half, 0..) |row, i| if (!d.isNull(i)) {
+                    picks[row] = .{ .part = @intCast(parts.items.len), .row = @intCast(d.row(i)) };
+                };
+                try parts.append(ev.arena, d.array);
+            } else |err| {
+                if (err != error.Failed) return err;
+                ev.fault = null;
+                try ev.attemptHalves(x, input, half, picks, parts);
+            }
+        }
     }
 
     // Conditions

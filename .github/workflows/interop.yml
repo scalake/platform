@@ -34,7 +34,7 @@ jobs:
           - { package: exec, parts: joins-2 }
           - { package: exec, parts: order order-1 }
           - { package: exec, parts: order-2 }
-          - { package: exec, parts: selects windows lists }
+          - { package: exec, parts: selects windows lists forms }
           - { package: exec, parts: subqueries optimizer threads spill }
           - { package: files, parts: random-1 }
           - { package: files, parts: random-2 }

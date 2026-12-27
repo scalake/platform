@@ -65,7 +65,7 @@ fn shown(ev: *Evaluator, value: types.Value, t: DataType) Error![]const u8 {
     return std.fmt.allocPrint(ev.arena, "'{s}{s}'", .{ short, if (short.len < text.bytes.len) "..." else "" });
 }
 
-const columnarSkip = @import("like.zig").skip;
+const columnarSkip = types.like.skip;
 
 /// Null if this is no cast between numbers, or some value does not fit: then
 /// the slow way finds out which.

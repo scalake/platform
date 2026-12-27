@@ -561,3 +561,135 @@ select list_inner_product([1], ['a'])
 line 1, column 32: list_inner_product takes two lists of numbers, not VARCHAR[]
   select list_inner_product([1], ['a'])
                                  ^^^^^
+
+select columns('zz') from lineitem
+----
+line 1, column 16: no column has a name like this
+  select columns('zz') from lineitem
+                 ^^^^
+
+select columns(['l_orderkey', 'nope']) from lineitem
+----
+line 1, column 31: there is no column nope
+  select columns(['l_orderkey', 'nope']) from lineitem
+                                ^^^^^^
+
+select columns('l_.*key') + columns(*) from lineitem
+----
+line 1, column 29: every COLUMNS of an expression needs as many columns, here 3 and 16
+  select columns('l_.*key') + columns(*) from lineitem
+                              ^^^^^^^^^^
+
+select columns('(') from lineitem
+----
+line 1, column 16: this is no regular expression: a ( has no )
+  select columns('(') from lineitem
+                 ^^^
+
+select columns(*)
+----
+line 1, column 16: * needs a FROM
+  select columns(*)
+                 ^
+
+select columns(lambda c: true) from lineitem
+----
+line 1, column 16: COLUMNS with a LAMBDA is not supported yet. A pattern in quotes can choose names
+  select columns(lambda c: true) from lineitem
+                 ^^^^^^^^^^^^^^
+
+select columns('l_(.*)y') as 'x_\2' from lineitem
+----
+line 1, column 30: the pattern has no group 2
+  select columns('l_(.*)y') as 'x_\2' from lineitem
+                               ^^^^^^
+
+select * like 'zz' from lineitem
+----
+line 1, column 8: nothing is left of *
+  select * like 'zz' from lineitem
+         ^^^^^^^^^^^
+
+select 1 from lineitem group by columns(*)
+----
+line 1, column 33: COLUMNS cannot stand here
+  select 1 from lineitem group by columns(*)
+                                  ^^^^^^^^^^
+
+select array(select 1, 2)
+----
+line 1, column 14: ARRAY needs a query with one column, this one has 2
+  select array(select 1, 2)
+               ^^^^^^^^^^^
+
+select try((select 1))
+----
+line 1, column 13: a query cannot stand in TRY
+  select try((select 1))
+              ^^^^^^^^
+
+select (1, 2)[3]
+----
+line 1, column 15: this row has the fields 1 to 2
+  select (1, 2)[3]
+                ^
+
+select (1, 2) = (1, 2, 3)
+----
+line 1, column 8: STRUCT(INTEGER, INTEGER) = STRUCT(INTEGER, INTEGER, INTEGER) is not possible
+  select (1, 2) = (1, 2, 3)
+         ^^^^^^^^^^^^^^^^^^
+
+select (1, 'a') in ((2, 3.5), ('x'::blob, 1))
+----
+line 1, column 9: the values that are compared need one type, but BLOB and INTEGER have none in common
+  select (1, 'a') in ((2, 3.5), ('x'::blob, 1))
+          ^
+
+select try(1, 2)
+----
+line 1, column 8: TRY takes one value
+  select try(1, 2)
+         ^^^^^^^^^
+
+select 1 from lineitem limit 101%
+----
+line 1, column 30: LIMIT needs a number from 0 to 100 before %
+  select 1 from lineitem limit 101%
+                               ^^^
+
+select 1 from lineitem limit 'a' percent
+----
+line 1, column 30: LIMIT needs a number from 0 to 100 before %
+  select 1 from lineitem limit 'a' percent
+                               ^^^
+
+select 1 from lineitem tablesample 101%
+----
+line 1, column 36: a sample has at most 100 percent of the rows
+  select 1 from lineitem tablesample 101%
+                                     ^^^^
+
+select 1 from lineitem using sample bernoulli(5 rows)
+----
+line 1, column 37: bernoulli needs a percentage. RESERVOIR takes a number of rows
+  select 1 from lineitem using sample bernoulli(5 rows)
+                                      ^^^^^^^^^^^^^^^^^
+
+select 1 from lineitem using sample 1.5 rows
+----
+line 1, column 37: a sample needs a whole number of rows
+  select 1 from lineitem using sample 1.5 rows
+                                      ^^^^^^^^
+
+select random(3)
+----
+line 1, column 8: RANDOM takes nothing
+  select random(3)
+         ^^^^^^^^^
+
+select 1 from lineitem a positional join (select a.l_orderkey)
+----
+line 1, column 42: columns of the left side cannot be used here with POSITIONAL JOIN
+  select 1 from lineitem a positional join (select a.l_orderkey)
+                                           ^^^^^^^^^^^^^^^^^^^^^

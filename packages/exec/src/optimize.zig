@@ -143,8 +143,8 @@ const Optimizer = struct {
                 },
                 .call => |c| {
                     for (c.arguments) |x| if (x.kind != .constant) return e;
-                    // Their values can be large
-                    for ([_][]const u8{ "repeat", "lpad", "rpad" }) |name| if (std.mem.eql(u8, c.function.name, name)) return e;
+                    // Their values can be large, or are new for each row
+                    for ([_][]const u8{ "repeat", "lpad", "rpad", "random" }) |name| if (std.mem.eql(u8, c.function.name, name)) return e;
                 },
             }
             switch (e.type) {

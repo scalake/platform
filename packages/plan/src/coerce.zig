@@ -123,7 +123,7 @@ pub fn write(w: *std.Io.Writer, t: DataType) std.Io.Writer.Error!void {
             try w.writeAll("STRUCT(");
             for (fields, 0..) |f, i| {
                 if (i > 0) try w.writeAll(", ");
-                try w.print("{s} ", .{f.name});
+                if (f.name.len > 0) try w.print("{s} ", .{f.name});
                 try write(w, f.type);
             }
             return w.writeByte(')');
