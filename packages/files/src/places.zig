@@ -32,9 +32,19 @@ pub const Places = struct {
     environ: *const std.process.Environ.Map,
     arena: std.heap.ArenaAllocator,
     folders: std.StringHashMapUnmanaged(*Folder) = .empty,
-    buckets: std.StringHashMapUnmanaged(*storage.S3) = .empty,
+    buckets: std.StringHashMapUnmanaged(*Bucket) = .empty,
+    /// For what is not on this computer. It must outlive the places.
+    cache: ?*storage.Cache = null,
 
     const Folder = struct { dir: Io.Dir, local: storage.Local };
+    const Bucket = struct {
+        s3: storage.S3,
+        cached: ?storage.Cached,
+
+        fn store(b: *Bucket) storage.Storage {
+            return if (b.cached) |*c| c.storage() else b.s3.storage();
+        }
+    };
 
     pub fn init(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map) Places {
         return .{ .gpa = gpa, .io = io, .environ = environ, .arena = .init(gpa) };
@@ -47,7 +57,7 @@ pub const Places = struct {
             folder.*.dir.close(p.io);
         }
         var buckets = p.buckets.valueIterator();
-        while (buckets.next()) |bucket| bucket.*.deinit();
+        while (buckets.next()) |bucket| bucket.*.s3.deinit();
         p.arena.deinit();
     }
 
@@ -63,7 +73,7 @@ pub const Places = struct {
             var prefix = rest[slash + 1 ..];
             if (std.mem.endsWith(u8, prefix, "/")) prefix = prefix[0 .. prefix.len - 1];
             if (prefix.len == 0) return error.InvalidPath;
-            return .{ .store = bucket.storage(), .base = path[0 .. end + 3 + slash + 1], .pattern = prefix };
+            return .{ .store = bucket.store(), .base = path[0 .. end + 3 + slash + 1], .pattern = prefix };
         }
         var folder_path = path;
         if (std.mem.endsWith(u8, folder_path, "/")) folder_path = folder_path[0 .. folder_path.len - 1];
@@ -81,7 +91,7 @@ pub const Places = struct {
             const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return error.InvalidPath;
             if (slash == 0 or slash + 1 == rest.len) return error.InvalidPath;
             const bucket = try p.bucketNamed(rest[0..slash]);
-            return .{ .store = bucket.storage(), .base = path[0 .. end + 3 + slash + 1], .pattern = rest[slash + 1 ..] };
+            return .{ .store = bucket.store(), .base = path[0 .. end + 3 + slash + 1], .pattern = rest[slash + 1 ..] };
         }
         // The folder down to the first name with a pattern in it
         const plain = storage.glob.prefix(path);
@@ -112,21 +122,26 @@ pub const Places = struct {
         return folder;
     }
 
-    fn bucketNamed(p: *Places, name: []const u8) Error!*storage.S3 {
+    fn bucketNamed(p: *Places, name: []const u8) Error!*Bucket {
         if (p.buckets.get(name)) |found| return found;
         const arena = p.arena.allocator();
         const own = try arena.dupe(u8, name);
-        const bucket = try arena.create(storage.S3);
-        bucket.* = storage.S3.init(p.gpa, p.io, .{
+        const bucket = try arena.create(Bucket);
+        const region = p.environ.get("AWS_REGION") orelse p.environ.get("AWS_DEFAULT_REGION") orelse "us-east-1";
+        const endpoint = p.environ.get("AWS_ENDPOINT_URL_S3") orelse p.environ.get("AWS_ENDPOINT_URL");
+        // Buckets of the same name can be in another cloud
+        const full = try std.fmt.allocPrint(arena, "s3 {s} {s} {s}", .{ endpoint orelse "", region, own });
+        bucket.* = .{ .cached = null, .s3 = storage.S3.init(p.gpa, p.io, .{
             .bucket = own,
-            .region = p.environ.get("AWS_REGION") orelse p.environ.get("AWS_DEFAULT_REGION") orelse "us-east-1",
-            .endpoint = p.environ.get("AWS_ENDPOINT_URL_S3") orelse p.environ.get("AWS_ENDPOINT_URL"),
+            .region = region,
+            .endpoint = endpoint,
             .credentials = .{ .chain = p.environ },
         }) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.InvalidOptions => error.InvalidPath,
-        };
-        errdefer bucket.deinit();
+        } };
+        errdefer bucket.s3.deinit();
+        if (p.cache) |cache| bucket.cached = .{ .cache = cache, .inner = bucket.s3.storage(), .name = full };
         try p.buckets.put(arena, own, bucket);
         return bucket;
     }

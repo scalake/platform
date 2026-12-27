@@ -85,6 +85,7 @@ pub const Object = struct {
     pub const VTable = struct {
         read: *const fn (*anyopaque, []const Range) Error!void,
         close: *const fn (*anyopaque) void,
+        cached: ?*const fn (*anyopaque) u64 = null,
     };
 
     /// Reads all ranges, several at a time, and returns when no buffer is in use
@@ -96,6 +97,11 @@ pub const Object = struct {
             if (end > self.size) return error.RangeOutOfBounds;
         }
         return self.vtable.read(self.context, ranges);
+    }
+
+    /// Bytes of all reads until now that a cache had
+    pub fn cached(self: Object) u64 {
+        return if (self.vtable.cached) |of| of(self.context) else 0;
     }
 
     pub fn close(self: Object) void {

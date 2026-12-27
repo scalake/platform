@@ -70,7 +70,8 @@ def main():
 
         def run(query, *options):
             Handler.sent.clear()
-            p = subprocess.run([EXE, "sql", *options, query], capture_output=True, text=True, env=environ)
+            # A cache would hide a part of what is asked for
+            p = subprocess.run([EXE, "sql", "--cache-memory", "0", *options, query], capture_output=True, text=True, env=environ)
             assert p.returncode == 0, (query, p.stderr)
             return p.stdout, Handler.sent["big.parquet"]
 

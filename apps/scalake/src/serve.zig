@@ -4,7 +4,9 @@ const std = @import("std");
 const authdog = @import("authdog");
 const config_file = @import("config.zig");
 const identity_mod = @import("identity.zig");
+const storage = @import("storage");
 const Files = @import("files").Files;
+const Settings = @import("caching.zig").Settings;
 const Session = @import("session.zig").Session;
 const Exit = @import("cli.zig").Exit;
 const Engine = @import("scaup.zig").Choice;
@@ -30,6 +32,9 @@ pub const usage =
     \\  --port PORT      Port to listen on. Otherwise 8080
     \\  --config FILE    Read bind, data directory, memory and storage keys
     \\  -h, --help       Print this text
+    \\
+    \\What is read from S3 stays in memory, as SCALAKE_CACHE_MEMORY says, and in
+    \\the folder SCALAKE_CACHE_DIR up to SCALAKE_CACHE_SIZE. See scalake sql --help
     \\
     \\Without Authdog only pages from this computer may ask. SCALAKE_ORIGINS names
     \\others, with commas, such as https://console.example.com
@@ -119,6 +124,19 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
     if (init.environ_map.get("SCALAKE_ENGINE")) |value| if (value.len > 0 and std.meta.stringToEnum(Engine, value) == null) {
         return refuse(stderr, "SCALAKE_ENGINE can be scalake, auto or scaupdb");
     };
+    var keep: Settings = .{};
+    if (keep.read(init.environ_map)) |name| {
+        try stderr.print("scalake serve: {s} is not a size such as 16GB, or 0\n", .{name});
+        return .usage;
+    }
+    var memory_limit: ?u64 = null;
+    if (init.environ_map.get("SCALAKE_MEMORY_LIMIT")) |value| if (value.len > 0) {
+        memory_limit = sizeOf(value) orelse return refuse(stderr, "SCALAKE_MEMORY_LIMIT is not a size such as 16GB");
+    };
+    var cache = keep.open(init.gpa, init.io, memory_limit) catch {
+        return refuse(stderr, "the cache cannot use the folder SCALAKE_CACHE_DIR");
+    };
+    defer cache.deinit();
     const identity = identity_mod.load(init.gpa, init.io, init.environ_map) catch {
         try stderr.writeAll("scalake serve: cannot keep the local identity\n");
         return .failure;
@@ -137,11 +155,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
     while (true) {
         const stream = listener.accept(init.io) catch return .failure;
         defer stream.close(init.io);
-        handle(init, stream, identity, if (authdog_client) |*client| client else null, isLocal(bind)) catch {};
+        handle(init, &cache, memory_limit, stream, identity, if (authdog_client) |*client| client else null, isLocal(bind)) catch {};
     }
 }
 
-fn handle(init: std.process.Init, stream: Io.net.Stream, identity: identity_mod.Identity, authdog_client: ?*authdog.AuthdogClient, is_local: bool) !void {
+fn handle(init: std.process.Init, cache: *storage.Cache, memory_limit: ?u64, stream: Io.net.Stream, identity: identity_mod.Identity, authdog_client: ?*authdog.AuthdogClient, is_local: bool) !void {
     var in_buffer: [16 << 10]u8 = undefined;
     var out_buffer: [16 << 10]u8 = undefined;
     var reader = stream.reader(init.io, &in_buffer);
@@ -278,7 +296,8 @@ fn handle(init: std.process.Init, stream: Io.net.Stream, identity: identity_mod.
                 .max_rows = 0,
                 .threads = 1,
                 .engine = engine,
-                .memory_limit = if (init.environ_map.get("SCALAKE_MEMORY_LIMIT")) |value| sizeOf(value) else null,
+                .cache = cache,
+                .memory_limit = memory_limit,
             };
             const outcome = try session.run(sql);
             if (outcome != .done) {
@@ -458,7 +477,9 @@ fn refuse(stderr: *Writer, message: []const u8) Writer.Error!Exit {
     return .usage;
 }
 
+/// As in the shell, or with one letter as in 16G, or a number of bytes
 fn sizeOf(text: []const u8) ?u64 {
+    if (@import("shell.zig").sizeOf(text)) |bytes| return bytes;
     if (text.len == 0) return null;
     const unit = text[text.len - 1];
     const digits = if (std.ascii.isDigit(unit)) text else text[0 .. text.len - 1];
@@ -469,5 +490,12 @@ fn sizeOf(text: []const u8) ?u64 {
         'G' => 1 << 30,
         else => if (std.ascii.isDigit(unit)) 1 else return null,
     };
-    return n * scale;
+    return std.math.mul(u64, n, scale) catch null;
+}
+
+test sizeOf {
+    for ([_]struct { []const u8, ?u64 }{
+        .{ "16GB", 16_000_000_000 }, .{ "2GiB", 2 << 30 }, .{ "16G", 16 << 30 }, .{ "1000", 1000 },
+        .{ "", null },               .{ "x", null },       .{ "GB", null },      .{ "99999999999999G", null },
+    }) |case| try std.testing.expectEqual(case[1], sizeOf(case[0]));
 }

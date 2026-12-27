@@ -42,6 +42,7 @@ These parts work today:
 - Take columns from folders such as `year=2024/month=5`, and open only the files that a query needs. `EXPLAIN ANALYZE` shows what was read.
 - Read a folder of Markdown files as a table, with their front matter as columns.
 - Keep files on a local disk or in S3 storage, tested with MinIO.
+- Keep what was read from S3 in memory, and with `--cache-dir` on disk, so that a second query fetches no data again. An object that changed is always read again.
 - Parse SQL, and point at the mistakes in it.
 - Plan a query: find its tables and columns, and the type of every result.
 - Calculate expressions on columns, with more than 100 SQL functions and operators, and regular expressions as in RE2.

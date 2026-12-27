@@ -7,6 +7,7 @@ const keys = @import("keys.zig");
 const output = @import("output.zig");
 const terminal = @import("terminal.zig");
 const width = @import("width.zig");
+const Settings = @import("caching.zig").Settings;
 const Exit = @import("cli.zig").Exit;
 const History = @import("history.zig").History;
 const Session = @import("session.zig").Session;
@@ -34,6 +35,12 @@ pub const usage =
     \\                       TMPDIR or /var/tmp
     \\  --spill-quota SIZE   What a query may have there at a time. Otherwise
     \\                       SCALAKE_SPILL_QUOTA, or no limit
+    \\  --cache-memory SIZE  What to keep in memory of objects on S3, beside the memory
+    \\                       limit, or 0. Otherwise SCALAKE_CACHE_MEMORY, or 256MiB and
+    \\                       at most an eighth of the limit
+    \\  --cache-dir DIR      Also keep them in this folder, for later runs. Otherwise
+    \\                       SCALAKE_CACHE_DIR, or nowhere
+    \\  --cache-size SIZE    What to keep there. Otherwise SCALAKE_CACHE_SIZE, or 10GiB
     \\  -h, --help           Print this text
     \\
     \\Exit codes: 0 done, 1 the query failed, 2 wrong arguments, 130 cancelled
@@ -92,11 +99,16 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
     for ([_][]const u8{ "TMPDIR", "SCALAKE_SPILL_DIR" }) |name| if (init.environ_map.get(name)) |value| if (value.len > 0) {
         s.spill_dir = value;
     };
+    var keep: Settings = .{};
+    if (keep.read(init.environ_map)) |name| {
+        try stderr.print("scalake sql: {s} is not a size such as 16GB, or 0\n", .{name});
+        return .usage;
+    }
     var query: ?[]const u8 = null;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        const option = std.meta.stringToEnum(enum { @"-h", @"--help", @"-o", @"--output", @"--format", @"--rows", @"--threads", @"--engine", @"--memory-limit", @"--spill-dir", @"--spill-quota" }, arg) orelse {
+        const option = std.meta.stringToEnum(enum { @"-h", @"--help", @"-o", @"--output", @"--format", @"--rows", @"--threads", @"--engine", @"--memory-limit", @"--spill-dir", @"--spill-quota", @"--cache-memory", @"--cache-dir", @"--cache-size" }, arg) orelse {
             if (arg.len > 1 and arg[0] == '-' and arg[1] != '-') return refuse(stderr, "unknown option", arg);
             if (std.mem.startsWith(u8, arg, "--") and std.mem.indexOfAny(u8, arg, " \n") == null) return refuse(stderr, "unknown option", arg);
             if (query != null) return refuse(stderr, "a second query, or one without quotes around it:", arg);
@@ -121,10 +133,16 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
             .@"--memory-limit" => s.memory_limit = sizeOf(value) orelse return refuse(stderr, no_size, value),
             .@"--spill-quota" => s.spill_quota = sizeOf(value) orelse return refuse(stderr, no_size, value),
             .@"--spill-dir" => s.spill_dir = if (value.len > 0) value else return refuse(stderr, "not a folder:", value),
+            .@"--cache-memory" => keep.memory = Settings.parse(value) orelse return refuse(stderr, no_size, value),
+            .@"--cache-size" => keep.disk = Settings.parse(value) orelse return refuse(stderr, no_size, value),
+            .@"--cache-dir" => keep.dir = if (value.len > 0) value else return refuse(stderr, "not a folder:", value),
             .@"--rows" => s.max_rows = std.fmt.parseInt(usize, value, 10) catch return refuse(stderr, "not a number:", value),
             else => unreachable,
         }
     }
+    var cache = keep.open(init.gpa, init.io, s.memory_limit) catch return refuse(stderr, "the cache cannot use this folder:", keep.dir orelse "");
+    defer cache.deinit();
+    s.cache = &cache;
     terminal.catchSignals();
     if (query == null and s.out_is_terminal and Io.File.stdin().isTty(init.io) catch false) {
         s.interactive = true;
@@ -166,7 +184,7 @@ fn threadsOf(word: []const u8) ?usize {
 const no_size = "not a size such as 16GB:";
 
 /// Bytes. A number without a unit is none, as it may be meant as anything.
-fn sizeOf(word: []const u8) ?u64 {
+pub fn sizeOf(word: []const u8) ?u64 {
     const units = [_]struct { []const u8, f64 }{
         .{ "KiB", 1 << 10 }, .{ "MiB", 1 << 20 }, .{ "GiB", 1 << 30 }, .{ "TiB", 1 << 40 },
         .{ "KB", 1e3 },      .{ "MB", 1e6 },      .{ "GB", 1e9 },      .{ "TB", 1e12 },

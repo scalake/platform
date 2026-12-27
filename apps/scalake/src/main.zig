@@ -42,5 +42,6 @@ test {
     _ = @import("serve.zig");
     _ = @import("config.zig");
     _ = @import("identity.zig");
+    _ = @import("caching.zig");
     _ = @import("shell.zig");
 }

@@ -6,6 +6,7 @@ const plan = @import("plan");
 const sql = @import("sql");
 const columnar = @import("columnar");
 const types = @import("types");
+const storage = @import("storage");
 const Files = @import("files").Files;
 const dml = @import("dml.zig");
 const output = @import("output.zig");
@@ -40,6 +41,8 @@ pub const Session = struct {
     /// Where rows go that do not fit, and how many bytes at a time
     spill_dir: []const u8 = "/var/tmp",
     spill_quota: ?u64 = null,
+    /// Of objects on S3
+    cache: ?*storage.Cache = null,
 
     /// Runs all statements up to the first that fails.
     pub fn run(s: *Session, source: []const u8) Writer.Error!Outcome {
@@ -111,6 +114,7 @@ pub const Session = struct {
         }
         var files: Files = .init(s.gpa, s.io, s.environ);
         defer files.deinit();
+        files.places.cache = s.cache;
         const bound = plan.bind(arena, files.catalog(), inner.kind.query, .{}) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             // Not from files, which say why
@@ -201,6 +205,7 @@ pub const Session = struct {
     fn writeTable(s: *Session, arena: Allocator, statement: sql.ast.Statement, ctx: *exec.Context) RunError!void {
         var files: Files = .init(s.gpa, s.io, s.environ);
         defer files.deinit();
+        files.places.cache = s.cache;
         const now_ms: i64 = @intCast(@divFloor(Io.Timestamp.now(s.io, .real).toNanoseconds(), 1_000_000));
         switch (statement.kind) {
             .create_table => |create| {

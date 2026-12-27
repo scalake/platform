@@ -27,7 +27,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "core", .module = core.module("core") }},
         }),
     });
-    for ([_][]const u8{ "types", "columnar", "parquet", "textfile", "sql", "plan", "exec", "files", "authdog" }) |name| {
+    for ([_][]const u8{ "types", "columnar", "parquet", "textfile", "sql", "plan", "exec", "storage", "files", "authdog" }) |name| {
         exe.root_module.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
     }
     exe.root_module.addImport("scaupdb", b.dependency("scaupdb", .{ .target = target, .optimize = optimize }).module("scaupdb"));

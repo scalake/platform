@@ -12,6 +12,7 @@
         .sql = .{ .path = "../../packages/sql" },
         .plan = .{ .path = "../../packages/plan" },
         .exec = .{ .path = "../../packages/exec" },
+        .storage = .{ .path = "../../packages/storage" },
         .files = .{ .path = "../../packages/files" },
         .authdog = .{ .path = "../../packages/authdog" },
         .scaupdb = .{

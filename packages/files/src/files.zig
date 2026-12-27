@@ -776,11 +776,15 @@ fn openCounted(gpa: Allocator, file: File, counts: ?*Counts) !storage.Object {
         gpa: Allocator,
         object: storage.Object,
         counts: *Counts,
+        /// Bytes of the cache that were counted
+        cached: std.atomic.Value(u64) = .init(0),
 
         fn read(context: *anyopaque, ranges: []const storage.Range) storage.Error!void {
             const self: *@This() = @ptrCast(@alignCast(context));
             for (ranges) |r| self.counts.add(.fetched, r.buffer.len);
-            return self.object.read(ranges);
+            try self.object.read(ranges);
+            const now = self.object.cached();
+            self.counts.add(.cached, now -| self.cached.fetchMax(now, .monotonic));
         }
         fn close(context: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(context));

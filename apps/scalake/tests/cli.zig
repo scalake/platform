@@ -93,6 +93,12 @@ test "a query over its memory limit goes on on disk" {
     try expectRun(&.{ "sql", "--spill-dir", exe, query }, .{ .code = 0, .stdout = "n\n300000\n" });
 }
 
+test "the cache can be set" {
+    try expectRun(&.{ "sql", "--cache-memory", "0", "--cache-size", "1GB", "select 1 as x" }, .{ .code = 0, .stdout = "1" });
+    try expectRun(&.{ "sql", "--cache-memory", "much", "select 1" }, .{ .code = 2, .stderr = "not a size" });
+    try expectRun(&.{ "sql", "--cache-dir", "/dev/null/x", "select 1" }, .{ .code = 2, .stderr = "cannot use this folder: '/dev/null/x'" });
+}
+
 test "explain analyze runs the query and counts" {
     try expectRun(&.{ "sql", "explain analyze select * from range(5) where range > 2" }, .{ .code = 0, .stdout = "2 rows in " });
     try expectRun(&.{ "sql", "explain analyze select * from range(5) where range > 2" }, .{ .code = 0, .stdout = "gave 5 rows" });

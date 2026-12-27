@@ -32,6 +32,8 @@ fn counted(w: *Writer, c: *const logical.Counts, depth: usize) Error!void {
     const skipped = c.files_skipped.load(.monotonic);
     if (skipped > 0) try w.print(", skipped {d} of {d} files", .{ skipped, files + skipped });
     if (files > 0) try w.print(", opened {d} file{s}, read {d} of {d} bytes", .{ files, if (files == 1) "" else "s", c.fetched.load(.monotonic), c.size.load(.monotonic) });
+    const cached = c.cached.load(.monotonic);
+    if (cached > 0) try w.print(", {d} of them from the cache", .{cached});
     const groups = c.groups.load(.monotonic);
     if (groups > 0) try w.print(", skipped {d} of {d} row groups", .{ c.groups_skipped.load(.monotonic) + c.groups_filtered.load(.monotonic), groups });
     const rows = c.rows_skipped.load(.monotonic);

@@ -119,6 +119,8 @@ pub const Counts = struct {
     /// Asked of the files, with footers and indexes. S3 may send more, as one
     /// request also takes what is between two pieces that are close.
     fetched: Counter = .init(0),
+    /// Those of them that a cache had
+    cached: Counter = .init(0),
     /// Row groups that it came to
     groups: Counter = .init(0),
     groups_skipped: Counter = .init(0),
