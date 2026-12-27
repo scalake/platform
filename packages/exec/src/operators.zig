@@ -211,11 +211,13 @@ pub const Source = struct {
         /// `positions`, in that order.
         check: ?prune.Check = null,
         counts: ?*Counts = null,
+        /// See `Node.Scan`
+        only_ends: bool = false,
     };
 
     fn request(ctx: *const Context, arena: Allocator, s: Node.Scan) Error!Request {
         Counts.add(countsOf(ctx, s), .runs, 1);
-        return .{ .positions = s.positions, .check = try prune.checkOf(arena, s.columns, s.conditions), .counts = countsOf(ctx, s) };
+        return .{ .positions = s.positions, .check = try prune.checkOf(arena, s.columns, s.conditions), .counts = countsOf(ctx, s), .only_ends = s.only_ends };
     }
 
     fn countsOf(ctx: *const Context, s: Node.Scan) ?*Counts {

@@ -99,6 +99,8 @@ pub const File = struct {
         /// None is smaller than the first or larger than the second. NaN is the
         /// largest number, and the second one unless there is none for sure.
         bounds: ?[2]types.Value = null,
+        /// Both bounds are values of the column for sure, not only near them
+        exact: bool = false,
     };
 
     /// Lists and structs have none.
@@ -136,6 +138,15 @@ pub const File = struct {
         if (wrong) return out;
         if (low == .float and s.nan_count != @as(?i64, 0)) high = .{ .float = std.math.nan(f64) };
         out.bounds = .{ low, high };
+        out.exact = switch (leaf.type) {
+            // NaN, and zeros with a sign
+            .float32, .float64 => false,
+            // Often cut, and old writers do not say so
+            .string, .binary => s.is_min_value_exact == true and s.is_max_value_exact == true,
+            // Nanoseconds are rounded
+            .time, .timestamp, .timestamp_tz => leaf.unit != .nanos and s.is_min_value_exact != false and s.is_max_value_exact != false,
+            else => s.is_min_value_exact != false and s.is_max_value_exact != false,
+        };
         return out;
     }
 

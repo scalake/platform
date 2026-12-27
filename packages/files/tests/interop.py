@@ -582,6 +582,24 @@ def pruning(seed):
             else:
                 # Its own limit is 2,048 rows
                 db.sql(f"copy t to '{path}' (format parquet, row_group_size {size})")
+            for _ in range(30):
+                # From the footer where it knows them
+                names = [n for n in table.column_names if n not in ("l", "st")]
+                calls = [f"{rnd.choice(['min', 'max'])}({rnd.choice(names)})" for _ in range(rnd.randint(1, 4))]
+                some = rnd.random()
+                calls += ["count(*)"] if some < 0.1 else []
+                calls = [f"{call} as c{i}" for i, call in enumerate(calls)]
+                tail = " where id > 50" if 0.1 < some < 0.2 else ""
+                query, found = f"select {', '.join(calls)} from read_parquet('{path}'){tail}", []
+                expected = db.sql(f"select {', '.join(calls)} from t{tail}").fetchall()
+                for on in (True, False):
+                    ours.optimize(on)
+                    found.append(ours.rows(query, rnd.choice([1, 13, 8192])))
+                    if on:
+                        counts["MIN and MAX without reading"] += ours.pruned()[4] == 0
+                assert repr(found[0]) == repr(found[1]), f"seed {seed}: {query}: {found[0]}, but {found[1]} from the rows"
+                assert repr(found[0]) == repr(expected), f"seed {seed}: {query}: {found[0]}, but DuckDB has {expected[0]}"
+                counts["MIN and MAX the same"] += 1
             for _ in range(100):
                 condition = pruning_condition(rnd, table)
                 columns = ", ".join(["id", *rnd.sample(["l", "st", "s", "i64", "day", "b", "d30"], rnd.randint(0, 4))])
@@ -629,8 +647,12 @@ def planted_bound():
         assert ours.rows(query) == [(value,)]
         path.write_bytes(data[:cut] + data[cut:].replace(value.to_bytes(8, "little"), (5).to_bytes(8, "little")))
         assert ours.rows(query) == [], "the wrong bound was not used"
+        largest = f"select max(x) from '{path}'"
+        assert ours.rows(largest) == [(5,)], "MAX did not use the footer"
+        assert ours.rows(f"select max(x), count(*) from '{path}'") == [(value, 3)]
         ours.optimize(False)
         assert ours.rows(query) == [(value,)]
+        assert ours.rows(largest) == [(value,)]
 
 
 def prune_part(half):

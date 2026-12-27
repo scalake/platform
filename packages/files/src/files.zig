@@ -661,6 +661,29 @@ const Filler = struct {
     }
 };
 
+/// Two rows for a row group: the smallest and the largest value of each column, as
+/// the footer has them.
+const Ends = struct {
+    arena: std.heap.ArenaAllocator,
+
+    /// Valid until the next call. Null if the footer does not know them all.
+    fn of(self: *Ends, file: *const parquet.File, columns: []const usize, group: usize, max_rows: usize) Allocator.Error!?[]const Array {
+        if (max_rows < 2) return null;
+        _ = self.arena.reset(.retain_capacity);
+        const arena = self.arena.allocator();
+        const out = try arena.alloc(Array, columns.len);
+        for (out, columns) |*column, c| {
+            const facts = file.facts(group, c);
+            const node = file.columns[c].node catch return null;
+            const ends: [2]Value = if (facts.nulls == facts.rows) .{ .null, .null } else if (facts.exact) facts.bounds.? else return null;
+            var both: columnar.ValueBuilder = try .init(arena, node.type);
+            for (ends) |end| both.append(end) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+            column.* = try both.finish();
+        }
+        return out;
+    }
+};
+
 /// Reads the files of a table one after the other.
 const TableReader = struct {
     gpa: Allocator,
@@ -686,11 +709,21 @@ const TableReader = struct {
     /// What is left of `check` for the file that is read
     own_check: ?exec.prune.Check = null,
     check_arena: std.heap.ArenaAllocator,
+    /// If only those are wanted
+    ends: ?Ends,
 
     fn next(self: *TableReader, ctx: *exec.Context, max_rows: usize) exec.Error!?exec.Reader.Rows {
         self.release();
         while (true) {
             if (self.current == .none and !try self.openNext(ctx)) return null;
+            if (self.ends) |*ends| if (self.current == .parquet and self.current.parquet.reader == null) {
+                const p = &self.current.parquet;
+                if (p.group < p.file.row_groups.len) if (try ends.of(&p.file, p.columns, p.group, max_rows)) |two| {
+                    _ = nextGroup(self.counts, &p.file, p.columns, null, p.group);
+                    p.group += 1;
+                    return .{ .columns = try self.filler.fill(self.table, self.shape, self.positions, self.index - 1, two, 2), .length = 2 };
+                };
+            };
             const found = self.read(max_rows) catch |err| return self.failed(ctx, err);
             const batch = found orelse {
                 self.closeFile();
@@ -830,6 +863,7 @@ const TableReader = struct {
         self.shape.deinit(self.gpa);
         self.filler.arena.deinit();
         self.check_arena.deinit();
+        if (self.ends) |*ends| ends.arena.deinit();
         self.gpa.free(self.columns);
         self.gpa.destroy(self);
     }
@@ -1084,6 +1118,7 @@ const Pieces = struct {
     positions: []const usize,
     check: ?exec.prune.Check,
     counts: ?*Counts,
+    only_ends: bool,
     shape: Shape,
     mutex: std.Io.Mutex = .init,
     /// The next row group, and its file
@@ -1122,7 +1157,7 @@ const Pieces = struct {
             shape.deinit(gpa);
             return err;
         };
-        self.* = .{ .gpa = gpa, .table = t, .positions = request.positions, .check = request.check, .counts = request.counts, .shape = shape };
+        self.* = .{ .gpa = gpa, .table = t, .positions = request.positions, .check = request.check, .counts = request.counts, .only_ends = request.only_ends, .shape = shape };
         errdefer close(self);
         // Only the number of files is known of more than one
         var orders: u64 = @as(u64, t.list.len) << 32;
@@ -1184,7 +1219,7 @@ const Pieces = struct {
     fn reader(context: *anyopaque, ctx: *exec.Context) exec.Error!exec.Reader {
         const self: *Pieces = @ptrCast(@alignCast(context));
         const r = try ctx.allocator().create(PieceReader);
-        r.* = .{ .gpa = ctx.allocator(), .pieces = self, .filler = .{ .arena = .init(ctx.allocator()) } };
+        r.* = .{ .gpa = ctx.allocator(), .pieces = self, .filler = .{ .arena = .init(ctx.allocator()) }, .ends = .{ .arena = .init(ctx.allocator()) } };
         return .{ .context = r, .vtable = &.{ .next = PieceReader.next, .close = PieceReader.close } };
     }
 
@@ -1203,6 +1238,7 @@ const PieceReader = struct {
     rows: ?parquet.RowGroup = null,
     batch: ?*columnar.Batch = null,
     filler: Filler,
+    ends: Ends,
 
     fn next(context: *anyopaque, ctx: *exec.Context, max_rows: usize) exec.Error!?exec.Reader.Rows {
         const self: *PieceReader = @ptrCast(@alignCast(context));
@@ -1216,6 +1252,12 @@ const PieceReader = struct {
             ctx.order = order;
             if (self.rows == null) {
                 try ctx.check();
+                if (self.pieces.only_ends) if (try self.ends.of(&p.opened.file, p.opened.columns, p.group, max_rows)) |two| {
+                    const columns = try self.filler.fill(self.pieces.table, self.pieces.shape, self.pieces.positions, p.index, two, 2);
+                    // Its memory is not that of the file
+                    self.done();
+                    return .{ .columns = columns, .length = 2, .order = order };
+                };
                 self.rows = openGroup(self.pieces.counts, self.gpa, &p.opened.file, p.opened.columns, p.opened.check, p.group, &p.opened.late) catch |err| return unreadable(ctx, file, null, err);
                 if (self.rows == null) {
                     self.done();
@@ -1243,6 +1285,7 @@ const PieceReader = struct {
         if (self.batch) |batch| batch.release();
         self.done();
         self.filler.arena.deinit();
+        self.ends.arena.deinit();
         self.gpa.destroy(self);
     }
 };
@@ -1275,6 +1318,6 @@ fn open(context: *const anyopaque, ctx: *exec.Context, request: exec.Source.Requ
     errdefer gpa.destroy(self);
     const shape: Shape = try .init(gpa, t, request.positions);
     errdefer shape.deinit(gpa);
-    self.* = .{ .gpa = gpa, .table = t, .positions = request.positions, .check = request.check, .counts = request.counts, .columns = try gpa.alloc(Array, shape.positions.len), .shape = shape, .filler = .{ .arena = .init(gpa) }, .check_arena = .init(gpa) };
+    self.* = .{ .gpa = gpa, .table = t, .positions = request.positions, .check = request.check, .counts = request.counts, .columns = try gpa.alloc(Array, shape.positions.len), .shape = shape, .filler = .{ .arena = .init(gpa) }, .check_arena = .init(gpa), .ends = if (request.only_ends) .{ .arena = .init(gpa) } else null };
     return .{ .context = self, .vtable = &.{ .next = TableReader.nextRows, .close = TableReader.close } };
 }

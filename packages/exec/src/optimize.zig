@@ -727,7 +727,13 @@ const Optimizer = struct {
                         if (std.mem.indexOfScalar(usize, set, i) == null) break;
                     } else if (a.sets.len > 0) try keys.append(o.arena, key);
                 }
-                a.input = try o.sieved(a.input, try o.renamed(given, keys.items));
+                const input = try o.sieved(a.input, try o.renamed(given, keys.items));
+                a.input = input;
+                if (input.* == .scan and asksForEnds(a.*)) {
+                    var scan = input.scan;
+                    scan.only_ends = scan.conditions.len == 0 and scan.sieves.len == 0;
+                    a.input = try o.node(.{ .scan = scan });
+                }
             },
             .with => |*w| {
                 w.plan = try o.sieved(w.plan, &.{});
@@ -782,6 +788,15 @@ const Optimizer = struct {
     fn asked(given: []const Node.Sieve) []const Node.Sieve {
         for (given) |s| sieveOf(s).is_asked = true;
         return given;
+    }
+
+    /// Whether it is MIN and MAX of columns, over all rows
+    fn asksForEnds(a: @FieldType(Node, "aggregate")) bool {
+        if (a.keys.len > 0 or a.sets.len != 1 or a.calls.len == 0) return false;
+        return for (a.calls) |c| {
+            if (!std.mem.eql(u8, c.function.name, "min") and !std.mem.eql(u8, c.function.name, "max")) break false;
+            if (c.filter != null or c.arguments.len != 1 or c.arguments[0].kind != .column) break false;
+        } else true;
     }
 
     fn sievedFromHere(o: *Optimizer, n: *const Node) Error!*const Node {

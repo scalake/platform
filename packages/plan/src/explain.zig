@@ -76,6 +76,10 @@ fn node(w: *Writer, n: *const Node, depth: usize) Error!void {
             try columns(w, s.columns);
             try w.writeAll("]\n");
             try sieved(w, s.sieves, depth);
+            if (s.only_ends) {
+                try w.splatByteAll(' ', depth * 2 + 2);
+                try w.writeAll("only the smallest and largest values\n");
+            }
             if (s.counts) |c| try counted(w, c, depth);
         },
         .values => |v| {

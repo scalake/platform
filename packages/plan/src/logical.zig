@@ -221,6 +221,9 @@ pub const Node = union(enum) {
         /// them, so the source may give others too.
         conditions: []const Expr = &.{},
         sieves: []const Sieve = &.{},
+        /// Only the smallest and the largest value of each column are of use. The
+        /// source may leave out all other rows, or put values of several into one.
+        only_ends: bool = false,
         /// For EXPLAIN ANALYZE
         counts: ?*Counts = null,
     };
