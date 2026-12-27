@@ -115,7 +115,7 @@ pub fn needsOriginal(t: DataType) bool {
     };
 }
 
-fn fixedSize(t: DataType) ?usize {
+pub fn fixedSize(t: DataType) ?usize {
     return switch (Layout.of(t)) {
         .bits => 1,
         .fixed => columnar.array.slotSize(t),

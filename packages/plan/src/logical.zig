@@ -144,7 +144,7 @@ pub const Node = union(enum) {
     one,
     scan: Scan,
     values: struct { columns: []const Column, rows: []const []const Expr },
-    filter: struct { input: *const Node, predicate: Expr },
+    filter: struct { input: *const Node, predicate: Expr, sieves: []const Sieve = &.{} },
     project: struct { input: *const Node, items: []const Named },
     aggregate: struct {
         input: *const Node,
@@ -161,6 +161,8 @@ pub const Node = union(enum) {
         condition: ?Expr,
         /// The columns of both sides that are read above. Null for all.
         needed: ?[]const Column = null,
+        /// Those that get the keys of the right side. `column` is the left key.
+        sieves: []const Sieve = &.{},
     },
     sort: struct { input: *const Node, by: []const Order },
     limit: struct { input: *const Node, limit: ?u64, offset: u64 },
@@ -179,6 +181,9 @@ pub const Node = union(enum) {
     pub const Input = struct { node: *const Node, columns: []const Column };
     /// `single` is a `left` that fails if a row finds two
     pub const JoinKind = enum { inner, left, right, full, cross, semi, anti, single };
+    /// Only the rows whose value a join above finds among its keys are of use. It
+    /// fills `keys` before it asks for them.
+    pub const Sieve = struct { column: Column, passes_null: bool, keys: *anyopaque };
     /// Only what the query uses
     pub const Scan = struct {
         table: []const u8,
@@ -190,6 +195,7 @@ pub const Node = union(enum) {
         /// Only rows that meet all of them are of use. The filter above still asks
         /// them, so the source may give others too.
         conditions: []const Expr = &.{},
+        sieves: []const Sieve = &.{},
         /// For EXPLAIN ANALYZE
         counts: ?*Counts = null,
     };

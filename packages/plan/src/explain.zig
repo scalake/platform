@@ -54,6 +54,17 @@ fn columns(w: *Writer, list: []const Column) Error!void {
     }
 }
 
+fn sieved(w: *Writer, sieves: []const Node.Sieve, depth: usize) Error!void {
+    if (sieves.len == 0) return;
+    try w.splatByteAll(' ', depth * 2 + 4);
+    try w.writeAll("only keys of the joins above: ");
+    for (sieves, 0..) |s, i| {
+        if (i > 0) try w.writeAll(", ");
+        try column(w, s.column);
+    }
+    try w.writeByte('\n');
+}
+
 fn node(w: *Writer, n: *const Node, depth: usize) Error!void {
     try w.splatByteAll(' ', depth * 2);
     switch (n.*) {
@@ -64,6 +75,7 @@ fn node(w: *Writer, n: *const Node, depth: usize) Error!void {
             try w.writeAll(" [");
             try columns(w, s.columns);
             try w.writeAll("]\n");
+            try sieved(w, s.sieves, depth);
             if (s.counts) |c| try counted(w, c, depth);
         },
         .values => |v| {
@@ -81,6 +93,7 @@ fn node(w: *Writer, n: *const Node, depth: usize) Error!void {
             try w.writeAll("Filter ");
             try expr(w, f.predicate, depth);
             try w.writeByte('\n');
+            try sieved(w, f.sieves, depth);
             try node(w, f.input, depth + 1);
         },
         .project => |p| {

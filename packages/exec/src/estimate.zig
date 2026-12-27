@@ -16,8 +16,8 @@ pub const Statistics = struct {
     /// For each column of the table
     columns: []const Range,
 
-    /// The smallest and the largest value
-    pub const Range = struct { low: ?types.Value = null, high: ?types.Value = null };
+    /// The smallest and the largest value, and how many different ones there may be
+    pub const Range = struct { low: ?types.Value = null, high: ?types.Value = null, distinct: ?u64 = null };
 };
 
 /// What is known of a column where it comes from
@@ -117,6 +117,7 @@ pub const Estimator = struct {
 
     fn factOf(t: types.DataType, count: f64, range: Statistics.Range) Fact {
         var out: Fact = .{ .rows = count };
+        if (range.distinct) |d| out.distinct = @max(1, @min(count, @as(f64, @floatFromInt(d))));
         const low = number(range.low orelse return out, t) orelse return out;
         const high = number(range.high orelse return out, t) orelse return out;
         if (!(low <= high)) return out;

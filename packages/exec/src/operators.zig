@@ -19,6 +19,7 @@ const sets = @import("sets.zig");
 const shared = @import("shared.zig");
 const prune = @import("prune.zig");
 const spills = @import("spill.zig");
+const sieves = @import("sieve.zig");
 const sort = @import("sort.zig");
 const unnest = @import("unnest.zig");
 const window = @import("window.zig");
@@ -498,13 +499,15 @@ fn split(b: *crews.Builder, node: *const Node) Error!crews.Pipe {
                 pieces: *Split,
                 counts: ?*Counts,
                 ids: []const Id,
+                sieves: []const Node.Sieve,
                 fn make(m: @This(), own: *Context, a: Allocator, _: usize) Error!Operator {
                     const self = try a.create(Scan);
-                    self.* = .{ .base = .init(own), .reader = try m.pieces.vtable.reader(m.pieces.context, own), .counts = m.counts };
+                    const askers = try askersOf(a, m.sieves, m.ids);
+                    self.* = .{ .base = .init(own), .reader = try m.pieces.vtable.reader(m.pieces.context, own), .counts = m.counts, .askers = askers };
                     return .of(Scan, self, m.ids);
                 }
             };
-            return several(b, count, Make{ .pieces = pieces, .counts = Source.countsOf(ctx, s), .ids = try idsOf(arena, s.columns) }, &pieces.orders);
+            return several(b, count, Make{ .pieces = pieces, .counts = Source.countsOf(ctx, s), .ids = try idsOf(arena, s.columns), .sieves = s.sieves }, &pieces.orders);
         },
         .filter => |f| {
             const input = try split(b, f.input);
@@ -512,7 +515,7 @@ fn split(b: *crews.Builder, node: *const Node) Error!crews.Pipe {
             errdefer input.close();
             for (input.operators, 0..) |*o, i| {
                 const self = try arena.create(Filter);
-                self.* = .{ .base = .init(input.contexts[i]), .input = o.*, .conditions = conditions };
+                self.* = .{ .base = .init(input.contexts[i]), .input = o.*, .conditions = conditions, .askers = try askersOf(arena, f.sieves, o.ids) };
                 o.* = .of(Filter, self, o.ids);
             }
             return input;
@@ -757,13 +760,14 @@ fn buildOne(ctx: *Context, arena: Allocator, node: *const Node, keep: ?usize) Er
                 return ctx.fail(.{ .start = 0, .end = 0 }, "the table {s} has no rows to read", .{s.table})));
             const self = try arena.create(Scan);
             const ids = try idsOf(arena, s.columns);
-            self.* = .{ .base = .init(ctx), .reader = try source.open(source.context, ctx, try Source.request(ctx, arena, s)), .counts = Source.countsOf(ctx, s) };
+            self.* = .{ .base = .init(ctx), .reader = try source.open(source.context, ctx, try Source.request(ctx, arena, s)), .counts = Source.countsOf(ctx, s), .askers = try askersOf(arena, s.sieves, ids) };
             return .of(Scan, self, ids);
         },
         .filter => |f| {
             const self = try arena.create(Filter);
             const conditions = if (f.predicate.kind == .@"and") f.predicate.kind.@"and" else try arena.dupe(Expr, &.{f.predicate});
-            self.* = .{ .base = .init(ctx), .input = try build(ctx, arena, f.input), .conditions = conditions };
+            self.* = .{ .base = .init(ctx), .input = try build(ctx, arena, f.input), .conditions = conditions, .askers = &.{} };
+            self.askers = try askersOf(arena, f.sieves, self.input.ids);
             return .of(Filter, self, self.input.ids);
         },
         .project => |p| {
@@ -885,14 +889,21 @@ const Scan = struct {
     base: Base,
     reader: Reader,
     counts: ?*Counts,
+    askers: []sieves.Asker,
 
     fn next(op: *Scan) Error!?Chunk {
-        const rows = try op.reader.vtable.next(op.reader.context, op.base.ctx, op.base.ctx.batch_rows) orelse return null;
         const ctx = op.base.ctx;
-        ctx.order = rows.order;
-        Counts.add(op.counts, .given, rows.length);
-        _ = (ctx.rows_total orelse &ctx.rows_read).fetchAdd(rows.length, .monotonic);
-        return .{ .columns = rows.columns, .length = rows.length, .order = rows.order };
+        while (try op.reader.vtable.next(op.reader.context, ctx, ctx.batch_rows)) |rows| {
+            ctx.order = rows.order;
+            Counts.add(op.counts, .given, rows.length);
+            _ = (ctx.rows_total orelse &ctx.rows_read).fetchAdd(rows.length, .monotonic);
+            _ = op.base.arena.reset(.retain_capacity);
+            var chunk: Chunk = .{ .columns = rows.columns, .length = rows.length, .order = rows.order };
+            try askAll(op.askers, &op.base, &chunk);
+            if (chunk.length > 0) return chunk;
+            try ctx.check();
+        }
+        return null;
     }
     fn close(op: *Scan) void {
         op.reader.vtable.close(op.reader.context);
@@ -927,9 +938,25 @@ const Values = struct {
     fn close(_: *Values) void {}
 };
 
+fn askAll(askers: []sieves.Asker, base: *Base, chunk: *Chunk) Error!void {
+    for (askers) |*a| {
+        const chosen = try a.choose(base.arena.allocator(), chunk.columns, chunk.rows, chunk.length) orelse continue;
+        chunk.rows = chosen;
+        chunk.length = chosen.len;
+    }
+}
+
+fn askersOf(arena: Allocator, all: []const Node.Sieve, ids: []const Id) Allocator.Error![]sieves.Asker {
+    const out = try arena.alloc(sieves.Asker, all.len);
+    for (out, all) |*a, s| a.* = .{ .sieve = @ptrCast(@alignCast(s.keys)), .at = std.mem.indexOfScalar(Id, ids, s.column.id).?, .passes_null = s.passes_null };
+    return out;
+}
+
 const Filter = struct {
     base: Base,
     input: Operator,
+    /// Asked after the conditions
+    askers: []sieves.Asker,
     /// Each is asked only about the rows for which those before it are true.
     conditions: []const Expr,
 
@@ -948,6 +975,7 @@ const Filter = struct {
                 chunk.rows = chosen;
                 chunk.length = chosen.len;
             }
+            try askAll(op.askers, &op.base, &chunk);
             if (chunk.length > 0) return chunk;
             try op.base.ctx.check();
             _ = op.base.arena.reset(.retain_capacity);
@@ -1208,6 +1236,10 @@ test "joins" {
         // Only x = 7 divides by zero, and nothing equals it
         .{ "select x from t, " ++ v ++ " where 10 // (x - 7) < 0 and x = y", &[_]i64{ 0, 1, 1, 3 } },
         .{ "select x from t left join (select 1 as y where false) v on x = y where x > 37", &[_]i64{ 38, 39 } },
+        // The text has no fixed length, and no row on the right has a key
+        .{ "select x from (select x, 'n' || x as s from t) l join (values (null::varchar, 1)) r(z, y) on s = z and x = y", &[_]i64{} },
+        .{ "select x from (select x, 'n' || x as s from t) l join (values ('n1', 1), ('n2', 1)) r(z, y) on s = z and x = y", &[_]i64{1} },
+        .{ "select count(*) from (select nullif(x, 3) as x from t) l join (values (null), (5)) r(y) on x is not distinct from y", &[_]i64{2} },
         // The key is in every branch
         .{ "select a.i + b.i from range(3000) a(i), range(3000) b(i) where (a.i = b.i and a.i < 2) or (a.i > 2998 and a.i = b.i)", &[_]i64{ 0, 2, 5998 } },
         // Nothing connects a and c, until b does

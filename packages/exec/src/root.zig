@@ -28,6 +28,7 @@ test {
     _ = @import("more.zig");
     _ = @import("spill.zig");
     _ = @import("optimize.zig");
+    _ = @import("sieve.zig");
     _ = prune;
     _ = @import("tests.zig");
 }

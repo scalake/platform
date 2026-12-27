@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const plan = @import("plan");
+const Sieve = @import("sieve.zig").Sieve;
 const arrange = @import("arrange.zig");
 const Estimator = @import("estimate.zig").Estimator;
 const eval = @import("eval.zig");
@@ -30,6 +31,7 @@ pub fn optimize(ctx: *Context, arena: Allocator, given: plan.Plan) Error!plan.Pl
     root = try o.ordered(root);
     root = try o.pruned(root, try o.needs(flat.columns));
     root = try o.shared(root);
+    root = try o.sieved(root, &.{});
     return .{ .root = root, .columns = flat.columns, .next_id = o.next_id, .next_cte = flat.next_cte };
 }
 
@@ -687,6 +689,100 @@ const Optimizer = struct {
             .join => |j| (j.kind == .semi or j.kind == .anti) and try o.isKey(j.left, ids),
             .scan, .cte, .recursive => false,
         };
+    }
+
+    // Keys of joins that are asked where the other side is read
+
+    /// `given` is about columns of `n`. Rows that do not pass are of no use above.
+    fn sieved(o: *Optimizer, n: *const Node, given: []const Node.Sieve) Error!*const Node {
+        var out = n.*;
+        switch (out) {
+            .scan => |*s| s.sieves = asked(given),
+            .filter => |*f| if (f.input.* == .scan and !rewrite.searchesText(f.predicate)) {
+                f.sieves = asked(given);
+            } else {
+                f.input = try o.sieved(f.input, given);
+            },
+            .sort => |*s| s.input = try o.sieved(s.input, given),
+            .distinct => |*d| d.input = try o.sieved(d.input, if (d.on.len == 0) given else &.{}),
+            .project => |*p| p.input = try o.sieved(p.input, try o.renamed(given, p.items)),
+            .aggregate => |*a| {
+                var keys: std.ArrayList(Named) = .empty;
+                for (a.keys, 0..) |key, i| {
+                    for (a.sets) |set| {
+                        if (std.mem.indexOfScalar(usize, set, i) == null) break;
+                    } else if (a.sets.len > 0) try keys.append(o.arena, key);
+                }
+                a.input = try o.sieved(a.input, try o.renamed(given, keys.items));
+            },
+            .with => |*w| {
+                w.plan = try o.sieved(w.plan, &.{});
+                w.input = try o.sieved(w.input, given);
+            },
+            .join => |*j| {
+                const left_ids = try arrange.idsOf(o.arena, j.left);
+                const right_ids = try arrange.idsOf(o.arena, j.right);
+                var left: std.ArrayList(Node.Sieve) = .empty;
+                var right: std.ArrayList(Node.Sieve) = .empty;
+                for (given) |s| {
+                    // A column of semi and anti joins is always of the left side
+                    const in_left = std.mem.indexOfScalar(Id, left_ids, s.column.id) != null;
+                    switch (j.kind) {
+                        .inner, .cross => try (if (in_left) &left else &right).append(o.arena, s),
+                        .left, .single, .semi, .anti => if (in_left) try left.append(o.arena, s),
+                        .right => if (!in_left) try right.append(o.arena, s),
+                        .full => {},
+                    }
+                }
+                var own: std.ArrayList(Node.Sieve) = .empty;
+                const condition: Expr = j.condition orelse plan.logical.Expr{ .type = .boolean, .span = .{ .start = 0, .end = 0 }, .kind = .{ .constant = .{ .boolean = true } } };
+                if (j.kind == .inner or j.kind == .semi or j.kind == .right) for (if (condition.kind == .@"and") condition.kind.@"and" else &[_]Expr{condition}) |c| {
+                    const sides = arrange.equality(c) orelse continue;
+                    if (!arrange.isKey(sides, left_ids, right_ids)) continue;
+                    const key = if (arrange.about(sides.left.*, left_ids)) sides.left else sides.right;
+                    if (key.kind != .column or !Sieve.takes(key.type)) continue;
+                    for (own.items) |s| {
+                        if (s.column.id == key.kind.column.id) break;
+                    } else {
+                        const keys = try o.arena.create(Sieve);
+                        keys.* = .{};
+                        try own.append(o.arena, .{ .column = key.kind.column, .passes_null = sides.null_equal, .keys = keys });
+                    }
+                };
+                try left.appendSlice(o.arena, own.items);
+                j.left = try o.sieved(j.left, left.items);
+                j.right = try o.sieved(j.right, right.items);
+                var used: std.ArrayList(Node.Sieve) = .empty;
+                for (own.items) |s| if (sieveOf(s).is_asked) try used.append(o.arena, s);
+                j.sieves = used.items;
+            },
+            else => try rewrite.below(o.arena, &out, o, sievedFromHere),
+        }
+        return o.node(out);
+    }
+
+    fn sieveOf(s: Node.Sieve) *Sieve {
+        return @ptrCast(@alignCast(s.keys));
+    }
+
+    fn asked(given: []const Node.Sieve) []const Node.Sieve {
+        for (given) |s| sieveOf(s).is_asked = true;
+        return given;
+    }
+
+    fn sievedFromHere(o: *Optimizer, n: *const Node) Error!*const Node {
+        return o.sieved(n, &.{});
+    }
+
+    /// What it says of the columns that the items only pass on
+    fn renamed(o: *Optimizer, given: []const Node.Sieve, items: []const Named) Error![]const Node.Sieve {
+        var out: std.ArrayList(Node.Sieve) = .empty;
+        for (given) |s| for (items) |i| {
+            if (i.column.id != s.column.id or i.expr.kind != .column) continue;
+            try out.append(o.arena, .{ .column = i.expr.kind.column, .passes_null = s.passes_null, .keys = s.keys });
+            break;
+        };
+        return out.items;
     }
 
     // Expressions that are there twice

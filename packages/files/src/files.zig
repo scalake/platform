@@ -486,7 +486,7 @@ fn statisticsOf(arena: Allocator, file: *const parquet.File, files: usize) Alloc
     var rows: u64 = 0;
     for (0..file.row_groups.len) |group| rows += @intCast(@max(0, file.row_groups[group].num_rows));
     for (ranges, 0..) |*range, column| {
-        range.* = .{};
+        range.* = .{ .distinct = distinctOf(file, column) };
         var low: ?Value = null;
         var high: ?Value = null;
         for (0..file.row_groups.len) |group| {
@@ -497,9 +497,32 @@ fn statisticsOf(arena: Allocator, file: *const parquet.File, files: usize) Alloc
             if (bounds[0] == .bytes) break;
             if (low == null or less(bounds[0], low.?)) low = bounds[0];
             if (high == null or less(high.?, bounds[1])) high = bounds[1];
-        } else range.* = .{ .low = low, .high = high };
+        } else {
+            range.low = low;
+            range.high = high;
+        }
     }
     return .{ .rows = rows *| files, .columns = ranges };
+}
+
+/// How many different texts a column has, about. A column with a dictionary takes as
+/// many bits for a row as it needs to tell them apart. If they take more than that,
+/// nearly all are different.
+fn distinctOf(file: *const parquet.File, column: usize) ?u64 {
+    const from = file.columns[column];
+    if (from.leaf_count != 1) return null;
+    const node = from.node catch return null;
+    if (node.type != .string) return null;
+    var size: u64 = 0;
+    var rows: u64 = 0;
+    for (file.row_groups) |g| {
+        const meta = g.columns[from.first_leaf].meta_data orelse return null;
+        size += @intCast(@max(0, meta.total_uncompressed_size));
+        rows += @intCast(@max(0, g.num_rows));
+    }
+    if (rows == 0) return null;
+    const bits = std.math.divCeil(u64, size *| 8, rows) catch unreachable;
+    return if (bits < 20) @min(rows, @as(u64, 1) << @intCast(bits)) else rows;
 }
 
 fn less(a: Value, b: Value) bool {

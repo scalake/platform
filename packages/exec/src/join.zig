@@ -7,6 +7,7 @@ const plan = @import("plan");
 const arrange = @import("arrange.zig");
 const keys = @import("keys.zig");
 const operators = @import("operators.zig");
+const Sieve = @import("sieve.zig").Sieve;
 const spill = @import("spill.zig");
 const Crew = @import("crew.zig").Crew;
 const Allocator = std.mem.Allocator;
@@ -77,6 +78,8 @@ pub const Right = struct {
     chains: []std.ArrayList(Chain) = &.{},
     ready: bool = false,
     crew: ?*Crew = null,
+    /// How many of `node.sieves` have our keys
+    sieves_filled: usize = 0,
     taken: std.atomic.Value(usize) = .init(0),
 
     /// What the tables and lists need for a row, besides its key: two slots or more,
@@ -196,6 +199,7 @@ pub const Right = struct {
 
     pub fn close(r: *Right) void {
         const gpa = r.ctx.allocator();
+        for (r.node.sieves[0..r.sieves_filled]) |s| sieveOf(s).empty(gpa);
         for (r.tables) |*t| t.deinit();
         for (r.chains) |*c| c.deinit(gpa);
         for (r.columns) |parts| gpa.free(parts);
@@ -274,7 +278,27 @@ pub const Right = struct {
         try r.run(count, number);
         if (r.keys.len > 0) try r.run(count, fill);
         for (r.collectors) |*c| _ = c.early.reset(.free_all);
+        // Of a part, the left side was read already
+        if (r.depth == 0) try r.fillSieves();
         r.ready = true;
+    }
+
+    fn sieveOf(s: plan.logical.Node.Sieve) *Sieve {
+        return @ptrCast(@alignCast(s.keys));
+    }
+
+    fn fillSieves(r: *Right) Error!void {
+        // Keys of different lengths have no place for a column
+        for (r.keys) |key| if (keys.fixedSize(key.left.type) == null) return;
+        for (r.node.sieves) |s| {
+            var at: usize = 0;
+            for (r.keys) |key| {
+                if (key.left.kind == .column and key.left.kind.column.id == s.column.id) break;
+                at += 1 + keys.fixedSize(key.left.type).?;
+            } else return;
+            if (!try sieveOf(s).fill(r.ctx.allocator(), r.tables, s.column.type, at)) return;
+            r.sieves_filled += 1;
+        }
     }
 
     /// Takes in the rows of one input

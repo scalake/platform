@@ -41,7 +41,7 @@ fn cost(e: Expr) u2 {
     return if (eval.mayFail(e)) 2 else @intFromBool(searchesText(e));
 }
 
-fn searchesText(e: Expr) bool {
+pub fn searchesText(e: Expr) bool {
     return switch (e.kind) {
         .not => |x| searchesText(x.*),
         .@"and", .@"or" => |items| for (items) |x| {
