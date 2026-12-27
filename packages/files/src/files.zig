@@ -197,6 +197,21 @@ const Table = struct {
     /// Pattern and schema of the Markdown files
     pages: struct { place: places.Place, schema: markdown.source.Schema } = undefined,
     source: exec.Source = undefined,
+    /// Of `file_columns`, and then of `columns`
+    file_statistics: ?exec.Statistics = null,
+    statistics: exec.Statistics = undefined,
+
+    /// Of the columns that the query sees. None are known of those from folders.
+    fn known(t: *Table, arena: Allocator) Allocator.Error!?*const exec.Statistics {
+        const own = t.file_statistics orelse return null;
+        const ranges = try arena.alloc(exec.Statistics.Range, t.columns.len);
+        for (ranges, 0..) |*range, i| range.* = if (t.places) |all| switch (all[i]) {
+            .file => |at| own.columns[at],
+            .folder => .{},
+        } else own.columns[i];
+        t.statistics = .{ .rows = own.rows, .columns = ranges };
+        return &t.statistics;
+    }
 };
 
 /// Finds out what a table function means.
@@ -290,7 +305,7 @@ const Look = struct {
         t.file_columns = t.columns;
         if (t.kind != .markdown) try look.addFolders(t, shown);
         if (whyOnlyHere(t, paths[0].bytes)) |why| look.files.only_here = why;
-        t.source = .{ .context = t, .open = open, .split = if (t.kind == .parquet) Pieces.split else null };
+        t.source = .{ .context = t, .open = open, .split = if (t.kind == .parquet) Pieces.split else null, .statistics = try t.known(arena) };
         return .{ .name = if (request.name != null) shown else paths[0].bytes, .columns = t.columns, .source = &t.source };
     }
 
@@ -445,6 +460,7 @@ const Look = struct {
                     out.* = .{ .name = try arena.dupe(u8, column.name), .type = try node.type.dupe(arena), .nullable = node.nullable };
                 }
                 t.columns = columns;
+                t.file_statistics = try statisticsOf(arena, &opened, t.list.len);
             },
             inline .csv, .json => |kind| {
                 const Text = @field(textfile, @tagName(kind)).Reader;
@@ -463,6 +479,36 @@ const Look = struct {
         }
     }
 };
+
+/// What the footer of the first file says. The others are taken to be like it.
+fn statisticsOf(arena: Allocator, file: *const parquet.File, files: usize) Allocator.Error!exec.Statistics {
+    const ranges = try arena.alloc(exec.Statistics.Range, file.columns.len);
+    var rows: u64 = 0;
+    for (0..file.row_groups.len) |group| rows += @intCast(@max(0, file.row_groups[group].num_rows));
+    for (ranges, 0..) |*range, column| {
+        range.* = .{};
+        var low: ?Value = null;
+        var high: ?Value = null;
+        for (0..file.row_groups.len) |group| {
+            const facts = file.facts(group, column);
+            if (facts.nulls == facts.rows) continue;
+            const bounds = facts.bounds orelse break;
+            // Text lives as long as the file, and says little here
+            if (bounds[0] == .bytes) break;
+            if (low == null or less(bounds[0], low.?)) low = bounds[0];
+            if (high == null or less(high.?, bounds[1])) high = bounds[1];
+        } else range.* = .{ .low = low, .high = high };
+    }
+    return .{ .rows = rows *| files, .columns = ranges };
+}
+
+fn less(a: Value, b: Value) bool {
+    return switch (a) {
+        .boolean => |v| !v and b.boolean,
+        inline .int, .float, .date, .micros => |v, tag| v < @field(b, @tagName(tag)),
+        else => false,
+    };
+}
 
 fn describe(err: anyerror) []const u8 {
     return switch (err) {

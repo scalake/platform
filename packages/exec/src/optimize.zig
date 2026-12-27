@@ -4,6 +4,7 @@
 const std = @import("std");
 const plan = @import("plan");
 const arrange = @import("arrange.zig");
+const Estimator = @import("estimate.zig").Estimator;
 const eval = @import("eval.zig");
 const operators = @import("operators.zig");
 const rewrite = @import("rewrite.zig");
@@ -22,7 +23,7 @@ const Needed = std.DynamicBitSetUnmanaged;
 
 pub fn optimize(ctx: *Context, arena: Allocator, given: plan.Plan) Error!plan.Plan {
     const flat = try unnest.unnest(ctx, arena, given);
-    var o: Optimizer = .{ .ctx = ctx, .arena = arena, .next_id = flat.next_id };
+    var o: Optimizer = .{ .ctx = ctx, .arena = arena, .next_id = flat.next_id, .estimator = .{ .arena = arena } };
     var root = try o.inlined(flat.root);
     root = try o.folded(root);
     root = try o.push(root, &.{});
@@ -36,6 +37,7 @@ const Optimizer = struct {
     ctx: *Context,
     arena: Allocator,
     next_id: Id,
+    estimator: Estimator,
 
     fn node(o: *Optimizer, value: Node) Allocator.Error!*const Node {
         return rewrite.new(o.arena, value);
@@ -363,6 +365,14 @@ const Optimizer = struct {
                 .full => null,
             };
             try (goes orelse &both).append(o.arena, c.expr);
+            if (goes != null) continue;
+            switch (j.kind) {
+                .inner, .cross, .semi => {
+                    if (try arrange.sideOf(o.arena, c.expr, left_ids)) |e| try left.append(o.arena, e);
+                    if (try arrange.sideOf(o.arena, c.expr, right_ids)) |e| try right.append(o.arena, e);
+                },
+                else => {},
+            }
         }
         try both.appendSlice(o.arena, late.items);
         j.condition = try rewrite.conjunction(o.arena, both.items);
@@ -447,7 +457,33 @@ const Optimizer = struct {
     // The order of inner joins
 
     fn ordered(o: *Optimizer, n: *const Node) Error!*const Node {
-        return o.orderedIn(try arrange.arrange(o.arena, n) orelse n);
+        if (n.* == .with) try o.estimator.define(n.with.index, n.with.plan, n.with.columns);
+        return o.orderedIn(try arrange.arrange(o.arena, n, &o.estimator) orelse try o.turned(n));
+    }
+
+    /// An outer join with its smaller side on the right, where the tables are made
+    fn turned(o: *Optimizer, n: *const Node) Error!*const Node {
+        if (n.* != .join) return n;
+        var j = n.join;
+        j.kind = switch (j.kind) {
+            .left => .right,
+            .right => .left,
+            .full => .full,
+            else => return n,
+        };
+        const left = try o.estimator.rows(j.left) orelse return n;
+        const right = try o.estimator.rows(j.right) orelse return n;
+        // Only a join that keeps the rows of its left side alone has all threads look
+        // up rows
+        const threads: f64 = @floatFromInt(@max(1, if (o.ctx.whole) |whole| whole.threads else o.ctx.threads));
+        const factor: f64 = switch (j.kind) {
+            .left => 1 / threads,
+            .right => 2 * threads,
+            else => 2,
+        };
+        if (right < left * factor) return n;
+        std.mem.swap(*const Node, &j.left, &j.right);
+        return o.node(.{ .join = j });
     }
 
     /// Below a node that is in order already
@@ -805,4 +841,75 @@ test "what becomes of plans" {
         try out.writer.writeByte('\n');
     }
     try testing.expectEqualStrings(@embedFile("plans.txt"), out.written());
+}
+
+test "the order of joins follows from the sizes of the tables" {
+    const testing = std.testing;
+    const Sized = struct {
+        memory: *const plan.Memory,
+
+        fn table(context: *const anyopaque, arena: Allocator, path: []const []const u8, version: ?i64) plan.catalog.Error!?plan.Table {
+            const self: *const @This() = @ptrCast(@alignCast(context));
+            const from = self.memory.catalog();
+            var out = try from.vtable.table(from.context, arena, path, version) orelse return null;
+            const rows: u64 = switch (out.name[0]) {
+                'b' => 1_000_000,
+                'm' => 1000,
+                's' => 10,
+                else => return out,
+            };
+            const ranges = try arena.alloc(@import("estimate.zig").Statistics.Range, out.columns.len);
+            for (ranges, 0..) |*range, i| range.* = .{ .low = .{ .int = 1 }, .high = .{ .int = if (i == 0) rows else 10 } };
+            const statistics = try arena.create(@import("estimate.zig").Statistics);
+            statistics.* = .{ .rows = rows, .columns = ranges };
+            const source = try arena.create(operators.Source);
+            source.* = .{ .context = undefined, .open = undefined, .statistics = statistics };
+            out.source = source;
+            return out;
+        }
+
+        fn names(_: *const anyopaque, _: Allocator) plan.catalog.Error![]const []const u8 {
+            return &.{};
+        }
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var memory: plan.Memory = .init(arena);
+    try memory.run("create table big (k int, m int); create table mid (m int, s int); create table small (s int, v int); create table odd (k int)");
+    const sized: Sized = .{ .memory = &memory };
+    const catalog: plan.Catalog = .{ .context = &sized, .vtable = &.{ .table = Sized.table, .names = Sized.names } };
+    for ([_][2][]const u8{
+        // The small ones first, and never the big one into a table
+        .{ "select count(*) from small, mid, big where small.s = mid.s and mid.m = big.m and small.v = 3", "big(mid small)" },
+        .{ "select count(*) from small join big on small.s = big.m", "big small" },
+        .{ "select count(*) from small left join big on small.s = big.m", "big small" },
+        .{ "select count(*) from big left join small on small.s = big.m", "big small" },
+        // Nobody knows how large it is
+        .{ "select count(*) from odd join mid on odd.k = mid.m join big on big.m = mid.m", "(odd mid) big" },
+    }) |case| {
+        const parsed = try @import("sql").parse(arena, case[0]);
+        var ctx: Context = .init(testing.allocator);
+        defer ctx.deinit();
+        const p = try optimize(&ctx, arena, (try plan.bind(arena, catalog, parsed.statements[0].kind.query, .{})).plan);
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try shape(&out.writer, p.root, false);
+        try testing.expectEqualStrings(case[1], out.written());
+    }
+}
+
+/// The tables of a plan, with brackets around joins below others
+fn shape(out: *std.Io.Writer, n: *const Node, is_below: bool) std.Io.Writer.Error!void {
+    switch (n.*) {
+        .scan => |s| try out.writeAll(s.table),
+        .join => |j| {
+            if (is_below) try out.writeByte('(');
+            try shape(out, j.left, true);
+            if (j.right.* != .join) try out.writeByte(' ');
+            try shape(out, j.right, true);
+            if (is_below) try out.writeByte(')');
+        },
+        inline .project, .aggregate, .filter => |x| try shape(out, x.input, is_below),
+        else => unreachable,
+    }
 }

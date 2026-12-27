@@ -1,6 +1,6 @@
 """Runs queries on files and compares the rows with DuckDB's.
 
-Parts, all by default: random, prune, tpch, s3, cancel, groups, queries, clickbench, folders. random-1 and random-2 are the
+Parts, all by default: random, prune, tpch, s3, cancel, groups, queries, clickbench, folders, joins. random-1 and random-2 are the
 halves of random, for two machines, as prune-1 and prune-2 are of prune."""
 
 import ctypes
@@ -723,6 +723,95 @@ def folders_part():
     assert counts["the same"] == 48 * 6 * 25 and counts["files skipped"] > counts["files"] / 10, counts
 
 
+# Joins of files, whose sizes and bounds decide about the order
+
+
+def joined_tables(rnd, db, folder):
+    """Tables of very different sizes. Returns them with their columns."""
+    db.execute(f"select setseed({rnd.random()})").fetchall()
+    out = []
+    for i in range(6):
+        rows = rnd.choice([0, 7, 40, 40, 300, 300, 1000])
+        keys = rnd.choice([20, 60, 200])
+        nulls = rnd.choice([0, 0.1])
+        db.sql(f"""create or replace table j{i} as select
+            case when random() >= {nulls} then (random() * {keys})::{rnd.choice(["integer", "bigint"])} end as a{i},
+            (random() * {rnd.choice([30, 100])})::integer as b{i},
+            ['x', 'y', 'zz', 'a longer text'][1 + (random() * 3)::int] as s{i},
+            (random() * 100)::decimal(9, 2) as d{i},
+            date '2024-01-01' + (random() * 300)::int as t{i} from range({rows})""")
+        path = f"{folder}/j{i}.parquet"
+        db.sql(f"copy j{i} to '{path}' (format parquet, row_group_size {rnd.choice([100, 2048])})")
+        db.sql(f"create or replace view v{i} as from '{path}'")
+        out.append(path)
+    return out
+
+
+def joined_query(rnd, paths):
+    used = rnd.sample(range(len(paths)), rnd.randint(2, 5))
+    inner = rnd.random() < 0.6
+
+    def link(i, before):
+        o = rnd.choice(before)
+        out = [rnd.choice([f"a{i} = a{o}"] * 4 + [f"b{i} = b{o}", f"a{i} = b{o}", f"a{i} = a{o} and s{i} = s{o}", f"a{i} = a{o} and b{i} = b{o}"])]
+        if rnd.random() < 0.15:
+            out.append(f"((s{i} = 'x' and s{o} = 'y') or (s{i} = 'zz' and b{o} < 3))")
+        if rnd.random() < 0.1:
+            out.append(f"b{i} <> b{o}")
+        return " and ".join(out)
+
+    def alone(i):
+        return rnd.choice([f"s{i} = 'y'", f"b{i} < 3", f"a{i} between 2 and 9", f"t{i} >= date '2024-06-01'", f"d{i} > 40", f"a{i} is null", f"b{i} in (1, 2)", f"s{i} like '%z%'"])
+
+    where = [alone(i) for i in used if rnd.random() < 0.15]
+    text = f"'{paths[used[0]]}' q{used[0]}"
+    for k, i in enumerate(used[1:], 1):
+        if inner and rnd.random() < 0.5:
+            text += f" cross join '{paths[i]}' q{i}"
+            where.append(link(i, used[:k]))
+        else:
+            kind = "" if inner else rnd.choice(["", "left ", "right ", "full "])
+            text += f" {kind}join '{paths[i]}' q{i} on {link(i, used[:k])}"
+    if rnd.random() < 0.25:
+        i, o = rnd.choice(used), rnd.choice(range(len(paths)))
+        where.append(f"{rnd.choice(['', 'not '])}exists (select 1 from '{paths[o]}' e where e.a{o} = q{i}.a{i})")
+    totals = ", ".join(f"count({c}{i}), sum(b{i}), min(s{i}), max(d{i})" for i in used for c in "a")
+    condition = f" where {' and '.join(where)}" if where else ""
+    if rnd.random() < 0.5:
+        return f"select count(*), {totals} from {text}{condition}"
+    return f"select s{used[0]}, count(*), {totals} from {text}{condition} group by s{used[0]}"
+
+
+def random_joins(seed, sets=10, count=60):
+    rnd = random.Random(seed)
+    db, session, seen = duck(), Session(), Counter()
+    with tempfile.TemporaryDirectory() as folder:
+        for _ in range(sets):
+            paths = joined_tables(rnd, db, folder)
+            for _ in range(count):
+                query = joined_query(rnd, paths)
+                pairs = db.sql("select count(*)" + query[query.index(" from ") :].split(" group by ")[0]).fetchall()[0][0]
+                if pairs > 5_000_000:
+                    seen["too large"] += 1
+                    continue
+                expected = sorted(db.sql(query).fetchall(), key=repr)
+                got = sorted(session.rows(query), key=repr)
+                assert got == expected, f"seed {seed}: {query}\n{got[:3]}\n{expected[:3]}"
+                seen["with rows" if any(row[0 if query.startswith("select count") else 1] for row in expected) else "without"] += 1
+    return seen
+
+
+def joins_part():
+    from concurrent.futures import ProcessPoolExecutor
+
+    seen = Counter()
+    first = int(os.environ.get("SEED", "0"))
+    with ProcessPoolExecutor(min(8, os.cpu_count())) as pool:
+        for one in pool.map(random_joins, range(first, first + 8)):
+            seen.update(one)
+    print(f"joins of files, all the same: {json.dumps(seen)}")
+
+
 def random_part(half):
     from concurrent.futures import ProcessPoolExecutor
 
@@ -738,8 +827,8 @@ def random_part(half):
 
 
 def main():
-    parts = sys.argv[1:] or ["random", "prune", "tpch", "s3", "cancel", "groups", "queries", "clickbench", "folders"]
-    assert set(parts) <= {"random", "prune", "prune-1", "prune-2", "random-1", "random-2", "tpch", "s3", "cancel", "groups", "queries", "clickbench", "folders"}, parts
+    parts = sys.argv[1:] or ["random", "prune", "tpch", "s3", "cancel", "groups", "queries", "clickbench", "folders", "joins"]
+    assert set(parts) <= {"random", "prune", "prune-1", "prune-2", "random-1", "random-2", "tpch", "s3", "cancel", "groups", "queries", "clickbench", "folders", "joins"}, parts
     for name, half in {"random": None, "random-1": 1, "random-2": 2}.items():
         if name in parts:
             random_part(half)
@@ -748,6 +837,8 @@ def main():
             prune_part(half)
     if "folders" in parts:
         folders_part()
+    if "joins" in parts:
+        joins_part()
     if "groups" in parts:
         groups()
     if "clickbench" in parts:

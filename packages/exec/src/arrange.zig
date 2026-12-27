@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const plan = @import("plan");
+const Estimator = @import("estimate.zig").Estimator;
 const eval = @import("eval.zig");
 const rewrite = @import("rewrite.zig");
 const Allocator = std.mem.Allocator;
@@ -21,7 +22,7 @@ const Late = struct { expr: Expr, join: ?usize, used: bool = false };
 /// an equality that would be asked of all rows anyway is a key nevertheless:
 /// without one, a join compares every row with every other.
 /// Null if `node` is no inner join.
-pub fn arrange(arena: Allocator, node: *const Node) Allocator.Error!?*const Node {
+pub fn arrange(arena: Allocator, node: *const Node, estimator: *Estimator) Allocator.Error!?*const Node {
     if (!isInner(node)) return null;
     var relations: std.ArrayList(Relation) = .empty;
     var safe: std.ArrayList(Condition) = .empty;
@@ -29,17 +30,38 @@ pub fn arrange(arena: Allocator, node: *const Node) Allocator.Error!?*const Node
     try flatten(arena, node, &relations, &safe, &late);
 
     // Conditions on one relation go below
-    for (relations.items) |*r| r.node = try rewrite.cheapFirst(arena, r.node, try takeAll(arena, safe.items, r.ids));
+    for (relations.items) |*r| {
+        // What an OR gave may have been pushed there before
+        var asked: std.ArrayList(Condition) = .empty;
+        var ignored: std.ArrayList(Expr) = .empty;
+        var at = r.node;
+        while (at.* == .filter) : (at = at.filter.input) try split(arena, at.filter.predicate, &asked, &ignored);
+        var new: std.ArrayList(Expr) = .empty;
+        for (try takeAll(arena, safe.items, r.ids)) |e| {
+            for (asked.items) |a| {
+                if (plan.sameExpr(a.expr, e)) break;
+            } else try new.append(arena, e);
+        }
+        r.node = try rewrite.cheapFirst(arena, r.node, new.items);
+    }
 
     // Relations that equalities connect, and only then the rest
     var out: ?Relation = null;
     while (first(relations.items)) |start| {
         start.used = true;
-        var group = start.*;
-        while (connected(relations.items, safe.items, group.ids)) |next| {
+        var members: std.ArrayList(Relation) = .empty;
+        try members.append(arena, start.*);
+        var ids = start.ids;
+        while (connected(relations.items, safe.items, ids)) |next| {
             next.used = true;
-            group = try joined(arena, group, next.*, safe.items, &.{}, false);
+            try members.append(arena, next.*);
+            ids = try std.mem.concat(arena, Id, &.{ ids, next.ids });
         }
+        const group = try cheapest(arena, members.items, safe.items, estimator) orelse blk: {
+            var all = members.items[0];
+            for (members.items[1..]) |next| all = try joined(arena, all, next, safe.items, &.{}, false);
+            break :blk all;
+        };
         out = if (out) |o| try joined(arena, o, group, safe.items, late.items, first(relations.items) == null) else group;
     }
     var above: std.ArrayList(Expr) = .empty;
@@ -48,6 +70,129 @@ pub fn arrange(arena: Allocator, node: *const Node) Allocator.Error!?*const Node
     for (safe.items) |c| if (!c.used) try above.append(arena, c.expr);
     return try rewrite.cheapFirst(arena, out.?.node, above.items);
 }
+
+/// Joins them in the order that should take the least work, with the smaller side of
+/// each join on the right. Null if there are too many to try all, or if one does not
+/// say how many rows it has.
+fn cheapest(arena: Allocator, members: []const Relation, conditions: []Condition, estimator: *Estimator) Allocator.Error!?Relation {
+    const Set = u16;
+    const most = 10;
+    if (members.len < 2 or members.len > most) return null;
+    var search: Search = .{ .arena = arena, .members = members, .conditions = conditions };
+    const count = @as(usize, 1) << @intCast(members.len);
+    const sizes = try arena.alloc(f64, count);
+    @memset(sizes, 1);
+    for (members, 0..) |m, i| sizes[@as(usize, 1) << @intCast(i)] = @max(1, try estimator.rows(m.node) orelse return null);
+
+    // What each condition is about, and which part of the pairs meets it
+    const Edge = struct { all: Set, left: Set = 0, right: Set = 0, share: f64, distinct: [2]f64 = .{ 1, 1 }, rows: [2]f64 = .{ 1, 1 }, keys: usize = 0 };
+    var edges: std.ArrayList(Edge) = .empty;
+    each: for (conditions) |c| {
+        if (c.used or c.ids.len == 0) continue;
+        const all = search.setOf(c.ids) orelse continue;
+        if (@popCount(all) < 2) continue;
+        var edge: Edge = .{ .all = all, .share = estimator.share(c.expr) };
+        if (equality(c.expr)) |sides| {
+            edge.left = try search.setOfExpr(sides.left.*);
+            edge.right = try search.setOfExpr(sides.right.*);
+            if (edge.left & edge.right != 0 or edge.left == 0 or edge.right == 0) {
+                edge.left = 0;
+                edge.right = 0;
+            } else {
+                for ([_]*const Expr{ sides.left, sides.right }, &edge.distinct, &edge.rows, [_]Set{ edge.left, edge.right }) |side, *distinct, *rows, set| {
+                    const fact = estimator.factOfExpr(side.*);
+                    rows.* = if (fact) |f| f.rows else if (@popCount(set) == 1) sizes[set] else 1;
+                    distinct.* = if (fact) |f| f.distinct orelse f.rows else rows.*;
+                }
+                edge.keys = 1;
+                if (edge.left > edge.right) {
+                    std.mem.swap(Set, &edge.left, &edge.right);
+                    std.mem.swap(f64, &edge.distinct[0], &edge.distinct[1]);
+                    std.mem.swap(f64, &edge.rows[0], &edge.rows[1]);
+                }
+                // Several columns of the same tables are one key
+                for (edges.items) |*before| if (before.keys > 0 and before.left == edge.left and before.right == edge.right) {
+                    for (&before.distinct, edge.distinct) |*d, more| d.* *= more;
+                    before.keys += 1;
+                    continue :each;
+                };
+            }
+        }
+        try edges.append(arena, edge);
+    }
+    for (edges.items) |*edge| if (edge.keys > 0) {
+        const a = @min(edge.distinct[0], edge.rows[0]);
+        const b = @min(edge.distinct[1], edge.rows[1]);
+        // Columns that depend on each other have fewer pairs than they could have
+        edge.share = 1 / @max(1, if (edge.keys == 1) @max(a, b) else @min(a, b));
+    };
+
+    for (1..count) |set| {
+        if (@popCount(set) < 2) continue;
+        const lowest = set & (~set + 1);
+        sizes[set] = sizes[lowest] * sizes[set ^ lowest];
+        for (edges.items) |edge| {
+            if (edge.all & set == edge.all and edge.all & lowest != 0) sizes[set] *= edge.share;
+        }
+    }
+    const costs = try arena.alloc(f64, count);
+    const lefts = try arena.alloc(Set, count);
+    for (1..count) |set| {
+        costs[set] = if (@popCount(set) == 1) 0 else std.math.inf(f64);
+        lefts[set] = 0;
+        if (@popCount(set) == 1) continue;
+        var left = (set - 1) & set;
+        while (left != 0) : (left = (left - 1) & set) {
+            const right = set ^ left;
+            // A row costs more in a table than one that is looked up there
+            const cost = costs[left] + costs[right] + sizes[left] + 3 * sizes[right] + sizes[set];
+            if (!(cost < costs[set])) continue;
+            for (edges.items) |edge| {
+                if (edge.keys == 0) continue;
+                if (edge.left & left == edge.left and edge.right & right == edge.right) break;
+                if (edge.left & right == edge.left and edge.right & left == edge.right) break;
+            } else continue;
+            costs[set] = cost;
+            lefts[set] = @intCast(left);
+        }
+    }
+    if (std.math.isInf(costs[count - 1])) return null;
+    search.lefts = lefts;
+    return try search.build(count - 1);
+}
+
+const Search = struct {
+    arena: Allocator,
+    members: []const Relation,
+    conditions: []Condition,
+    lefts: []const u16 = &.{},
+
+    /// The members that have these columns. Null if another one has some.
+    fn setOf(s: *const Search, ids: []const Id) ?u16 {
+        var out: u16 = 0;
+        for (ids) |id| {
+            for (s.members, 0..) |m, i| {
+                if (std.mem.indexOfScalar(Id, m.ids, id) == null) continue;
+                out |= @as(u16, 1) << @intCast(i);
+                break;
+            } else return null;
+        }
+        return out;
+    }
+
+    fn setOfExpr(s: *const Search, e: Expr) Allocator.Error!u16 {
+        var ids: std.ArrayList(Id) = .empty;
+        try columnsOf(s.arena, e, &ids);
+        return s.setOf(ids.items) orelse 0;
+    }
+
+    fn build(s: *const Search, set: usize) Allocator.Error!Relation {
+        if (@popCount(set) == 1) return s.members[@ctz(set)];
+        const left = try s.build(s.lefts[set]);
+        const right = try s.build(set ^ s.lefts[set]);
+        return joined(s.arena, left, right, s.conditions, &.{}, false);
+    }
+};
 
 pub fn isInner(node: *const Node) bool {
     return switch (node.*) {
@@ -107,6 +252,26 @@ pub fn split(arena: Allocator, e: Expr, safe: *std.ArrayList(Condition), late: *
     var ids: std.ArrayList(Id) = .empty;
     try columnsOf(arena, e, &ids);
     try safe.append(arena, .{ .expr = e, .ids = ids.items });
+}
+
+/// What an OR over several tables asks of these columns alone: one of its
+/// branches is true, and so is the part of it that is about them. Null if a
+/// branch asks nothing of them.
+pub fn sideOf(arena: Allocator, e: Expr, ids: []const Id) Allocator.Error!?Expr {
+    if (e.kind != .@"or") return null;
+    const branches = try arena.alloc(Expr, e.kind.@"or".len);
+    for (branches, e.kind.@"or") |*out, *b| {
+        var mine: std.ArrayList(Expr) = .empty;
+        for (branch(b)) |x| {
+            if (about(x, ids) and !eval.mayFail(x)) {
+                try mine.append(arena, x);
+            } else if (try sideOf(arena, x, ids)) |part| try mine.append(arena, part);
+        }
+        out.* = try rewrite.conjunction(arena, mine.items) orelse return null;
+    }
+    var out = e;
+    out.kind = .{ .@"or" = branches };
+    return out;
 }
 
 fn branch(e: *const Expr) []const Expr {

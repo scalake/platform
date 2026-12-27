@@ -215,3 +215,22 @@ Output a#1 INTEGER NOT NULL
       Filter ((b#2 <> '') AND (a#1 > 1) AND like(b#2, '%x%'))
         Scan t [a#1, b#2]
 
+-- each side of an OR over two tables gets its part of it
+select t.a from t join u on t.a = u.a where (t.b = 'x' and u.d > date '2020-01-01') or (t.b = 'y' and u.a < 5)
+Output a#1 INTEGER NOT NULL
+  Project a#1
+    Join inner on ((a#1 = a#4) AND (((b#2 = 'x') AND (d#5 > DATE '2020-01-01')) OR ((b#2 = 'y') AND (a#4 < 5))))
+      Filter ((b#2 = 'x') OR (b#2 = 'y'))
+        Scan t [a#1, b#2]
+      Filter ((d#5 > DATE '2020-01-01') OR (a#4 < 5))
+        Scan u [a#4, d#5]
+
+-- unless a branch says nothing about it
+select t.a from t join u on t.a = u.a where (t.b = 'x' and u.d > date '2020-01-01') or t.b = 'y'
+Output a#1 INTEGER NOT NULL
+  Project a#1
+    Join inner on ((a#1 = a#4) AND (((b#2 = 'x') AND (d#5 > DATE '2020-01-01')) OR (b#2 = 'y')))
+      Filter ((b#2 = 'x') OR (b#2 = 'y'))
+        Scan t [a#1, b#2]
+      Scan u [a#4, d#5]
+

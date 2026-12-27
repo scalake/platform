@@ -5,6 +5,7 @@ const types = @import("types");
 const columnar = @import("columnar");
 const sql = @import("sql");
 const plan = @import("plan");
+const estimate = @import("estimate.zig");
 const optimize = @import("optimize.zig");
 const eval = @import("eval.zig");
 const arrange = @import("arrange.zig");
@@ -196,6 +197,8 @@ pub const Source = struct {
     open: *const fn (context: *const anyopaque, ctx: *Context, request: Request) Error!Reader,
     /// Null if the rows can only be read by one thread, or are too few
     split: ?*const fn (context: *const anyopaque, ctx: *Context, request: Request) Error!Split = null,
+    /// Null if the table does not know them without being read
+    statistics: ?*const estimate.Statistics = null,
 
     /// Lives as long as the query
     pub const Request = struct {

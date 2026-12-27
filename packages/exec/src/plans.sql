@@ -44,3 +44,7 @@ select t.a from t join u on t.a = u.a where t.b like '%x%' and t.b not ilike 'y%
 select t.a from t join u on t.a = u.a where t.b like '%x%' escape '!'
 -- a search in text after what costs less, and before what can fail
 select a from t where b like '%x%' and cast(b as int) > 1 and b <> '' and a > 1
+-- each side of an OR over two tables gets its part of it
+select t.a from t join u on t.a = u.a where (t.b = 'x' and u.d > date '2020-01-01') or (t.b = 'y' and u.a < 5)
+-- unless a branch says nothing about it
+select t.a from t join u on t.a = u.a where (t.b = 'x' and u.d > date '2020-01-01') or t.b = 'y'

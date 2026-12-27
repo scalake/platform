@@ -14,6 +14,7 @@ pub const Pieces = operators.Pieces;
 pub const Reader = operators.Reader;
 pub const Error = operators.Error;
 pub const prune = @import("prune.zig");
+pub const Statistics = @import("estimate.zig").Statistics;
 pub const Spill = @import("spill.zig").Spill;
 
 test {
