@@ -92,3 +92,44 @@ test "a query over its memory limit goes on on disk" {
     // Without a limit nothing is written, so any folder will do
     try expectRun(&.{ "sql", "--spill-dir", exe, query }, .{ .code = 0, .stdout = "n\n300000\n" });
 }
+
+test "only pages from this computer get the token of the server" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const program = path_buffer[0..try std.Io.Dir.cwd().realPathFile(io, exe, &path_buffer)];
+    var child = try std.process.spawn(io, .{ .argv = &.{ program, "serve", "--port", "0" }, .cwd = .{ .dir = tmp.dir }, .stdin = .ignore, .stdout = .pipe, .stderr = .ignore });
+    defer child.kill(io);
+    var line_buffer: [256]u8 = undefined;
+    var stdout = child.stdout.?.readerStreaming(io, &line_buffer);
+    const line = try stdout.interface.takeDelimiterExclusive('\n');
+    const from = std.mem.indexOf(u8, line, "127.0.0.1:").? + "127.0.0.1:".len;
+    const port = try std.fmt.parseInt(u16, line[from..std.mem.indexOfScalarPos(u8, line, from, ' ').?], 10);
+
+    const Case = struct { host: []const u8 = "127.0.0.1", origin: []const u8 = "", status: []const u8 };
+    for ([_]Case{
+        .{ .status = "200" },
+        .{ .origin = "Origin: http://localhost:5174\r\n", .status = "200" },
+        .{ .origin = "Origin: https://example.com\r\n", .status = "403" },
+        .{ .origin = "Origin: null\r\n", .status = "403" },
+        // A name of someone else that leads here
+        .{ .host = "example.com", .status = "403" },
+    }) |case| {
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+        const stream = try address.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var out_buffer: [512]u8 = undefined;
+        var writer = stream.writer(io, &out_buffer);
+        try writer.interface.print("GET /v1/local-session HTTP/1.1\r\nHost: {s}\r\n{s}Connection: close\r\n\r\n", .{ case.host, case.origin });
+        try writer.interface.flush();
+        var in_buffer: [2048]u8 = undefined;
+        var reader = stream.reader(io, &in_buffer);
+        const answer = try reader.interface.allocRemaining(testing.allocator, .limited(4096));
+        defer testing.allocator.free(answer);
+        try expectStream(case.status, answer[0..@min(answer.len, 16)]);
+        const has_token = std.mem.indexOf(u8, answer, "\"token\"") != null;
+        try testing.expectEqual(std.mem.eql(u8, case.status, "200"), has_token);
+        try testing.expect(std.mem.indexOf(u8, answer, "allow-origin: *") == null);
+    }
+}

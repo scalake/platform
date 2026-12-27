@@ -10,11 +10,13 @@ const Exit = @import("cli.zig").Exit;
 const Io = std.Io;
 const Writer = Io.Writer;
 
-const cors = [_]std.http.Header{
+/// The last one is left out if no page may read the answer
+const answer_headers = [_]std.http.Header{
     .{ .name = "content-type", .value = "application/json" },
-    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "vary", .value = "origin" },
     .{ .name = "access-control-allow-headers", .value = "content-type, authorization" },
     .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
+    .{ .name = "access-control-allow-origin", .value = "*" },
 };
 
 pub const usage =
@@ -27,6 +29,9 @@ pub const usage =
     \\  --port PORT      Port to listen on. Otherwise 8080
     \\  --config FILE    Read bind, data directory, memory and storage keys
     \\  -h, --help       Print this text
+    \\
+    \\Without Authdog only pages from this computer may ask. SCALAKE_ORIGINS names
+    \\others, with commas, such as https://console.example.com
     \\
 ;
 
@@ -128,11 +133,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
     while (true) {
         const stream = listener.accept(init.io) catch return .failure;
         defer stream.close(init.io);
-        handle(init, stream, identity, if (authdog_client) |*client| client else null) catch {};
+        handle(init, stream, identity, if (authdog_client) |*client| client else null, isLocal(bind)) catch {};
     }
 }
 
-fn handle(init: std.process.Init, stream: Io.net.Stream, identity: identity_mod.Identity, authdog_client: ?*authdog.AuthdogClient) !void {
+fn handle(init: std.process.Init, stream: Io.net.Stream, identity: identity_mod.Identity, authdog_client: ?*authdog.AuthdogClient, is_local: bool) !void {
     var in_buffer: [16 << 10]u8 = undefined;
     var out_buffer: [16 << 10]u8 = undefined;
     var reader = stream.reader(init.io, &in_buffer);
@@ -141,26 +146,46 @@ fn handle(init: std.process.Init, stream: Io.net.Stream, identity: identity_mod.
     while (true) {
         var request = server.receiveHead() catch return;
         const target = request.head.target;
+        var headers_buffer = answer_headers;
+        var headers: []const std.http.Header = &headers_buffer;
+        // Reading a body overwrites the head
+        var origin_buffer: [256]u8 = undefined;
+        if (authdog_client == null) {
+            // The token is for whoever can ask, so a page from elsewhere must not
+            const others = init.environ_map.get("SCALAKE_ORIGINS") orelse "";
+            const origin = headerOf(&request, "origin");
+            const wants_token = std.mem.eql(u8, target, "/v1/local-session");
+            const is_known_host = isLoopback(headerOf(&request, "host") orelse "");
+            if ((origin != null and !mayAsk(origin.?, others)) or ((is_local or wants_token) and !is_known_host)) {
+                try request.respond("{\"error\":\"this page may not ask\"}\n", .{ .status = .forbidden, .extra_headers = headers[0..2] });
+                continue;
+            }
+            if (origin) |text| {
+                if (text.len > origin_buffer.len) return;
+                @memcpy(origin_buffer[0..text.len], text);
+                headers_buffer[headers_buffer.len - 1].value = origin_buffer[0..text.len];
+            } else headers = headers[0 .. headers.len - 1];
+        }
         if (request.head.method == .OPTIONS) {
-            try request.respond("", .{ .extra_headers = &cors });
+            try request.respond("", .{ .extra_headers = headers });
             continue;
         }
         if (request.head.method == .GET and std.mem.eql(u8, target, "/health")) {
-            try request.respond("{\"ok\":true}\n", .{ .extra_headers = &cors });
+            try request.respond("{\"ok\":true}\n", .{ .extra_headers = headers });
             continue;
         }
         if (authdog_client) |client| {
-            const header = authorization(&request) orelse {
-                try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = &cors });
+            const header = headerOf(&request, "authorization") orelse {
+                try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = headers });
                 continue;
             };
             const prefix = "Bearer ";
             if (header.len <= prefix.len or !std.ascii.startsWithIgnoreCase(header, prefix)) {
-                try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = &cors });
+                try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = headers });
                 continue;
             }
             const info = client.getUserInfo(header[prefix.len..]) catch {
-                try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = &cors });
+                try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = headers });
                 continue;
             };
             defer info.deinit();
@@ -170,7 +195,7 @@ fn handle(init: std.process.Init, stream: Io.net.Stream, identity: identity_mod.
                 try body.writer.writeAll("{\"user\":");
                 try jsonString(&body.writer, info.user.user_name);
                 try body.writer.writeAll("}\n");
-                try request.respond(body.written(), .{ .extra_headers = &cors });
+                try request.respond(body.written(), .{ .extra_headers = headers });
                 continue;
             }
         } else {
@@ -182,11 +207,11 @@ fn handle(init: std.process.Init, stream: Io.net.Stream, identity: identity_mod.
                 try body.writer.writeAll(",\"token\":");
                 try jsonString(&body.writer, identity.token);
                 try body.writer.writeAll("}\n");
-                try request.respond(body.written(), .{ .extra_headers = &cors });
+                try request.respond(body.written(), .{ .extra_headers = headers });
                 continue;
             }
-            if (!identity_mod.authorized(identity, authorization(&request))) {
-                try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = &cors });
+            if (!identity_mod.authorized(identity, headerOf(&request, "authorization"))) {
+                try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = headers });
                 continue;
             }
             if (request.head.method == .GET and std.mem.eql(u8, target, "/v1/whoami")) {
@@ -195,31 +220,31 @@ fn handle(init: std.process.Init, stream: Io.net.Stream, identity: identity_mod.
                 try body.writer.writeAll("{\"user\":");
                 try jsonString(&body.writer, identity.user);
                 try body.writer.writeAll("}\n");
-                try request.respond(body.written(), .{ .extra_headers = &cors });
+                try request.respond(body.written(), .{ .extra_headers = headers });
                 continue;
             }
         }
         if (request.head.method == .GET and (std.mem.eql(u8, target, "/v1/catalogs") or std.mem.eql(u8, target, "/v1/tables"))) {
             const body = try catalogJson(init, std.mem.eql(u8, target, "/v1/tables"));
             defer init.gpa.free(body);
-            try request.respond(body, .{ .extra_headers = &cors });
+            try request.respond(body, .{ .extra_headers = headers });
             continue;
         }
         if (request.head.method == .GET and std.mem.startsWith(u8, target, "/v1/tables/")) {
             const name = target["/v1/tables/".len..];
             const body = tableJson(init, name) catch {
-                try request.respond("{\"error\":\"no such table\"}\n", .{ .status = .not_found, .extra_headers = &cors });
+                try request.respond("{\"error\":\"no such table\"}\n", .{ .status = .not_found, .extra_headers = headers });
                 continue;
             };
             defer init.gpa.free(body);
-            try request.respond(body, .{ .extra_headers = &cors });
+            try request.respond(body, .{ .extra_headers = headers });
             continue;
         }
         if (request.head.method == .POST and (std.mem.eql(u8, target, "/v1/sql") or std.mem.eql(u8, target, "/sql"))) {
             var body_buffer: [64 << 10]u8 = undefined;
             const body_reader = try request.readerExpectContinue(&body_buffer);
             const sql = body_reader.allocRemaining(init.gpa, .limited(1 << 20)) catch {
-                try request.respond("{\"error\":\"the query is too long\"}\n", .{ .status = .payload_too_large, .extra_headers = &cors });
+                try request.respond("{\"error\":\"the query is too long\"}\n", .{ .status = .payload_too_large, .extra_headers = headers });
                 continue;
             };
             defer init.gpa.free(sql);
@@ -248,15 +273,15 @@ fn handle(init: std.process.Init, stream: Io.net.Stream, identity: identity_mod.
                 try message.writer.writeAll("{\"error\":");
                 try jsonString(&message.writer, std.mem.trim(u8, err.written(), " \n"));
                 try message.writer.writeAll("}\n");
-                try request.respond(message.written(), .{ .status = .bad_request, .extra_headers = &cors });
+                try request.respond(message.written(), .{ .status = .bad_request, .extra_headers = headers });
                 continue;
             }
             const result = try resultJson(init.gpa, out.written());
             defer init.gpa.free(result);
-            try request.respond(result, .{ .extra_headers = &cors });
+            try request.respond(result, .{ .extra_headers = headers });
             continue;
         }
-        try request.respond("{\"error\":\"no such path\"}\n", .{ .status = .not_found, .extra_headers = &cors });
+        try request.respond("{\"error\":\"no such path\"}\n", .{ .status = .not_found, .extra_headers = headers });
     }
 }
 
@@ -355,12 +380,45 @@ fn resultJson(gpa: std.mem.Allocator, lines: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-fn authorization(request: *std.http.Server.Request) ?[]const u8 {
+fn headerOf(request: *std.http.Server.Request, name: []const u8) ?[]const u8 {
     var it = request.iterateHeaders();
     while (it.next()) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) return header.value;
+        if (std.ascii.eqlIgnoreCase(header.name, name)) return header.value;
     }
     return null;
+}
+
+/// Whether a page may use the server: one from this computer, or one of `others`
+fn mayAsk(origin: []const u8, others: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, others, ", ");
+    while (it.next()) |other| if (std.ascii.eqlIgnoreCase(origin, std.mem.trimEnd(u8, other, "/"))) return true;
+    for ([_][]const u8{ "http://", "https://" }) |scheme| {
+        if (std.ascii.startsWithIgnoreCase(origin, scheme)) return isLoopback(origin[scheme.len..]);
+    }
+    return false;
+}
+
+/// Whether a host, perhaps with a port, is this computer. A name that only leads
+/// here is not enough: anybody can make one.
+fn isLoopback(host: []const u8) bool {
+    for ([_][]const u8{ "localhost", "127.0.0.1", "[::1]" }) |name| {
+        if (!std.ascii.startsWithIgnoreCase(host, name)) continue;
+        const rest = host[name.len..];
+        if (rest.len == 0) return true;
+        if (rest[0] != ':') return false;
+        for (rest[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+        return true;
+    }
+    return false;
+}
+
+test mayAsk {
+    for ([_][]const u8{ "http://localhost:5174", "http://127.0.0.1", "https://[::1]:8443", "https://console.example.com" }) |origin| {
+        try std.testing.expect(mayAsk(origin, "https://a.example, https://console.example.com/"));
+    }
+    for ([_][]const u8{ "null", "", "https://example.com", "http://localhost.example.com", "http://127.0.0.1.example.com", "http://localhost:80@example.com", "http://example.com:5174", "file://localhost" }) |origin| {
+        try std.testing.expect(!mayAsk(origin, "https://console.example.com"));
+    }
 }
 
 fn jsonString(w: *Writer, text: []const u8) Writer.Error!void {
