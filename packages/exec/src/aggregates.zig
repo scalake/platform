@@ -37,7 +37,7 @@ pub const Merge = struct { ctx: *Context, scratch: Allocator, from: []const u32,
 /// order counts, or if all rows are needed.
 pub fn canMerge(call: plan.logical.Aggregate) bool {
     if (call.distinct or call.order_by.len > 0) return false;
-    const alone: std.StaticStringMap(void) = .initComptime(.{ .{"list"}, .{"string_agg"}, .{"median"}, .{"quantile_cont"}, .{"quantile_disc"}, .{"first"}, .{"last"}, .{"approx_quantile"} });
+    const alone: std.StaticStringMap(void) = .initComptime(.{ .{"list"}, .{"string_agg"}, .{"median"}, .{"quantile_cont"}, .{"quantile_disc"}, .{"first"}, .{"last"}, .{"approx_quantile"}, .{"mode"}, .{"mad"}, .{"entropy"} });
     return !alone.has(call.function.name);
 }
 
@@ -50,13 +50,16 @@ pub const State = union(enum) {
     pick: Picked,
     truth: Truth,
     moments: Moments,
+    bits: Bits,
+    exact: Exact,
+    shape: Shape,
     pairs: Pairs,
     distinct: Distinct,
     digest: Digest,
 
     /// Not for those that need all their values: they have `Rows`.
     pub fn of(call: plan.logical.Aggregate) State {
-        const Name = enum { count_star, count, count_if, sum, avg, min, max, arg_min, arg_max, any_value, first, last, bool_and, bool_or, stddev_samp, stddev_pop, var_samp, var_pop, corr, covar_samp, covar_pop, approx_count_distinct, approx_quantile };
+        const Name = enum { count_star, count, count_if, sum, avg, min, max, arg_min, arg_max, any_value, first, last, bool_and, bool_or, stddev_samp, stddev_pop, var_samp, var_pop, corr, covar_samp, covar_pop, approx_count_distinct, approx_quantile, bit_and, bit_or, bit_xor, product, geomean, sum_exact, avg_exact, wavg, sem, skewness, kurtosis, kurtosis_pop, regr_avgx, regr_avgy, regr_intercept, regr_r2, regr_slope, regr_sxx, regr_sxy, regr_syy, regr_count };
         const name = std.meta.stringToEnum(Name, call.function.name).?;
         const t = call.column.type;
         return switch (name) {
@@ -86,6 +89,11 @@ pub const State = union(enum) {
             .stddev_pop => .{ .moments = .{ .root = true, .sample = false } },
             .var_samp => .{ .moments = .{ .root = false, .sample = true } },
             .var_pop => .{ .moments = .{ .root = false, .sample = false } },
+            .sem => .{ .moments = .{ .root = true, .sample = false, .of_mean = true } },
+            inline .bit_and, .bit_or, .bit_xor => |n| .{ .bits = .{ .how = @field(@FieldType(Bits, "how"), @tagName(n)) } },
+            inline .product, .geomean, .sum_exact, .avg_exact, .wavg => |n| .{ .exact = .{ .how = @field(@FieldType(Exact, "how"), @tagName(n)) } },
+            inline .skewness, .kurtosis, .kurtosis_pop => |n| .{ .shape = .{ .how = @field(@FieldType(Shape, "how"), @tagName(n)) } },
+            inline .regr_avgx, .regr_avgy, .regr_intercept, .regr_r2, .regr_slope, .regr_sxx, .regr_sxy, .regr_syy, .regr_count => |n| .{ .pairs = .{ .what = @field(@FieldType(Pairs, "what"), @tagName(n)) } },
             .corr => .{ .pairs = .{ .what = .corr } },
             .covar_samp => .{ .pairs = .{ .what = .sample } },
             .covar_pop => .{ .pairs = .{ .what = .population } },
@@ -516,6 +524,8 @@ const Truth = struct {
 const Moments = struct {
     root: bool,
     sample: bool,
+    /// The error of the mean
+    of_mean: bool = false,
     groups: std.ArrayList(One) = .empty,
 
     const One = struct { count: f64 = 0, mean: f64 = 0, squares: f64 = 0 };
@@ -557,12 +567,174 @@ const Moments = struct {
         const n = one.count - @as(f64, if (s.sample) 1 else 0);
         if (n <= 0) return .null;
         const variance = one.squares / n;
+        if (s.of_mean) return .{ .float = @sqrt(variance) / @sqrt(n) };
         return .{ .float = if (s.root) @sqrt(variance) else variance };
     }
 };
 
+const Bits = struct {
+    how: enum { bit_and, bit_or, bit_xor },
+    values: std.ArrayList(i64) = .empty,
+    seen: std.ArrayList(bool) = .empty,
+
+    fn deinit(s: *Bits, gpa: Allocator) void {
+        s.values.deinit(gpa);
+        s.seen.deinit(gpa);
+    }
+    fn grow(s: *Bits, gpa: Allocator, groups: usize) !void {
+        try fill(i64, gpa, &s.values, groups, if (s.how == .bit_and) -1 else 0);
+        try fill(bool, gpa, &s.seen, groups, false);
+    }
+    fn add(s: *Bits, group: u32, v: i64) void {
+        const to = &s.values.items[group];
+        switch (s.how) {
+            .bit_and => to.* &= v,
+            .bit_or => to.* |= v,
+            .bit_xor => to.* ^= v,
+        }
+        s.seen.items[group] = true;
+    }
+    fn update(s: *Bits, u: Update) Error!void {
+        for (u.groups, 0..) |g, i| if (!u.args[0].isNull(u.row(i))) s.add(g, u.args[0].value(.int64, u.row(i)));
+    }
+    fn merge(s: *Bits, m: Merge, other: *const Bits) Error!void {
+        for (m.from, m.into) |a, b| if (other.seen.items[a]) s.add(b, other.values.items[a]);
+    }
+    fn finish(s: *Bits, _: Allocator, group: usize) !Value {
+        return if (s.seen.items[group]) .{ .int = s.values.items[group] } else .null;
+    }
+};
+
+/// Sums that also keep what rounding took away (Neumaier), and products
+const Exact = struct {
+    how: enum { product, geomean, sum_exact, avg_exact, wavg },
+    groups: std.ArrayList(One) = .empty,
+
+    const Sum = struct {
+        value: f64 = 0,
+        rest: f64 = 0,
+        fn add(s: *Sum, v: f64) void {
+            const sum = s.value + v;
+            if (std.math.isFinite(sum)) s.rest += if (@abs(s.value) >= @abs(v)) (s.value - sum) + v else (v - sum) + s.value;
+            s.value = sum;
+        }
+        fn get(s: Sum) f64 {
+            return s.value + s.rest;
+        }
+    };
+    const One = struct { count: u64 = 0, sum: Sum = .{}, weights: Sum = .{}, product: f64 = 1 };
+
+    fn deinit(s: *Exact, gpa: Allocator) void {
+        s.groups.deinit(gpa);
+    }
+    fn grow(s: *Exact, gpa: Allocator, groups: usize) !void {
+        try fill(One, gpa, &s.groups, groups, .{});
+    }
+    fn update(s: *Exact, u: Update) Error!void {
+        for (u.groups, 0..) |g, i| {
+            const row = u.row(i);
+            if (u.args[0].isNull(row) or (s.how == .wavg and u.args[1].isNull(row))) continue;
+            const v = u.args[0].value(.float64, row);
+            const one = &s.groups.items[g];
+            one.count += 1;
+            switch (s.how) {
+                .product => one.product *= v,
+                .geomean => one.sum.add(@log(v)),
+                .sum_exact, .avg_exact => one.sum.add(v),
+                .wavg => {
+                    const weight = u.args[1].value(.float64, row);
+                    one.sum.add(v * weight);
+                    one.weights.add(weight);
+                },
+            }
+        }
+    }
+    fn merge(s: *Exact, m: Merge, other: *const Exact) Error!void {
+        for (m.from, m.into) |a, b| {
+            const x = other.groups.items[a];
+            const one = &s.groups.items[b];
+            one.count += x.count;
+            one.product *= x.product;
+            inline for (.{ "sum", "weights" }) |name| {
+                @field(one, name).add(@field(x, name).value);
+                @field(one, name).add(@field(x, name).rest);
+            }
+        }
+    }
+    fn finish(s: *Exact, _: Allocator, group: usize) !Value {
+        const one = s.groups.items[group];
+        if (one.count == 0) return .null;
+        const n: f64 = @floatFromInt(one.count);
+        return .{ .float = switch (s.how) {
+            .product => one.product,
+            .geomean => @exp(one.sum.get() / n),
+            .sum_exact => one.sum.get(),
+            .avg_exact => one.sum.get() / n,
+            .wavg => one.sum.get() / one.weights.get(),
+        } };
+    }
+};
+
+/// How lopsided the values are and how long their tails. Pébay, 2008
+const Shape = struct {
+    how: enum { skewness, kurtosis, kurtosis_pop },
+    groups: std.ArrayList(One) = .empty,
+
+    const One = struct {
+        count: f64 = 0,
+        mean: f64 = 0,
+        two: f64 = 0,
+        three: f64 = 0,
+        four: f64 = 0,
+
+        fn add(a: *One, b: One) void {
+            if (b.count == 0) return;
+            if (a.count == 0) {
+                a.* = b;
+                return;
+            }
+            const n = a.count + b.count;
+            const d = b.mean - a.mean;
+            const e = d / n;
+            const both = a.count * b.count;
+            const four = a.four + b.four + d * e * e * e * both * (a.count * a.count - both + b.count * b.count) + 6 * e * e * (a.count * a.count * b.two + b.count * b.count * a.two) + 4 * e * (a.count * b.three - b.count * a.three);
+            const three = a.three + b.three + d * e * e * both * (a.count - b.count) + 3 * e * (a.count * b.two - b.count * a.two);
+            a.* = .{ .count = n, .mean = a.mean + e * b.count, .two = a.two + b.two + d * e * both, .three = three, .four = four };
+        }
+    };
+
+    fn deinit(s: *Shape, gpa: Allocator) void {
+        s.groups.deinit(gpa);
+    }
+    fn grow(s: *Shape, gpa: Allocator, groups: usize) !void {
+        try fill(One, gpa, &s.groups, groups, .{});
+    }
+    fn update(s: *Shape, u: Update) Error!void {
+        for (u.groups, 0..) |g, i| if (!u.args[0].isNull(u.row(i))) s.groups.items[g].add(.{ .count = 1, .mean = u.args[0].value(.float64, u.row(i)) });
+    }
+    fn merge(s: *Shape, m: Merge, other: *const Shape) Error!void {
+        for (m.from, m.into) |a, b| s.groups.items[b].add(other.groups.items[a]);
+    }
+    fn finish(s: *Shape, _: Allocator, group: usize) !Value {
+        const one = s.groups.items[group];
+        const n = one.count;
+        if (n < @as(f64, switch (s.how) {
+            .skewness => 3,
+            .kurtosis => 4,
+            .kurtosis_pop => 2,
+        })) return .null;
+        if (one.two == 0) return .null;
+        const tails = n * one.four / (one.two * one.two);
+        return .{ .float = switch (s.how) {
+            .skewness => @sqrt(n * (n - 1)) / (n - 2) * @sqrt(n) * one.three / std.math.pow(f64, one.two, 1.5),
+            .kurtosis => (n - 1) / ((n - 2) * (n - 3)) * ((n + 1) * tails - 3 * (n - 1)),
+            .kurtosis_pop => tails - 3,
+        } };
+    }
+};
+
 const Pairs = struct {
-    what: enum { corr, sample, population },
+    what: enum { corr, sample, population, regr_avgx, regr_avgy, regr_intercept, regr_r2, regr_slope, regr_sxx, regr_sxy, regr_syy, regr_count },
     groups: std.ArrayList(One) = .empty,
 
     const One = struct { count: f64 = 0, x: f64 = 0, y: f64 = 0, xy: f64 = 0, xx: f64 = 0, yy: f64 = 0 };
@@ -609,12 +781,25 @@ const Pairs = struct {
     }
     fn finish(s: *Pairs, _: Allocator, group: usize) !Value {
         const one = s.groups.items[group];
+        if (s.what == .regr_count) return .{ .int = @intFromFloat(one.count) };
         if (one.count == 0 or (s.what == .sample and one.count == 1)) return .null;
-        return .{ .float = switch (s.what) {
-            .corr => one.xy / (@sqrt(one.xx) * @sqrt(one.yy)),
-            .sample => one.xy / (one.count - 1),
-            .population => one.xy / one.count,
-        } };
+        return .{
+            .float = switch (s.what) {
+                .corr => one.xy / (@sqrt(one.xx) * @sqrt(one.yy)),
+                .sample => one.xy / (one.count - 1),
+                .population => one.xy / one.count,
+                // The first argument is y there, and x here
+                .regr_avgx => one.y,
+                .regr_avgy => one.x,
+                .regr_sxx => one.yy,
+                .regr_syy => one.xx,
+                .regr_sxy => one.xy,
+                .regr_slope => one.xy / one.yy,
+                .regr_intercept => if (one.yy == 0) return .null else one.x - one.xy / one.yy * one.y,
+                .regr_r2 => if (one.yy == 0) return .null else if (one.xx == 0) 1 else one.xy / one.xx * (one.xy / one.yy),
+                .regr_count => unreachable,
+            },
+        };
     }
 };
 
@@ -889,11 +1074,22 @@ pub const Rows = struct {
         return s.parts.items[e.part][argument];
     }
 
-    pub const What = enum { list, string_agg, median, quantile_cont, quantile_disc, first, last, any_value };
+    fn medianOf(values: []f64) f64 {
+        std.mem.sortUnstable(f64, values, {}, struct {
+            fn f(_: void, a: f64, b: f64) bool {
+                return kernels.order(f64, a, b) == .lt;
+            }
+        }.f);
+        const low = values[(values.len - 1) / 2];
+        const high = values[values.len / 2];
+        return if (low == high) low else low + (high - low) / 2;
+    }
+
+    pub const What = enum { list, string_agg, median, quantile_cont, quantile_disc, first, last, any_value, mode, mad, entropy };
 
     pub fn finish(s: *const Rows, arena: Allocator, group: usize, what: What) Allocator.Error!Value {
         const entries = s.of(group);
-        if (entries.len == 0) return .null;
+        if (entries.len == 0) return if (what == .entropy) .{ .float = 0 } else .null;
         switch (what) {
             .first, .any_value => return s.array(entries[0], 0).get(arena, entries[0].row),
             .last => {
@@ -913,6 +1109,42 @@ pub const Rows = struct {
                     try out.appendSlice(arena, s.array(e, 0).value(.string, e.row));
                 }
                 return .{ .bytes = out.items };
+            },
+            // Equal ones side by side, and the first of them in front
+            .mode, .entropy => {
+                const sorted = try arena.dupe(Entry, entries);
+                std.mem.sort(Entry, sorted, s, struct {
+                    fn f(rows: *const Rows, a: Entry, b: Entry) bool {
+                        return eval.order(rows.array(a, 0), a.row, rows.array(b, 0), b.row) == .lt;
+                    }
+                }.f);
+                var most: usize = 0;
+                var best = sorted[0];
+                var sum: f64 = 0;
+                var start: usize = 0;
+                while (start < sorted.len) {
+                    const first = sorted[start];
+                    var end = start + 1;
+                    while (end < sorted.len and eval.order(s.array(first, 0), first.row, s.array(sorted[end], 0), sorted[end].row) == .eq) end += 1;
+                    const count = end - start;
+                    const is_earlier = first.part < best.part or (first.part == best.part and first.row < best.row);
+                    if (count > most or (count == most and is_earlier)) {
+                        most = count;
+                        best = first;
+                    }
+                    const share = @as(f64, @floatFromInt(count)) / @as(f64, @floatFromInt(sorted.len));
+                    sum -= share * @log2(share);
+                    start = end;
+                }
+                return if (what == .mode) s.array(best, 0).get(arena, best.row) else .{ .float = sum };
+            },
+            // The median of how far the values are from their median
+            .mad => {
+                const values = try arena.alloc(f64, entries.len);
+                for (values, entries) |*v, e| v.* = s.array(e, 0).value(.float64, e.row);
+                const middle = medianOf(values);
+                for (values) |*v| v.* = @abs(v.* - middle);
+                return .{ .float = medianOf(values) };
             },
             .median, .quantile_cont => {
                 const values = try arena.alloc(f64, entries.len);

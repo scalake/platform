@@ -55,14 +55,24 @@ fn addLocal(at: i64, v: Interval) RowError!i64 {
     return timestamp(@as(i64, try addMonths(dayOf(at), v.months)) + v.days, std.math.add(i64, timeOf(at), v.micros) catch return error.OutOfRange);
 }
 
-/// Months and days pass on the calendar of the zone, hours as they are.
-fn addInstant(ev: *Evaluator, at: i64, v: Interval) RowError!i64 {
+/// Months and days pass on the calendar of the zone, hours as they are. With a
+/// part below zero the hours go first, as in DuckDB.
+pub fn addInstant(ev: *Evaluator, at: i64, v: Interval) RowError!i64 {
+    const is_back = v.months < 0 or v.days < 0 or v.micros < 0;
     var out = at;
-    if (v.months != 0 or v.days != 0) {
-        const there = try types.text.toLocal(at, ev.zone);
-        out = try types.text.toInstant(try addLocal(there, .{ .months = v.months, .days = v.days }), ev.zone);
-    }
-    return timestamp(0, std.math.add(i64, out, v.micros) catch return error.OutOfRange);
+    if (is_back) out = try timestamp(0, std.math.add(i64, out, v.micros) catch return error.OutOfRange);
+    if (v.months != 0) out = try types.text.toInstant(try addLocal(try types.text.toLocal(out, ev.zone), .{ .months = v.months }), ev.zone);
+    out = try addDays(ev, out, v.days);
+    return if (is_back) out else timestamp(0, std.math.add(i64, out, v.micros) catch return error.OutOfRange);
+}
+
+/// Of a time that happens twice, the one with the offset that it had before
+fn addDays(ev: *Evaluator, at: i64, days: i32) RowError!i64 {
+    if (days == 0) return at;
+    const there = try types.text.toLocal(at, ev.zone);
+    const target = try addLocal(there, .{ .days = days });
+    const kept = target - (there - at);
+    return if (try types.text.toLocal(kept, ev.zone) == target) kept else types.text.toInstant(target, ev.zone);
 }
 
 pub fn negate(_: *Evaluator, v: Interval) RowError!Interval {
@@ -160,7 +170,7 @@ pub fn calculate(ev: *Evaluator, e: Expr, data: []const Datum, length: usize, co
 
 // Parts
 
-pub const Part = enum { year, quarter, month, day, week, dayofweek, isodow, dayofyear, hour, minute, second, millisecond, microsecond };
+pub const Part = enum { year, quarter, month, day, week, dayofweek, isodow, dayofyear, hour, minute, second, millisecond, microsecond, century, decade, millennium, era, isoyear, yearweek };
 
 fn isoDay(days: i32) i32 {
     return @mod(days + 3, 7) + 1;
@@ -192,6 +202,13 @@ fn partOf(comptime which: Part, days: i32, time: i64) i64 {
         .second => @rem(@divTrunc(time, second), 60),
         .millisecond => @divTrunc(@rem(time, minute), 1000),
         .microsecond => @rem(time, minute),
+        // There is no year 0, and the first century begins with year 1
+        .century => @divFloor(calendar.civilFromDays(days).year - 1, 100) + 1,
+        .millennium => @divFloor(calendar.civilFromDays(days).year - 1, 1000) + 1,
+        .decade => @divFloor(calendar.civilFromDays(days).year, 10),
+        .era => 1,
+        .isoyear => isoWeek(days).year,
+        .yearweek => @as(i64, isoWeek(days).year) * 100 + isoWeek(days).week,
     };
 }
 
@@ -213,6 +230,9 @@ pub fn part(comptime which: Part) *const fn (*Evaluator, Expr, []const Datum, us
                 .quarter => @divTrunc(@rem(v.months, 12), 3) + 1,
                 .month => @rem(v.months, 12),
                 .day => v.days,
+                .century => @divTrunc(v.months, 1200),
+                .decade => @divTrunc(v.months, 120),
+                .millennium => @divTrunc(v.months, 12_000),
                 .hour, .minute, .second, .millisecond, .microsecond => partOf(which, 0, v.micros),
                 // The registry has none of these
                 else => 0,
@@ -243,7 +263,7 @@ pub fn epoch(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!
     return (if (data[0].array.type == .interval) rows(F.ofInterval) else rows(F.ofTimestamp))(ev, e, data, length);
 }
 
-const Unit = enum { microsecond, millisecond, second, minute, hour, day, week, month, quarter, year, decade, century, millennium };
+pub const Unit = enum { microsecond, millisecond, second, minute, hour, day, week, month, quarter, year, decade, century, millennium };
 
 const units = std.StaticStringMapWithEql(Unit, std.ascii.eqlIgnoreCase).initComptime(.{
     .{ "microsecond", .microsecond }, .{ "microseconds", .microsecond }, .{ "us", .microsecond },
@@ -345,8 +365,79 @@ pub fn make(ev: *Evaluator, y: i64, month_or_none: ?i64, day_or_none: ?i64) RowE
     return calendar.daysFromCivil(@intCast(y), @intCast(m), @intCast(d));
 }
 
-pub fn epochMilliseconds(_: *Evaluator, at: i64) RowError!i64 {
+/// From a number to a timestamp, or back
+pub fn epochMilliseconds(ev: *Evaluator, at: i64) RowError!i64 {
+    // The nearest one, and of two the one away from 1970
+    if (ev.types.first != .int64) return @divTrunc(if (at < 0) at - 500 else at + 500, 1000);
     return std.math.mul(i64, at, 1000) catch error.OutOfRange;
+}
+
+pub fn epochMicroseconds(_: *Evaluator, at: i64) i64 {
+    return at;
+}
+pub fn epochNanoseconds(_: *Evaluator, at: i64) RowError!i64 {
+    return std.math.mul(i64, at, 1000) catch error.OutOfRange;
+}
+pub fn fromEpoch(_: *Evaluator, seconds: f64) RowError!i64 {
+    const micros = @round(seconds * second);
+    if (!(@abs(micros) < 9.2e18)) return error.OutOfRange;
+    return timestamp(0, @intFromFloat(micros));
+}
+
+pub fn dayName(ev: *Evaluator, at: i64) RowError![]const u8 {
+    return day_names[@intCast(@mod(@as(i64, dayOf(try local(ev, at))) + 4, 7))];
+}
+pub fn monthName(ev: *Evaluator, at: i64) RowError![]const u8 {
+    return month_names[calendar.civilFromDays(dayOf(try local(ev, at))).month - 1];
+}
+/// Days since noon in 4714 before Christ, here from midnight
+pub fn julian(ev: *Evaluator, at: i64) RowError!f64 {
+    const there = try local(ev, at);
+    return @as(f64, @floatFromInt(@as(i64, dayOf(there)) + 2_440_588)) + @as(f64, @floatFromInt(timeOf(there))) / day;
+}
+pub fn daysInMonth(ev: *Evaluator, at: i64) RowError!i64 {
+    const civil = calendar.civilFromDays(dayOf(try local(ev, at)));
+    return calendar.daysInMonth(civil.year, civil.month);
+}
+
+fn clock(ev: *Evaluator, h: i64, m: i64, s: f64) RowError!i64 {
+    const is_time = h >= 0 and h <= 23 and m >= 0 and m <= 59 and s >= 0 and s < 61;
+    // A leap second is the first of the next minute
+    const out = if (is_time) h * hour + m * minute + @as(i64, @intFromFloat(@round(s * second))) else day;
+    return if (out < day) out else wrong(ev, "there is no time {d}:{d}:{d}", .{ h, m, s });
+}
+pub fn makeTime(ev: *Evaluator, h: i64, m: i64, s: f64) RowError!i64 {
+    return clock(ev, h, m, s);
+}
+pub fn makeTimestamp(ev: *Evaluator, y: i64, month: i64, d: i64, h: i64, m: i64, s: f64) RowError!i64 {
+    return timestamp(try make(ev, y, month, d), try clock(ev, h, m, s));
+}
+pub fn fromMicroseconds(_: *Evaluator, at: i64) RowError!i64 {
+    return timestamp(0, at);
+}
+
+/// `to_days(3)` and its like
+pub fn intervalOf(comptime unit: Unit) @TypeOf(rows(epochMicroseconds)) {
+    return rows(struct {
+        fn f(_: *Evaluator, n: i64) RowError!Interval {
+            const count: struct { months: i64 = 0, days: i64 = 0, micros: i64 = 0 } = switch (unit) {
+                .day => .{ .days = 1 },
+                .week => .{ .days = 7 },
+                .month => .{ .months = 1 },
+                .quarter => .{ .months = 3 },
+                .year => .{ .months = 12 },
+                .decade => .{ .months = 120 },
+                .century => .{ .months = 1200 },
+                .millennium => .{ .months = 12_000 },
+                else => .{ .micros = unitMicros(unit).? },
+            };
+            return .{
+                .months = std.math.cast(i32, std.math.mul(i64, n, count.months) catch return error.OutOfRange) orelse return error.OutOfRange,
+                .days = std.math.cast(i32, std.math.mul(i64, n, count.days) catch return error.OutOfRange) orelse return error.OutOfRange,
+                .micros = std.math.mul(i64, n, count.micros) catch return error.OutOfRange,
+            };
+        }
+    }.f);
 }
 
 /// On the calendar of the session if it is an instant

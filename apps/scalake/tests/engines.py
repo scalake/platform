@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from multiprocessing import Pool
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import pyarrow as pa
@@ -130,8 +130,8 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         choices(folder)
     counts, failed = Counter(), 0
-    with Pool() as pool:
-        for count, failures in pool.imap_unordered(seed_run, range(SEED, SEED + 12)):
+    with ProcessPoolExecutor() as pool:
+        for count, failures in pool.map(seed_run, range(SEED, SEED + 12)):
             counts += count
             for failure in failures:
                 failed += 1

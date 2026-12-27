@@ -6,7 +6,7 @@ import random
 import re
 import sys
 from collections import Counter
-from multiprocessing import Pool
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import duckdb
@@ -375,8 +375,8 @@ def main():
         print(f"{name}: {len(queries)} queries, {bad} differ")
         failures += bad
     counts = Counter()
-    with Pool(8) as pool:
-        for count, bad in pool.imap_unordered(random_run, range(8)):
+    with ProcessPoolExecutor(8) as pool:
+        for count, bad in pool.map(random_run, range(8)):
             counts += count
             failures += len(bad)
             for text, difference in bad[:6]:

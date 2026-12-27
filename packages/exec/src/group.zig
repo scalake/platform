@@ -47,7 +47,7 @@ pub const Call = struct {
         };
         if (by_order) {
             const ordered = switch (what.?) {
-                .median, .quantile_cont, .quantile_disc => &.{},
+                .median, .quantile_cont, .quantile_disc, .mad, .entropy => &.{},
                 else => call.order_by,
             };
             c.how = .{ .rows = .{ .what = what.?, .rows = .{

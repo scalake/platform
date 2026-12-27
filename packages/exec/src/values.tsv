@@ -328,3 +328,15 @@ CAST(DATE '2024-01-01' AS TIMESTAMP)	2024-01-01 00:00:00
 CAST(TIMESTAMP '2024-01-01 13:00:00' AS DATE)	2024-01-01
 CAST(true AS INTEGER)	1
 CAST(1e20 AS BIGINT)	!this value is too large for BIGINT
+CAST(100 AS UTINYINT) * CAST(10 AS TINYINT) * 100	100000
+gcd(0, 0)	0
+jaro_similarity('aaaaaaaaaaaab', 'b')	0.0
+levenshtein('äb', 'bä')	2
+fdiv(-7.5, 2)	-4.0
+format_bytes(1048575)	1023.9 KiB
+make_time(2, 44, 60.5)	02:45:00.5
+make_time(23, 59, 60.5)	!there is no time 23:59:60.5
+factorial(-1)	!there is no factorial of -1
+sha256('abc')	ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+unhex('4A6f')	Jo
+dayname(DATE '2024-02-29')	Thursday

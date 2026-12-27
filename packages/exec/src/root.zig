@@ -24,6 +24,7 @@ test {
     _ = @import("kernels.zig");
     _ = @import("like.zig");
     _ = @import("regex.zig");
+    _ = @import("more.zig");
     _ = @import("spill.zig");
     _ = @import("optimize.zig");
     _ = prune;

@@ -16,7 +16,7 @@ import zlib
 from collections import Counter
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
-from multiprocessing import Pool
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import duckdb
@@ -478,6 +478,10 @@ def random_run(seed):
             failures.append((text, f"{len(mine)} rows, not {len(theirs)}"))
             continue
         bad = [i for i, (a, b) in enumerate(zip(mine, theirs)) if not same(a, b)]
+        if bad and "AS TIMESTAMPTZ)" in text and all(isinstance(mine[i], datetime) and mine[i].tzinfo and theirs[i] and theirs[i].timestamp() - mine[i].timestamp() == 3600 for i in bad):
+            # See differences.tsv
+            counts["of a time that happens twice DuckDB takes the second"] += 1
+            continue
         counts["different" if bad else "same"] += 1
         if bad:
             failures.append((text, f"different: {len(bad)} rows, as {mine[bad[0]]!r}, DuckDB has {theirs[bad[0]]!r}"))
@@ -1391,29 +1395,136 @@ def threads_run(seed):
     return counts, failures
 
 
+# Functions, each with arguments of its own
+
+NEW = {
+    # Name: kinds of the arguments
+    **{n: ["f"] for n in ("sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "cot", "even", "gamma", "lgamma", "isfinite", "signbit", "to_timestamp")},
+    **{n: ["f", "f"] for n in ("nextafter", "fdiv", "fmod")},
+    "factorial": ["tiny"], "gcd": ["int", "int"], "lcm": ["int", "int"],
+    **{n: ["s", "s"] for n in ("levenshtein", "editdist3", "damerau_levenshtein", "hamming", "jaccard", "jaro_similarity", "jaro_winkler_similarity")},
+    **{n: ["s"] for n in ("sha1", "sha256", "hex", "bin", "url_encode", "url_decode", "bit_length", "unicode", "ord", "regexp_escape", "parse_filename", "encode", "unhex", "from_hex", "from_base64")},
+    **{n: ["long"] for n in ("hex", "to_hex", "bin", "to_binary", "format_bytes", "formatReadableDecimalSize", "make_timestamp")},
+    **{n: ["blob"] for n in ("to_base64", "base64", "decode", "sha256")},
+    "translate": ["s", "s", "s"], "parse_filename ": ["s", "bool"], "jaro_similarity ": ["s", "s", "share"], "jaro_winkler_similarity ": ["s", "s", "share"],
+    **{n + suffix: [kind] for n in ("century", "decade", "millennium", "era", "isoyear", "yearweek", "dayname", "monthname", "julian", "epoch_us", "epoch_ns", "epoch_ms", "days_in_month") for suffix, kind in (("", "d"), (" ", "ts"), ("  ", "tz"))},
+    **{n + "   ": ["iv"] for n in ("century", "decade", "millennium")},
+    "make_time": ["hour", "sixty", "second"], "make_timestamp ": ["year", "month", "dayno", "hour", "sixty", "second"],
+    **{"to_" + n: ["small"] for n in ("microseconds", "milliseconds", "seconds", "minutes", "hours", "days", "weeks", "months", "quarters", "years", "decades", "centuries", "millennia")},
+}
+NEW_AGGREGATES = {
+    **{n: ["int"] for n in ("bit_and", "bit_or", "bit_xor", "entropy", "mode")}, "mode ": ["s"], "entropy ": ["s"],
+    **{n: ["tenth"] for n in ("product", "sem", "skewness", "kurtosis", "kurtosis_pop", "mad", "fsum", "favg", "kahan_sum")}, "geomean": ["share"],
+    **{n: ["tenth", "tenth"] for n in ("regr_avgx", "regr_avgy", "regr_count", "regr_intercept", "regr_r2", "regr_slope", "regr_sxx", "regr_sxy", "regr_syy", "wavg")},
+}
+NEW_KINDS = {
+    "f": ("DOUBLE", lambda r: r.choice([0.0, -0.0, 1.0, -1.0, 0.5, 2.0, 1e300, math.inf, -math.inf, math.nan, r.uniform(-3, 3), r.uniform(-60, 60)])),
+    "small": ("BIGINT", lambda r: r.choice([0, 1, 33, -1, r.randrange(-40, 40)])),
+    "tiny": ("INTEGER", lambda r: r.randrange(-3, 36)),
+    "int": ("BIGINT", lambda r: r.choice([0, 1, -1, r.randrange(-60, 60), r.randrange(-10**6, 10**6)])),
+    "long": ("BIGINT", lambda r: r.choice([0, 1, -1, 1023, 1024, 1536, 10**6, 2**62, -(2**40), r.randrange(-2**r.randrange(1, 50), 2**50)])),
+    "s": ("VARCHAR", lambda r: r.choice([*WORDS, "martha", "marhta", "kitten", "sitting", "DIXON", "DICKSONX", "abcdef", "4A6f", "f", "YWJj", "YQ==", "a/b.c/d.tar.gz", "\\x\\y.z", "%41%zz%", "%C3%A4", "".join(r.choice("abcAB%. ") for _ in range(r.randrange(9)))])),
+    "blob": ("BLOB", lambda r: r.choice([b"", b"abc", "ä".encode(), bytes(r.randrange(256) for _ in range(r.randrange(8)))])),
+    "bool": ("BOOLEAN", lambda r: r.random() < 0.5), "share": ("DOUBLE", lambda r: r.choice([0.5, 0.75, 0.9, 1.0, r.random() + 0.01])),
+    "tenth": ("DOUBLE", lambda r: r.choice([1.0, 2.0, r.randrange(-50, 50) / 8])),
+    "d": ("DATE", lambda r: r.choice([date(1, 1, 1), date(2000, 12, 31), date(2001, 1, 1), date(1900, 1, 1), date(9999, 12, 31), date(1970, 1, 1) + timedelta(days=r.randrange(-60000, 60000))])),
+    "ts": ("TIMESTAMP", lambda r: value(r, "TIMESTAMP")), "tz": ("TIMESTAMP WITH TIME ZONE", lambda r: value(r, "TIMESTAMP")), "iv": ("INTERVAL", lambda r: pa.MonthDayNano([r.randrange(-30000, 30000), 0, 0])),
+    "hour": ("BIGINT", lambda r: r.randrange(24)), "sixty": ("BIGINT", lambda r: r.randrange(61)), "second": ("DOUBLE", lambda r: r.randrange(61 * 8) / 8),
+    "year": ("BIGINT", lambda r: r.randrange(1900, 2100)), "month": ("BIGINT", lambda r: r.randrange(1, 14)), "dayno": ("BIGINT", lambda r: r.randrange(1, 33)),
+}
+
+
+def functions_run(seed):
+    """Row by row, so that one that fails hides no other"""
+    r, counts, failures = random.Random(seed), Counter(), []
+    zone = ["UTC", "Europe/Zurich"][seed % 2]
+    connection = duckdb.connect()
+    connection.execute(f"SET TimeZone = '{zone}'")
+    arrow = {**ARROW, "BLOB": pa.binary(), "VARCHAR": pa.string()}
+    ours = {**ARROW, "BLOB": pa.binary_view()}
+
+    def both(calls, kinds, rows, tail=""):
+        names = [f"a{i}" for i in range(len(kinds))] + ["k"]
+        kinds = [NEW_KINDS[k][0] for k in kinds] + ["BIGINT"]
+        t = pa.table({n: pa.array([row[i] for row in rows], arrow[k]) for i, (n, k) in enumerate(zip(names, kinds))})
+        session = Session(f"CREATE TABLE t ({', '.join(map(' '.join, zip(names, kinds)))});", {"t": t.cast(pa.schema([(n, ours[k]) for n, k in zip(names, kinds)]))}, zone)
+        connection.register("t", t)
+        text = f"SELECT {calls} FROM t{tail}"
+        mine = session.run(text, threads=r.choice([1, 3]))
+        try:
+            theirs = connection.sql(text).to_arrow_table()
+            theirs = list(zip(*[c.to_pylist() for c in theirs.columns]))
+        except (duckdb.Error, OverflowError, ValueError) as e:
+            theirs = f"{type(e).__name__}: {str(e).splitlines()[0]}"
+        return text, mine if isinstance(mine, str) else list(zip(*[c.to_pylist() for c in mine.columns])), theirs
+
+    def is_mode(rows, found):
+        """Of several that come as often any will do."""
+        for k, v in found:
+            often = Counter(x for x, group in rows if group == k and x is not None)
+            if v is None and often or v is not None and often[v] < max(often.values()):
+                return False
+        return True
+
+    def judge(name, given, mine, theirs):
+        if isinstance(mine, str) or isinstance(theirs, str):
+            alike = isinstance(mine, str) and isinstance(theirs, str)
+        else:
+            alike = len(mine) == len(theirs) and (is_mode(given, mine) if "mode(" in name else all(all(map(near, a, b)) for a, b in zip(sorted(mine, key=sort_key), sorted(theirs, key=sort_key))))
+        counts[name] += alike and not isinstance(mine, str)
+        counts["both fail" if alike and isinstance(mine, str) else "the same" if alike else "different"] += 1
+        if not alike:
+            if not isinstance(mine, str) and not isinstance(theirs, str):
+                found = list(zip(sorted(mine, key=sort_key), sorted(theirs, key=sort_key)))
+                mine, theirs = zip(*[(a, b) for a, b in found if not all(map(near, a, b))][:3] or [(len(mine), len(theirs))])
+            failures.append((name, str(given)[:200], f"{str(mine)[:200]}, DuckDB has {str(theirs)[:200]}"))
+
+    for name, kinds in NEW.items():
+        rows = [tuple(None if k != "bool" and r.random() < 0.04 else NEW_KINDS[k][1](r) for k in kinds) + (0,) for _ in range(60)]
+        call = f"{name.strip()}({', '.join(f'a{i}' for i in range(len(kinds)))})"
+        text, mine, theirs = both(call, kinds, rows)
+        if not isinstance(mine, str) and not isinstance(theirs, str):
+            judge(text, "all", mine, theirs)
+            continue
+        for row in rows[:12]:
+            _, mine, theirs = both(call, kinds, [row])
+            judge(text, row, mine, theirs)
+    for name, kinds in NEW_AGGREGATES.items():
+        for _ in range(4):
+            rows = [tuple(None if r.random() < 0.1 else NEW_KINDS[k][1](r) for k in kinds) + (r.randrange(8),) for _ in range(r.choice([1, 5, 40, 300]))]
+            call = f"{name.strip()}({', '.join(f'a{i}' for i in range(len(kinds)))})"
+            text, mine, theirs = both(f"k, {call}", kinds, rows, " GROUP BY k")
+            judge(text, rows, mine, theirs)
+    return counts, failures
+
+
 QUERIES = 2000
 SEED = int(os.environ.get("SEED", 0))
 
 
 def main():
-    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2", "selects", "subqueries", "windows", "regex", "optimizer", "threads", "spill"]
+    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2", "selects", "subqueries", "windows", "regex", "optimizer", "threads", "spill", "functions"]
     failed = check_values() if "values" in parts else 0
-    with Pool() as pool:
+    with ProcessPoolExecutor() as pool:
         for name in parts:
             if name == "values":
                 continue
             if name in SUITES:
-                results = pool.imap_unordered(logic_file, corpus(name))
+                results = pool.map(logic_file, corpus(name))
             else:
-                results = pool.imap_unordered({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "windows": windows_run, "regex": regex_run, "optimizer": optimizer_run, "threads": threads_run, "spill": spill_run}[name], range(SEED, SEED + 12))
+                results = pool.map({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "windows": windows_run, "regex": regex_run, "optimizer": optimizer_run, "threads": threads_run, "spill": spill_run, "functions": functions_run}[name], range(SEED, SEED + 12))
             counts, shown = Counter(), 0
             for count, failures in results:
-                counts += count
+                counts.update(count)
                 failed += len(failures)
                 for failure in failures:
                     if shown < (400 if "-v" in sys.argv else 40):
                         shown += 1
                         print(*failure, sep="\n  ")
+            for text in [k for k in counts if k.startswith("SELECT ")]:
+                if counts.pop(text) == 0:
+                    failed += 1
+                    print(text, "never gave a value", sep="\n  ")
             print(f"{name}:", dict(counts))
     sys.exit(failed > 0)
 

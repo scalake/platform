@@ -379,7 +379,10 @@ fn numbers(op: Arithmetic, l: Expr, r: Expr, a: DataType, b: DataType) ?Operatio
         const y = b.integerRange().?;
         for ([_]DataType{ .int8, .uint8, .int16, .uint16, .int32, .uint32, .int64, .uint64 }) |t| {
             const range = t.integerRange().?;
-            if (range.min <= @min(x.min, y.min) and range.max >= @max(x.max, y.max)) return .{ .left = t, .right = t, .result = t };
+            if (range.min > @min(x.min, y.min) or range.max < @max(x.max, y.max)) continue;
+            // With neither of the two types there is room for more, as in DuckDB
+            const out = if (t.eql(a) or t.eql(b)) t else .int64;
+            return .{ .left = out, .right = out, .result = out };
         }
     }
     // Only a cast literal has another type than it had

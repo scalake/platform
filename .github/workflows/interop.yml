@@ -28,7 +28,7 @@ jobs:
           - { package: bench, parts: planted }
           - { package: columnar }
           - { package: compress }
-          - { package: exec, parts: values random aggregates joins regex }
+          - { package: exec, parts: values random functions aggregates joins regex }
           - { package: exec, parts: sqllogictest }
           - { package: exec, parts: joins-1 }
           - { package: exec, parts: joins-2 }

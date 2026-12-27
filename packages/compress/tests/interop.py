@@ -5,7 +5,7 @@ import random
 import struct
 import sys
 import time
-from multiprocessing import Pool
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import pyarrow as pa
@@ -75,7 +75,7 @@ def compare(name):
 
 
 def main():
-    with Pool() as pool:
+    with ProcessPoolExecutor() as pool:
         checked = sum(pool.map(compare, CODECS))
     print(f"{checked} streams read, and ours read back, by the libraries in pyarrow {pa.__version__}")
 

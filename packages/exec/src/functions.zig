@@ -9,6 +9,7 @@ const casts = @import("casts.zig");
 const dates = @import("dates.zig");
 const eval = @import("eval.zig");
 const kernels = @import("kernels.zig");
+const more = @import("more.zig");
 const text = @import("like.zig");
 const regex = @import("regex.zig");
 const Array = columnar.Array;
@@ -180,6 +181,76 @@ const handlers: std.StaticStringMap(Handler) = .initComptime(.{
     .{ "map_keys", entries(0) },
     .{ "map_values", entries(1) },
     .{ "typeof", &typeOf },
+    .{ "sinh", float(std.math.sinh) },
+    .{ "cosh", float(std.math.cosh) },
+    .{ "tanh", float(std.math.tanh) },
+    .{ "asinh", float(std.math.asinh) },
+    .{ "acosh", float(std.math.acosh) },
+    .{ "atanh", float(more.atanh) },
+    .{ "cot", float(more.cotangent) },
+    .{ "even", float(more.even) },
+    .{ "gamma", float(more.gamma) },
+    .{ "lgamma", float(more.logGamma) },
+    .{ "isfinite", rows(more.isFinite) },
+    .{ "signbit", rows(more.signBit) },
+    .{ "nextafter", rows(more.nextAfter) },
+    .{ "fdiv", rows(more.divide) },
+    .{ "fmod", rows(more.floorMod) },
+    .{ "factorial", rows(more.factorial) },
+    .{ "gcd", rows(more.greatestDivisor) },
+    .{ "lcm", rows(more.leastMultiple) },
+    .{ "levenshtein", rows(more.levenshtein) },
+    .{ "damerau_levenshtein", rows(more.damerauLevenshtein) },
+    .{ "hamming", rows(more.hamming) },
+    .{ "jaccard", rows(more.jaccard) },
+    .{ "jaro_similarity", rows(more.jaroSimilarity) },
+    .{ "jaro_winkler_similarity", rows(more.jaroWinkler) },
+    .{ "sha1", rows(more.sha1) },
+    .{ "sha256", rows(more.sha256) },
+    .{ "hex", byKind(more.hexText, more.hexNumber) },
+    .{ "unhex", rows(more.unhex) },
+    .{ "bin", byKind(more.binaryText, more.binaryNumber) },
+    .{ "to_base64", rows(more.toBase64) },
+    .{ "from_base64", rows(more.fromBase64) },
+    .{ "encode", rows(more.encode) },
+    .{ "decode", rows(more.decode) },
+    .{ "url_encode", rows(more.urlEncode) },
+    .{ "url_decode", rows(more.urlDecode) },
+    .{ "bit_length", rows(more.bitLength) },
+    .{ "unicode", rows(more.unicode) },
+    .{ "translate", rows(more.translate) },
+    .{ "regexp_escape", rows(more.escapePattern) },
+    .{ "format_bytes", rows(more.formatBytes) },
+    .{ "formatreadabledecimalsize", rows(more.formatDecimalBytes) },
+    .{ "parse_filename", rows(more.fileName) },
+    .{ "century", dates.part(.century) },
+    .{ "decade", dates.part(.decade) },
+    .{ "millennium", dates.part(.millennium) },
+    .{ "era", dates.part(.era) },
+    .{ "isoyear", dates.part(.isoyear) },
+    .{ "yearweek", dates.part(.yearweek) },
+    .{ "epoch_us", rows(dates.epochMicroseconds) },
+    .{ "epoch_ns", rows(dates.epochNanoseconds) },
+    .{ "to_timestamp", rows(dates.fromEpoch) },
+    .{ "dayname", rows(dates.dayName) },
+    .{ "monthname", rows(dates.monthName) },
+    .{ "julian", rows(dates.julian) },
+    .{ "days_in_month", rows(dates.daysInMonth) },
+    .{ "make_time", rows(dates.makeTime) },
+    .{ "make_timestamp", &makeTimestamp },
+    .{ "to_microseconds", dates.intervalOf(.microsecond) },
+    .{ "to_milliseconds", dates.intervalOf(.millisecond) },
+    .{ "to_seconds", dates.intervalOf(.second) },
+    .{ "to_minutes", dates.intervalOf(.minute) },
+    .{ "to_hours", dates.intervalOf(.hour) },
+    .{ "to_days", dates.intervalOf(.day) },
+    .{ "to_weeks", dates.intervalOf(.week) },
+    .{ "to_months", dates.intervalOf(.month) },
+    .{ "to_quarters", dates.intervalOf(.quarter) },
+    .{ "to_years", dates.intervalOf(.year) },
+    .{ "to_decades", dates.intervalOf(.decade) },
+    .{ "to_centuries", dates.intervalOf(.century) },
+    .{ "to_millennia", dates.intervalOf(.millennium) },
 });
 
 // The generic loop
@@ -587,6 +658,17 @@ fn float(comptime f: anytype) Handler {
             return f(x);
         }
     }.run);
+}
+/// For text and bytes, or for a number
+fn byKind(comptime of_text: anytype, comptime of_number: anytype) Handler {
+    return &struct {
+        fn run(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
+            return (if (data[0].array.type == .int64) rows(of_number) else rows(of_text))(ev, e, data, length);
+        }
+    }.run;
+}
+fn makeTimestamp(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
+    return (if (data.len == 1) rows(dates.fromMicroseconds) else rows(dates.makeTimestamp))(ev, e, data, length);
 }
 fn squareRoot(x: f64) f64 {
     return @sqrt(x);

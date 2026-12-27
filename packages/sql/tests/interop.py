@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
-from multiprocessing import Pool
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import duckdb
@@ -271,7 +271,7 @@ def run_all(pool, rounds):
     failures = 0
     for name, count in rounds:
         results, kinds = Counter(), []
-        for _, seed, result, error in pool.imap_unordered(attempt, ((name, s) for s in range(count)), chunksize=50):
+        for _, seed, result, error in pool.map(attempt, ((name, s) for s in range(count)), chunksize=50):
             if error is None:
                 results[result] += 1
             else:
@@ -292,6 +292,6 @@ if __name__ == "__main__":
     logging.disable()  # sqlglot knows little of EXPLAIN and says so
     fuzzing = subprocess.Popen([PACKAGE / "zig-out/bin/fuzz", "10"])
     failed = check_benchmarks()
-    with Pool() as pool:
+    with ProcessPoolExecutor() as pool:
         failed += run_all(pool, (("query_round", int(sys.argv[1]) if len(sys.argv) > 1 else 20_000), ("statement_round", 5_000)))
     sys.exit(bool(failed or fuzzing.wait()))

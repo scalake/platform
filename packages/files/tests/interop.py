@@ -634,12 +634,12 @@ def planted_bound():
 
 
 def prune_part(half):
-    from multiprocessing import Pool
+    from concurrent.futures import ProcessPoolExecutor
 
     planted_bound()
     first, counts = int(os.environ.get("SEED", "0")), Counter()
-    with Pool(min(8, os.cpu_count())) as pool:
-        for c in pool.imap_unordered(pruning, [first + s for s in {None: range(40), 1: range(20), 2: range(20, 40)}[half]]):
+    with ProcessPoolExecutor(min(8, os.cpu_count())) as pool:
+        for c in pool.map(pruning, [first + s for s in {None: range(40), 1: range(20), 2: range(20, 40)}[half]]):
             counts += c
     print("prune:", json.dumps(dict(counts)), flush=True)
     assert counts["the same"] > (10000 if half is None else 5000) and counts["skipped"] > counts["row groups"] / 5 and counts["left out by a bloom filter"] > 500 and counts["rows skipped by it"] > counts["rows with a page index"] / 50 and counts["fails"] < counts["the same"] / 20, counts
@@ -713,25 +713,25 @@ def folder_queries(seed):
 
 
 def folders_part():
-    from multiprocessing import Pool
+    from concurrent.futures import ProcessPoolExecutor
 
     first, counts = int(os.environ.get("SEED", "0")), Counter()
-    with Pool(min(8, os.cpu_count())) as pool:
-        for c in pool.imap_unordered(folder_queries, range(first, first + 48)):
+    with ProcessPoolExecutor(min(8, os.cpu_count())) as pool:
+        for c in pool.map(folder_queries, range(first, first + 48)):
             counts += c
     print("folders:", json.dumps(dict(counts)), flush=True)
     assert counts["the same"] == 48 * 6 * 25 and counts["files skipped"] > counts["files"] / 10, counts
 
 
 def random_part(half):
-    from multiprocessing import Pool
+    from concurrent.futures import ProcessPoolExecutor
 
     different_files()
     first = int(os.environ.get("SEED", "0"))
     seeds = {None: range(24), 1: range(12), 2: range(12, 24)}[half]
     counts = Counter()
-    with Pool(min(8, os.cpu_count())) as pool:
-        for c in pool.imap_unordered(random_queries, [first + s for s in seeds]):
+    with ProcessPoolExecutor(min(8, os.cpu_count())) as pool:
+        for c in pool.map(random_queries, [first + s for s in seeds]):
             counts += c
     print("random queries:", json.dumps(dict(counts)), flush=True)
     assert all(counts[f"{kind} the same"] > 500 for kind in WANTED), counts

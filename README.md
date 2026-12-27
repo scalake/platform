@@ -45,7 +45,7 @@ These parts work today:
 - Keep what was read from S3 in memory, and with `--cache-dir` on disk, so that a second query fetches no data again. An object that changed is always read again.
 - Parse SQL, and point at the mistakes in it.
 - Plan a query: find its tables and columns, and the type of every result.
-- Calculate expressions on columns, with more than 100 SQL functions and operators, and regular expressions as in RE2.
+- Calculate expressions on columns, with more than 230 SQL functions, and regular expressions as in RE2.
 - Group and summarize rows with DISTINCT, FILTER, GROUPING SETS, ROLLUP and CUBE.
 - Keep to a memory limit with `--memory-limit`. Sorts, joins and most groupings that do not fit continue on disk.
 - Run queries on a local Parquet file faster with `--engine auto`. It uses [scaupdb](https://github.com/dbrrt/scaupdb) for the queries that both engines answer alike, and keeps what they read in memory.

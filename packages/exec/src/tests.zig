@@ -88,6 +88,27 @@ test "an hour that comes twice" {
     }
 }
 
+test "days and hours in a zone" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const zone = types.Zone.find("Europe/Zurich").?;
+    // 2024-10-26 02:15, and the same time a day later, which happens twice
+    const start: i64 = (1_729_900_800 + 900) * std.time.us_per_s;
+    const hour = std.time.us_per_hour;
+    for ([_]struct { i64, i64, types.Interval }{
+        .{ start, start + 24 * hour, .{ .days = 1 } },
+        // From winter time it is the second one
+        .{ start + 49 * hour, start + 25 * hour, .{ .days = -1 } },
+        // The hour goes last, unless something is below zero
+        .{ start + 24 * hour, start + 50 * hour, .{ .days = 1, .micros = hour } },
+        .{ start + 25 * hour, start + 49 * hour, .{ .days = 1, .micros = -hour } },
+        .{ start + 24 * hour, start, .{ .days = -1, .micros = hour } },
+    }) |case| {
+        var ev: eval.Evaluator = .{ .arena = arena_state.allocator(), .zone = zone };
+        try testing.expectEqual(case[1], try dates.addInstant(&ev, case[0], case[2]));
+    }
+}
+
 test "conditions protect what comes after them" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
