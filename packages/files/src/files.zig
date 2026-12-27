@@ -253,8 +253,6 @@ const Look = struct {
         if (t.kind == .iceberg) {
             if (paths.len != 1 or paths[0] != .bytes) return look.refuse("{s} takes one folder", .{if (shown.len == 0) "iceberg_scan" else shown});
             try look.loadIceberg(t, paths[0].bytes, null);
-            t.kind = .parquet;
-            t.file_columns = t.columns;
             t.source = .{ .context = t, .open = open, .split = Pieces.split };
             return .{ .name = if (request.name != null) shown else paths[0].bytes, .columns = t.columns, .source = &t.source };
         }
@@ -402,6 +400,7 @@ const Look = struct {
             out.* = .{ .name = try arena.dupe(u8, column.name), .type = try column.type.dupe(arena), .nullable = column.nullable };
         }
         t.columns = columns;
+        t.file_columns = columns;
         const list = try arena.alloc(File, opened.files.len);
         for (list, opened.files) |*file, key| {
             file.* = .{

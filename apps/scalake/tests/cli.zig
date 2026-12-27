@@ -93,6 +93,26 @@ test "a query over its memory limit goes on on disk" {
     try expectRun(&.{ "sql", "--spill-dir", exe, query }, .{ .code = 0, .stdout = "n\n300000\n" });
 }
 
+test "a table by its name" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\cd "$1" && "$0" sql "create table notes (id int, status text)" &&
+        \\"$0" sql "insert into notes values (1, 'open'), (2, 'done')" &&
+        \\"$0" sql --format csv "select status, id from notes where id > 1"
+    ;
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const program = buffer[0..try std.Io.Dir.cwd().realPathFile(testing.io, exe, &buffer)];
+    var dir: [256]u8 = undefined;
+    const result = try std.process.run(testing.allocator, testing.io, .{
+        .argv = &.{ "sh", "-c", script, program, try std.fmt.bufPrint(&dir, ".zig-cache/tmp/{s}", .{&tmp.sub_path}) },
+    });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    try testing.expectEqualStrings("", result.stderr);
+    try expectStream("status,id\ndone,2\n", result.stdout);
+}
+
 test "the cache can be set" {
     try expectRun(&.{ "sql", "--cache-memory", "0", "--cache-size", "1GB", "select 1 as x" }, .{ .code = 0, .stdout = "1" });
     try expectRun(&.{ "sql", "--cache-memory", "much", "select 1" }, .{ .code = 2, .stderr = "not a size" });
