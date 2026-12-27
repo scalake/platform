@@ -1,0 +1,14 @@
+.{
+    .name = .iceberg,
+    .version = "0.0.1",
+    .fingerprint = 0x4d1c8a4d560f2d45,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .types = .{ .path = "../types" },
+        .storage = .{ .path = "../storage" },
+        .compress = .{ .path = "../compress" },
+        .columnar = .{ .path = "../columnar" },
+        .parquet = .{ .path = "../parquet" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

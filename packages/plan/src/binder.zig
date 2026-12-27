@@ -1806,7 +1806,14 @@ const Binder = struct {
                 }
                 const parts = try b.arena.alloc([]const u8, path.len);
                 for (parts, path) |*p, n| p.* = n.text;
-                const found = try b.tables.table(b.arena, parts) orelse {
+                var version: ?i64 = null;
+                if (t.version) |expr| {
+                    version = switch (expr.kind) {
+                        .integer => std.fmt.parseInt(i64, expr.kind.integer, 10) catch return b.fail(expr.span, "VERSION AS OF needs a snapshot id", .{}),
+                        else => return b.fail(expr.span, "VERSION AS OF needs a snapshot id", .{}),
+                    };
+                }
+                const found = try b.tables.tableAt(b.arena, parts, version) orelse {
                     var names: std.ArrayList([]const u8) = .empty;
                     try names.appendSlice(b.arena, try b.tables.names(b.arena));
                     for (b.ctes.items) |c| try names.append(b.arena, c.name);

@@ -105,8 +105,10 @@ pub const SchemaElement = struct {
     converted_type: ?ConvertedType = null,
     scale: ?i32 = null,
     precision: ?i32 = null,
+    /// Iceberg and some other writers put the column id here.
+    field_id: ?i32 = null,
     logical_type: ?LogicalType = null,
-    pub const ids = .{ 1, 2, 3, 4, 5, 6, 7, 8, 10 };
+    pub const ids = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
 };
 
 pub const DataPageHeader = struct {

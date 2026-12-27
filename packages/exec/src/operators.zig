@@ -1055,7 +1055,7 @@ const TestCatalog = struct {
     fn function(_: *const anyopaque, arena: Allocator, request: plan.catalog.Request) plan.catalog.Error!plan.catalog.Answer {
         return @import("range.zig").table(arena, request);
     }
-    fn table(context: *const anyopaque, _: Allocator, _: []const []const u8) plan.catalog.Error!?plan.Table {
+    fn table(context: *const anyopaque, _: Allocator, _: []const []const u8, _: ?i64) plan.catalog.Error!?plan.Table {
         const self: *const TestCatalog = @ptrCast(@alignCast(context));
         return .{ .name = "t", .columns = &.{.{ .name = "x", .type = .int64, .nullable = false }}, .source = self.source };
     }

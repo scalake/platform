@@ -10,6 +10,7 @@
         .parquet = .{ .path = "../parquet" },
         .textfile = .{ .path = "../textfile" },
         .markdown = .{ .path = "../markdown" },
+        .iceberg = .{ .path = "../iceberg" },
         .sql = .{ .path = "../sql" },
         .plan = .{ .path = "../plan" },
         .exec = .{ .path = "../exec" },

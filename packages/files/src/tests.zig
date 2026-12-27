@@ -86,7 +86,7 @@ test "text files" {
         .{ "select * from read_csv('$/a/*.txt')", "no file is like '$/a/*.txt'" },
         .{ "select * from '$/e.csv'", "$/e.csv: there are no columns" },
         .{ "select * from read_parquet('$/c.tsv')", "$/c.tsv: this is no Parquet file, or it is cut off" },
-        .{ "select * from '$/a'", "'$/a' has no ending that says what it is. Use read_parquet, read_csv, read_json or markdown" },
+        .{ "select * from '$/a'", "'$/a' has no ending that says what it is. Use read_parquet, read_csv, read_json, markdown or iceberg_scan" },
         .{ "select * from read_csv('$/a/')", "'$/a/' names no file" },
         .{ "select * from read_csv()", "read_csv takes a path or a list of paths, and options by name" },
         .{ "select * from read_csv('$/a/1.csv', colour = 1)", "read_csv has no option colour" },

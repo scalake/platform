@@ -886,6 +886,10 @@ fn table(w: *Writer, t: ast.Table) Error!void {
             try w.writeByte(')');
         },
     }
+    if (t.version) |version| {
+        try w.writeAll(" VERSION AS OF ");
+        try expression(w, version.*);
+    }
     if (t.alias) |a| {
         try w.writeAll(" AS ");
         try name(w, a);

@@ -68,11 +68,12 @@ pub const Writer = struct {
         const own_fields = try arena.dupe(columnar.Field, fields);
         var elements: Elements = .{ .arena = arena };
         try elements.list.append(arena, .{ .name = "schema", .num_children = @intCast(fields.len) });
-        for (own_fields) |*field| {
+        for (own_fields, 0..) |*field, i| {
             field.name = try arena.dupe(u8, field.name);
             field.type = try field.type.dupe(arena);
             field.metadata = null;
             try elements.add(field.name, field.type, field.nullable);
+            elements.list.items[elements.list.items.len - 1].field_id = @intCast(i + 1);
         }
         // Parsed like a file's schema, so that the levels are what readers expect
         const columns = schema.columns(arena, elements.list.items) catch |err| return switch (err) {

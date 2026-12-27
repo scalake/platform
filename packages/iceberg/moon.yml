@@ -1,0 +1,35 @@
+$schema: 'https://moonrepo.dev/schemas/project.json'
+
+language: zig
+layer: library
+tags: [zig]
+dependsOn: [types, storage, compress, columnar, parquet]
+
+project:
+  title: Scalake Iceberg
+  description: Reads and writes Iceberg tables.
+
+fileGroups:
+  dependencies:
+    - /packages/{types,storage,compress,columnar,parquet}/src/**/*
+    - /packages/{types,storage,compress,columnar,parquet}/build.zig
+    - /packages/{types,storage,compress,columnar,parquet}/build.zig.zon
+
+tasks:
+  test:
+    inputs:
+      - group://dependencies
+
+  # DuckDB is a test tool and never ships.
+  interop:
+    description: Compare Iceberg reads and writes with DuckDB. Needs uv
+    script: >-
+      zig build -Dcpu=${ZIG_CPU:-native} &&
+      uv run --no-project --with duckdb==2.0.1 python tests/interop.py
+    deps:
+      - scalake:build
+    toolchains: system
+    inputs:
+      - group://zig
+      - group://dependencies
+      - /.prototools

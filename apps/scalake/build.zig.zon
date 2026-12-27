@@ -13,6 +13,7 @@
         .plan = .{ .path = "../../packages/plan" },
         .exec = .{ .path = "../../packages/exec" },
         .files = .{ .path = "../../packages/files" },
+        .authdog = .{ .path = "../../packages/authdog" },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

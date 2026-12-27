@@ -1508,6 +1508,15 @@ const Parser = struct {
             while (p.acceptKind(.@".")) try parts.append(p.arena, try p.readName(.any));
             result.kind = if (p.peek().kind == .@"(") .{ .function = try p.readCall(parts.items) } else .{ .name = parts.items };
         }
+        if (p.peek().kind == .word and std.ascii.eqlIgnoreCase(p.peek().text(p.source), "version")) {
+            _ = p.advance();
+            try p.expect(.as);
+            if (!(p.peek().kind == .word and std.ascii.eqlIgnoreCase(p.peek().text(p.source), "of"))) return p.unexpected("OF");
+            _ = p.advance();
+            result.version = try p.new(try p.expression());
+        } else if (p.peek().kind == .word and std.ascii.eqlIgnoreCase(p.peek().text(p.source), "timestamp") and p.ahead(1).keyword == .as) {
+            return p.fail(p.peek().span, "TIMESTAMP AS OF is not supported yet", .{});
+        }
         const has_as = p.accept(.as);
         if (has_as or isName(p.peek(), .free)) {
             if (result.alias != null) return p.fail(p.peek().span, "this table has a name already", .{});

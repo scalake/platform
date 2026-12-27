@@ -3,7 +3,7 @@ $schema: 'https://moonrepo.dev/schemas/project.json'
 language: zig
 layer: library
 tags: [zig]
-dependsOn: [types, columnar, compress, storage, parquet, textfile, markdown, sql, plan, exec]
+dependsOn: [types, columnar, compress, storage, parquet, textfile, markdown, iceberg, sql, plan, exec]
 
 project:
   title: Scalake files
@@ -11,9 +11,9 @@ project:
 
 fileGroups:
   dependencies:
-    - /packages/{types,columnar,compress,storage,parquet,textfile,markdown,sql,plan,exec}/src/**/*
-    - /packages/{types,columnar,compress,storage,parquet,textfile,markdown,sql,plan,exec}/build.zig
-    - /packages/{types,columnar,compress,storage,parquet,textfile,markdown,sql,plan,exec}/build.zig.zon
+    - /packages/{types,columnar,compress,storage,parquet,textfile,markdown,iceberg,sql,plan,exec}/src/**/*
+    - /packages/{types,columnar,compress,storage,parquet,textfile,markdown,iceberg,sql,plan,exec}/build.zig
+    - /packages/{types,columnar,compress,storage,parquet,textfile,markdown,iceberg,sql,plan,exec}/build.zig.zon
 
 tasks:
   test:

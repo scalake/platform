@@ -51,6 +51,27 @@ pub const Places = struct {
         p.arena.deinit();
     }
 
+    /// The folder of an Iceberg table. `path` must live as long as the result.
+    pub fn table(p: *Places, path: []const u8) Error!Place {
+        if (std.mem.indexOf(u8, path, "://")) |end| {
+            const scheme = path[0..end];
+            if (!std.mem.eql(u8, scheme, "s3")) return error.UnknownScheme;
+            const rest = path[end + 3 ..];
+            const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return error.InvalidPath;
+            if (slash == 0 or slash + 1 == rest.len) return error.InvalidPath;
+            const bucket = try p.bucketNamed(rest[0..slash]);
+            var prefix = rest[slash + 1 ..];
+            if (std.mem.endsWith(u8, prefix, "/")) prefix = prefix[0 .. prefix.len - 1];
+            if (prefix.len == 0) return error.InvalidPath;
+            return .{ .store = bucket.storage(), .base = path[0 .. end + 3 + slash + 1], .pattern = prefix };
+        }
+        var folder_path = path;
+        if (std.mem.endsWith(u8, folder_path, "/")) folder_path = folder_path[0 .. folder_path.len - 1];
+        if (folder_path.len == 0) return error.InvalidPath;
+        const folder = try p.folderNamed(folder_path);
+        return .{ .store = folder.local.storage(), .base = folder_path, .pattern = "" };
+    }
+
     /// `path` must live as long as the result.
     pub fn find(p: *Places, path: []const u8) Error!Place {
         if (std.mem.indexOf(u8, path, "://")) |end| {

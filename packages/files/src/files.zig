@@ -1,6 +1,7 @@
 const std = @import("std");
 const columnar = @import("columnar");
 const exec = @import("exec");
+const iceberg = @import("iceberg");
 const markdown = @import("markdown");
 const parquet = @import("parquet");
 const plan = @import("plan");
@@ -20,11 +21,18 @@ const Value = types.Value;
 /// threads. The environment has the settings for S3.
 pub const Files = struct {
     gpa: Allocator,
+    io: Io,
     places: places.Places,
     zone: types.Zone = .utc,
+    warehouse: []const u8,
 
     pub fn init(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map) Files {
-        return .{ .gpa = gpa, .places = .init(gpa, io, environ) };
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .places = .init(gpa, io, environ),
+            .warehouse = environ.get("SCALAKE_WAREHOUSE") orelse "warehouse",
+        };
     }
 
     pub fn deinit(f: *Files) void {
@@ -33,14 +41,88 @@ pub const Files = struct {
 
     /// The files must not move from here on.
     pub fn catalog(f: *Files) plan.Catalog {
-        return .{ .context = f, .vtable = &.{ .table = noTable, .names = noNames, .function = function } };
+        return .{ .context = f, .vtable = &.{ .table = namedTable, .names = tableNames, .function = function } };
     }
 
-    fn noTable(_: *const anyopaque, _: Allocator, _: []const []const u8) plan.catalog.Error!?plan.Table {
-        return null;
+    fn namedTable(context: *const anyopaque, arena: Allocator, path: []const []const u8, version: ?i64) plan.catalog.Error!?plan.Table {
+        const f: *Files = @ptrCast(@alignCast(@constCast(context)));
+        if (path.len != 1) return null;
+        const folder = std.fmt.allocPrint(arena, "{s}/{s}", .{ f.warehouse, path[0] }) catch return error.OutOfMemory;
+        var look: Look = .{ .files = f, .arena = arena };
+        const table = arena.create(Table) catch return error.OutOfMemory;
+        table.* = .{ .files = f, .kind = .iceberg };
+        look.loadIceberg(table, folder, version) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Refused => return null,
+            error.Unknown => return null,
+        };
+        table.source = .{ .context = table, .open = open, .split = Pieces.split };
+        return .{ .name = path[0], .columns = table.columns, .source = &table.source };
     }
-    fn noNames(_: *const anyopaque, _: Allocator) plan.catalog.Error![]const []const u8 {
-        return &.{};
+
+    fn tableNames(context: *const anyopaque, arena: Allocator) plan.catalog.Error![]const []const u8 {
+        const f: *Files = @ptrCast(@alignCast(@constCast(context)));
+        var dir = Io.Dir.cwd().openDir(f.io, f.warehouse, .{ .iterate = true }) catch return &.{};
+        defer dir.close(f.io);
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = dir.iterate();
+        while (it.next(f.io) catch return error.CatalogFailed) |entry| {
+            if (entry.kind != .directory) continue;
+            try names.append(arena, try arena.dupe(u8, entry.name));
+        }
+        return names.toOwnedSlice(arena);
+    }
+
+    pub fn createTable(f: *Files, name: []const u8, columns: []const Field, now_ms: i64) !void {
+        const folder = try std.fmt.allocPrint(f.gpa, "{s}/{s}", .{ f.warehouse, name });
+        defer f.gpa.free(folder);
+        Io.Dir.cwd().createDirPath(f.io, folder) catch return error.CatalogFailed;
+        const place = f.places.table(folder) catch return error.CatalogFailed;
+        const location = try absoluteLocation(f, folder);
+        defer f.gpa.free(location);
+        iceberg.write.create(f.gpa, f.io, place.store, place.pattern, location, columns, now_ms) catch |err| return switch (err) {
+            error.Exists => error.TableExists,
+            error.UnsupportedType => error.UnsupportedType,
+            else => error.CatalogFailed,
+        };
+    }
+
+    pub fn appendTable(f: *Files, name: []const u8, batches: []const *columnar.Batch, now_ms: i64) !void {
+        const folder = try std.fmt.allocPrint(f.gpa, "{s}/{s}", .{ f.warehouse, name });
+        defer f.gpa.free(folder);
+        const place = f.places.table(folder) catch |err| return switch (err) {
+            error.NotFound => error.NoSuchTable,
+            else => error.CatalogFailed,
+        };
+        const location = absoluteLocation(f, folder) catch return error.NoSuchTable;
+        defer f.gpa.free(location);
+        iceberg.write.append(f.gpa, f.io, place.store, place.pattern, location, batches, now_ms) catch |err| return switch (err) {
+            error.NotIceberg, error.MissingFile => error.NoSuchTable,
+            error.SchemaMismatch => error.SchemaMismatch,
+            else => error.CatalogFailed,
+        };
+    }
+
+    pub fn replaceTable(f: *Files, name: []const u8, batches: []const *columnar.Batch, now_ms: i64) !void {
+        const folder = try std.fmt.allocPrint(f.gpa, "{s}/{s}", .{ f.warehouse, name });
+        defer f.gpa.free(folder);
+        const place = f.places.table(folder) catch |err| return switch (err) {
+            error.NotFound => error.NoSuchTable,
+            else => error.CatalogFailed,
+        };
+        const location = absoluteLocation(f, folder) catch return error.NoSuchTable;
+        defer f.gpa.free(location);
+        iceberg.write.replace(f.gpa, f.io, place.store, place.pattern, location, batches, now_ms) catch |err| return switch (err) {
+            error.NotIceberg, error.MissingFile => error.NoSuchTable,
+            error.SchemaMismatch => error.SchemaMismatch,
+            else => error.CatalogFailed,
+        };
+    }
+
+    fn absoluteLocation(f: *Files, folder: []const u8) ![]u8 {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const n = Io.Dir.cwd().realPathFile(f.io, folder, &buffer) catch return error.CatalogFailed;
+        return std.fmt.allocPrint(f.gpa, "file://{s}", .{buffer[0..n]});
     }
 
     fn function(context: *const anyopaque, arena: Allocator, request: Request) plan.catalog.Error!plan.catalog.Answer {
@@ -55,13 +137,13 @@ pub const Files = struct {
     }
 };
 
-const Kind = enum { parquet, csv, json, markdown };
+const Kind = enum { parquet, csv, json, markdown, iceberg };
 
 const functions: std.StaticStringMap(Kind) = .initComptime(.{
     .{ "read_parquet", .parquet },   .{ "parquet_scan", .parquet }, .{ "read_csv", .csv },
     .{ "read_csv_auto", .csv },      .{ "read_json", .json },       .{ "read_json_auto", .json },
     .{ "read_ndjson", .json },       .{ "markdown", .markdown },    .{ "read_ndjson_auto", .json },
-    .{ "read_markdown", .markdown },
+    .{ "read_markdown", .markdown }, .{ "iceberg_scan", .iceberg },
 });
 
 pub const function_names = functions.keys();
@@ -108,7 +190,7 @@ const Look = struct {
 
     fn failed(look: *Look, path: []const u8, err: anyerror) Error {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return look.refuse("{s}: {s}", .{ path, describe(err) });
+        return look.refuse("{s}: {s}", .{ path, describeIceberg(err) orelse describe(err) });
     }
 
     fn table(look: *Look, request: Request) Error!plan.Table {
@@ -140,9 +222,16 @@ const Look = struct {
         } else {
             paths = &.{request.arguments[0].value};
             const path = paths[0].bytes;
-            t.kind = endings.get(std.fs.path.extension(path)) orelse
-                return look.refuse("'{s}' has no ending that says what it is. Use read_parquet, read_csv, read_json or markdown", .{path});
+            t.kind = endings.get(std.fs.path.extension(path)) orelse .iceberg;
             if (std.ascii.endsWithIgnoreCase(path, ".tsv")) t.csv.delimiter = '\t';
+        }
+
+        if (t.kind == .iceberg) {
+            if (paths.len != 1 or paths[0] != .bytes) return look.refuse("{s} takes one folder", .{if (shown.len == 0) "iceberg_scan" else shown});
+            try look.loadIceberg(t, paths[0].bytes, null);
+            t.kind = .parquet;
+            t.source = .{ .context = t, .open = open, .split = Pieces.split };
+            return .{ .name = if (request.name != null) shown else paths[0].bytes, .columns = t.columns, .source = &t.source };
         }
 
         var list: std.ArrayList(File) = .empty;
@@ -201,6 +290,36 @@ const Look = struct {
         }
     }
 
+    fn loadIceberg(look: *Look, t: *Table, path: []const u8, version: ?i64) Error!void {
+        const arena = look.arena;
+        const place = look.files.places.table(path) catch |err| return switch (err) {
+            error.UnknownScheme => look.refuse("'{s}': files are read from folders and from s3://", .{path}),
+            error.InvalidPath => look.refuse("'{s}' names no table", .{path}),
+            error.NotFound => look.refuse("'{s}': there is no such table", .{path}),
+            else => look.failed(path, err),
+        };
+        var opened = iceberg.Table.openAt(look.files.gpa, place.store, place.pattern, version) catch |err| {
+            if (err == error.NotIceberg) return look.refuse("'{s}' has no ending that says what it is. Use read_parquet, read_csv, read_json, markdown or iceberg_scan", .{path});
+            return look.failed(path, err);
+        };
+        defer opened.deinit();
+        const columns = try arena.alloc(Field, opened.columns.len);
+        for (columns, opened.columns) |*out, column| {
+            out.* = .{ .name = try arena.dupe(u8, column.name), .type = try column.type.dupe(arena), .nullable = column.nullable };
+        }
+        t.columns = columns;
+        const list = try arena.alloc(File, opened.files.len);
+        for (list, opened.files) |*file, key| {
+            file.* = .{
+                .store = place.store,
+                .key = try arena.dupe(u8, key),
+                .path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ std.mem.trimEnd(u8, place.base, "/"), key }),
+            };
+        }
+        t.list = list;
+        t.kind = .parquet;
+    }
+
     /// From the first file. The others must have the same.
     fn findColumns(look: *Look, t: *Table) Error!void {
         const gpa = look.files.gpa;
@@ -223,6 +342,7 @@ const Look = struct {
         const object = file.store.open(file.key) catch |err| return look.failed(file.path, err);
         defer object.close();
         switch (t.kind) {
+            .iceberg => unreachable,
             .parquet => {
                 var opened = parquet.File.openAs(gpa, object, t.parquet) catch |err| return look.failed(file.path, err);
                 defer opened.deinit();
@@ -270,6 +390,21 @@ fn describe(err: anyerror) []const u8 {
         error.TooManyColumns => "the front matter has too many different keys",
         error.InvalidOptions => "these options do not go together",
         else => @errorName(err),
+    };
+}
+
+fn describeIceberg(err: anyerror) ?[]const u8 {
+    return switch (err) {
+        error.NotIceberg => "this is no Iceberg table",
+        error.UnsupportedVersion => "this Iceberg format version is not supported yet",
+        error.UnsupportedDeletes => "Iceberg delete files are not supported yet",
+        error.UnsupportedFormat => "Iceberg data files other than Parquet are not supported yet",
+        error.UnsupportedType => "this Iceberg column type is not supported yet",
+        error.MissingFile => "an Iceberg metadata or data file is missing",
+        error.TooLong => "the Iceberg metadata is too large",
+        error.Corrupt => "the Iceberg metadata is damaged",
+        error.Unsupported => "this Iceberg metadata is not supported yet",
+        else => null,
     };
 }
 
@@ -352,6 +487,7 @@ const TableReader = struct {
         self.object = file.store.open(file.key) catch |err| return self.failed(ctx, err);
         const object = self.object.?;
         switch (t.kind) {
+            .iceberg => unreachable,
             .parquet => {
                 const opened = try openParquet(self.gpa, ctx, t, file, object, self.positions);
                 self.current = .{ .parquet = .{ .file = opened.file, .columns = opened.columns } };

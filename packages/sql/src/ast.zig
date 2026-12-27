@@ -185,6 +185,8 @@ pub const Table = struct {
     alias: ?Name = null,
     columns: []const Name = &.{},
     lateral: bool = false,
+    /// `VERSION AS OF` a snapshot id
+    version: ?*const Expr = null,
 
     pub const Kind = union(enum) {
         name: Path,

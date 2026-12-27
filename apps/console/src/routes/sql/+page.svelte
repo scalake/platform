@@ -55,7 +55,7 @@
 
 		<textarea
 			aria-label="SQL"
-			placeholder="SELECT * FROM sample.sales.orders"
+			placeholder="SELECT * FROM notes"
 			spellcheck="false"
 			autocapitalize="off"
 			bind:value={tab.sql}

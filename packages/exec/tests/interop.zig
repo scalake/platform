@@ -79,7 +79,7 @@ export fn spilled(s: *const Session) u64 {
 const Catalog = struct {
     session: *Session,
 
-    fn table(context: *const anyopaque, arena: Allocator, path: []const []const u8) plan.catalog.Error!?plan.Table {
+    fn table(context: *const anyopaque, arena: Allocator, path: []const []const u8, _: ?i64) plan.catalog.Error!?plan.Table {
         const s: *Session = @ptrCast(@alignCast(@constCast(context)));
         var found = try s.memory.catalog().table(arena, path) orelse return null;
         const kept = try arena.create(Kept);

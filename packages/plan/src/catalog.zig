@@ -33,14 +33,18 @@ pub const Catalog = struct {
 
     pub const VTable = struct {
         /// Null if there is none. The table lives as long as the arena.
-        table: *const fn (context: *const anyopaque, arena: Allocator, path: []const []const u8) Error!?Table,
+        table: *const fn (context: *const anyopaque, arena: Allocator, path: []const []const u8, version: ?i64) Error!?Table,
         /// Names to offer instead of an unknown one
         names: *const fn (context: *const anyopaque, arena: Allocator) Error![]const []const u8,
         function: *const fn (context: *const anyopaque, arena: Allocator, request: Request) Error!Answer = noFunction,
     };
 
     pub fn table(c: Catalog, arena: Allocator, path: []const []const u8) Error!?Table {
-        return c.vtable.table(c.context, arena, path);
+        return c.vtable.table(c.context, arena, path, null);
+    }
+
+    pub fn tableAt(c: Catalog, arena: Allocator, path: []const []const u8, version: ?i64) Error!?Table {
+        return c.vtable.table(c.context, arena, path, version);
     }
     pub fn function(c: Catalog, arena: Allocator, request: Request) Error!Answer {
         return c.vtable.function(c.context, arena, request);
@@ -90,7 +94,7 @@ pub const Memory = struct {
         return .{ .context = m, .vtable = &.{ .table = table, .names = names } };
     }
 
-    fn table(context: *const anyopaque, _: Allocator, path: []const []const u8) Error!?Table {
+    fn table(context: *const anyopaque, _: Allocator, path: []const []const u8, _: ?i64) Error!?Table {
         const m: *const Memory = @ptrCast(@alignCast(context));
         if (path.len != 1) return null;
         for (m.tables.items) |t| if (std.ascii.eqlIgnoreCase(t.name, path[0])) return t;

@@ -4,7 +4,7 @@ language: zig
 layer: application
 stack: backend
 tags: [zig]
-dependsOn: [core, types, columnar, compress, storage, parquet, textfile, markdown, sql, plan, exec, files]
+dependsOn: [core, types, columnar, compress, storage, parquet, textfile, markdown, iceberg, sql, plan, exec, files, authdog]
 
 project:
   title: scalake
@@ -12,9 +12,9 @@ project:
 
 fileGroups:
   dependencies:
-    - /packages/{core,types,columnar,compress,storage,parquet,textfile,markdown,sql,plan,exec,files}/src/**/*
-    - /packages/{core,types,columnar,compress,storage,parquet,textfile,markdown,sql,plan,exec,files}/build.zig
-    - /packages/{core,types,columnar,compress,storage,parquet,textfile,markdown,sql,plan,exec,files}/build.zig.zon
+    - /packages/{core,types,columnar,compress,storage,parquet,textfile,markdown,iceberg,sql,plan,exec,files,authdog}/src/**/*
+    - /packages/{core,types,columnar,compress,storage,parquet,textfile,markdown,iceberg,sql,plan,exec,files,authdog}/build.zig
+    - /packages/{core,types,columnar,compress,storage,parquet,textfile,markdown,iceberg,sql,plan,exec,files,authdog}/build.zig.zon
 
 tasks:
   build:

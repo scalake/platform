@@ -1,0 +1,401 @@
+//! `scalake serve`: answers SQL on localhost.
+
+const std = @import("std");
+const authdog = @import("authdog");
+const config_file = @import("config.zig");
+const identity_mod = @import("identity.zig");
+const Files = @import("files").Files;
+const Session = @import("session.zig").Session;
+const Exit = @import("cli.zig").Exit;
+const Io = std.Io;
+const Writer = Io.Writer;
+
+const cors = [_]std.http.Header{
+    .{ .name = "content-type", .value = "application/json" },
+    .{ .name = "access-control-allow-origin", .value = "*" },
+    .{ .name = "access-control-allow-headers", .value = "content-type, authorization" },
+    .{ .name = "access-control-allow-methods", .value = "GET, POST, OPTIONS" },
+};
+
+pub const usage =
+    \\Usage: scalake serve [options]
+    \\
+    \\Answers SQL on localhost. Shared binds wait for Authdog.
+    \\
+    \\Options:
+    \\  --bind ADDRESS   Address to listen on. Otherwise 127.0.0.1
+    \\  --port PORT      Port to listen on. Otherwise 8080
+    \\  --config FILE    Read bind, data directory, memory and storage keys
+    \\  -h, --help       Print this text
+    \\
+;
+
+pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, stderr: *Writer) Writer.Error!Exit {
+    var bind: []const u8 = "127.0.0.1";
+    var port: u16 = 8080;
+    var config_path: ?[]const u8 = null;
+    var bind_set = false;
+    var port_set = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            try stdout.writeAll(usage);
+            return .ok;
+        }
+        if (std.mem.eql(u8, arg, "--bind")) {
+            i += 1;
+            if (i == args.len) return refuse(stderr, "--bind needs an address");
+            bind = args[i];
+            bind_set = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--port")) {
+            i += 1;
+            if (i == args.len) return refuse(stderr, "--port needs a number");
+            port = std.fmt.parseInt(u16, args[i], 10) catch return refuse(stderr, "--port is not a number");
+            port_set = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--config")) {
+            i += 1;
+            if (i == args.len) return refuse(stderr, "--config needs a file");
+            config_path = args[i];
+            continue;
+        }
+        try stderr.print("scalake serve: unexpected argument '{s}'\n", .{arg});
+        return .usage;
+    }
+    if (config_path) |path| {
+        const loaded = config_file.load(init.gpa, init.io, path) catch {
+            try stderr.print("scalake serve: cannot read config '{s}'\n", .{path});
+            return .failure;
+        };
+        if (!bind_set) if (loaded.bind) |value| {
+            bind = value;
+        };
+        if (!port_set) if (loaded.port) |value| {
+            port = value;
+        };
+        if (loaded.data_dir) |value| init.environ_map.put("SCALAKE_WAREHOUSE", value) catch return refuse(stderr, "out of memory");
+        if (loaded.aws_access_key_id) |value| init.environ_map.put("AWS_ACCESS_KEY_ID", value) catch return refuse(stderr, "out of memory");
+        if (loaded.aws_secret_access_key) |value| init.environ_map.put("AWS_SECRET_ACCESS_KEY", value) catch return refuse(stderr, "out of memory");
+        if (loaded.aws_region) |value| init.environ_map.put("AWS_REGION", value) catch return refuse(stderr, "out of memory");
+        if (loaded.memory_limit) |value| {
+            if (sizeOf(value) == null) {
+                try stderr.writeAll("scalake serve: memory_limit is not a size such as 16GB\n");
+                return .usage;
+            }
+            init.environ_map.put("SCALAKE_MEMORY_LIMIT", value) catch return refuse(stderr, "out of memory");
+        }
+    }
+    if (!isLocal(bind) and init.environ_map.get("SCALAKE_DOCKER") == null and init.environ_map.get("AUTHDOG_URL") == null) {
+        try stderr.writeAll("scalake serve: binding off localhost needs Authdog\n");
+        return .failure;
+    }
+    if (init.environ_map.get("SCALAKE_USER_COUNT")) |count| {
+        const n = std.fmt.parseInt(u32, count, 10) catch 1;
+        if (n > 1 and init.environ_map.get("AUTHDOG_URL") == null) {
+            try stderr.writeAll("scalake serve: a second user needs Authdog\n");
+            return .failure;
+        }
+    }
+
+    var address = Io.net.IpAddress.parse(bind, port) catch {
+        try stderr.print("scalake serve: cannot read {s}:{d}\n", .{ bind, port });
+        return .usage;
+    };
+    var listener = address.listen(init.io, .{}) catch {
+        try stderr.print("scalake serve: cannot listen on {s}:{d}\n", .{ bind, port });
+        return .failure;
+    };
+    defer listener.deinit(init.io);
+    const identity = identity_mod.load(init.gpa, init.io, init.environ_map) catch {
+        try stderr.writeAll("scalake serve: cannot keep the local identity\n");
+        return .failure;
+    };
+    var authdog_client: ?authdog.AuthdogClient = null;
+    defer if (authdog_client) |*client| client.deinit();
+    if (init.environ_map.get("AUTHDOG_URL")) |url| {
+        authdog_client = authdog.AuthdogClient.init(init.gpa, .{ .base_url = url, .io = init.io }) catch {
+            try stderr.writeAll("scalake serve: cannot start the Authdog client\n");
+            return .failure;
+        };
+    }
+    try stdout.print("scalake serve on http://{s}:{d} as {s}\n", .{ bind, listener.socket.address.getPort(), identity.user });
+    try stdout.flush();
+
+    while (true) {
+        const stream = listener.accept(init.io) catch return .failure;
+        defer stream.close(init.io);
+        handle(init, stream, identity, if (authdog_client) |*client| client else null) catch {};
+    }
+}
+
+fn handle(init: std.process.Init, stream: Io.net.Stream, identity: identity_mod.Identity, authdog_client: ?*authdog.AuthdogClient) !void {
+    var in_buffer: [16 << 10]u8 = undefined;
+    var out_buffer: [16 << 10]u8 = undefined;
+    var reader = stream.reader(init.io, &in_buffer);
+    var writer = stream.writer(init.io, &out_buffer);
+    var server: std.http.Server = .init(&reader.interface, &writer.interface);
+    while (true) {
+        var request = server.receiveHead() catch return;
+        const target = request.head.target;
+        if (request.head.method == .OPTIONS) {
+            try request.respond("", .{ .extra_headers = &cors });
+            continue;
+        }
+        if (request.head.method == .GET and std.mem.eql(u8, target, "/health")) {
+            try request.respond("{\"ok\":true}\n", .{ .extra_headers = &cors });
+            continue;
+        }
+        if (authdog_client) |client| {
+            const header = authorization(&request) orelse {
+                try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = &cors });
+                continue;
+            };
+            const prefix = "Bearer ";
+            if (header.len <= prefix.len or !std.ascii.startsWithIgnoreCase(header, prefix)) {
+                try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = &cors });
+                continue;
+            }
+            const info = client.getUserInfo(header[prefix.len..]) catch {
+                try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = &cors });
+                continue;
+            };
+            defer info.deinit();
+            if (request.head.method == .GET and std.mem.eql(u8, target, "/v1/whoami")) {
+                var body: Writer.Allocating = .init(init.gpa);
+                defer body.deinit();
+                try body.writer.writeAll("{\"user\":");
+                try jsonString(&body.writer, info.user.user_name);
+                try body.writer.writeAll("}\n");
+                try request.respond(body.written(), .{ .extra_headers = &cors });
+                continue;
+            }
+        } else {
+            if (request.head.method == .GET and std.mem.eql(u8, target, "/v1/local-session")) {
+                var body: Writer.Allocating = .init(init.gpa);
+                defer body.deinit();
+                try body.writer.writeAll("{\"user\":");
+                try jsonString(&body.writer, identity.user);
+                try body.writer.writeAll(",\"token\":");
+                try jsonString(&body.writer, identity.token);
+                try body.writer.writeAll("}\n");
+                try request.respond(body.written(), .{ .extra_headers = &cors });
+                continue;
+            }
+            if (!identity_mod.authorized(identity, authorization(&request))) {
+                try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = &cors });
+                continue;
+            }
+            if (request.head.method == .GET and std.mem.eql(u8, target, "/v1/whoami")) {
+                var body: Writer.Allocating = .init(init.gpa);
+                defer body.deinit();
+                try body.writer.writeAll("{\"user\":");
+                try jsonString(&body.writer, identity.user);
+                try body.writer.writeAll("}\n");
+                try request.respond(body.written(), .{ .extra_headers = &cors });
+                continue;
+            }
+        }
+        if (request.head.method == .GET and (std.mem.eql(u8, target, "/v1/catalogs") or std.mem.eql(u8, target, "/v1/tables"))) {
+            const body = try catalogJson(init, std.mem.eql(u8, target, "/v1/tables"));
+            defer init.gpa.free(body);
+            try request.respond(body, .{ .extra_headers = &cors });
+            continue;
+        }
+        if (request.head.method == .GET and std.mem.startsWith(u8, target, "/v1/tables/")) {
+            const name = target["/v1/tables/".len..];
+            const body = tableJson(init, name) catch {
+                try request.respond("{\"error\":\"no such table\"}\n", .{ .status = .not_found, .extra_headers = &cors });
+                continue;
+            };
+            defer init.gpa.free(body);
+            try request.respond(body, .{ .extra_headers = &cors });
+            continue;
+        }
+        if (request.head.method == .POST and (std.mem.eql(u8, target, "/v1/sql") or std.mem.eql(u8, target, "/sql"))) {
+            var body_buffer: [64 << 10]u8 = undefined;
+            const body_reader = try request.readerExpectContinue(&body_buffer);
+            const sql = body_reader.allocRemaining(init.gpa, .limited(1 << 20)) catch {
+                try request.respond("{\"error\":\"the query is too long\"}\n", .{ .status = .payload_too_large, .extra_headers = &cors });
+                continue;
+            };
+            defer init.gpa.free(sql);
+            var out: Writer.Allocating = .init(init.gpa);
+            defer out.deinit();
+            var err: Writer.Allocating = .init(init.gpa);
+            defer err.deinit();
+            var session: Session = .{
+                .gpa = init.gpa,
+                .io = init.io,
+                .environ = init.environ_map,
+                .out = &out.writer,
+                .err = &err.writer,
+                .out_is_terminal = false,
+                .err_is_terminal = false,
+                .interactive = false,
+                .format = .json,
+                .max_rows = 0,
+                .threads = 1,
+                .memory_limit = if (init.environ_map.get("SCALAKE_MEMORY_LIMIT")) |value| sizeOf(value) else null,
+            };
+            const outcome = try session.run(sql);
+            if (outcome != .done) {
+                var message: Writer.Allocating = .init(init.gpa);
+                defer message.deinit();
+                try message.writer.writeAll("{\"error\":");
+                try jsonString(&message.writer, std.mem.trim(u8, err.written(), " \n"));
+                try message.writer.writeAll("}\n");
+                try request.respond(message.written(), .{ .status = .bad_request, .extra_headers = &cors });
+                continue;
+            }
+            const result = try resultJson(init.gpa, out.written());
+            defer init.gpa.free(result);
+            try request.respond(result, .{ .extra_headers = &cors });
+            continue;
+        }
+        try request.respond("{\"error\":\"no such path\"}\n", .{ .status = .not_found, .extra_headers = &cors });
+    }
+}
+
+fn catalogJson(init: std.process.Init, tables_only: bool) ![]u8 {
+    var files: Files = .init(init.gpa, init.io, init.environ_map);
+    defer files.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
+    defer arena_state.deinit();
+    const names = try files.catalog().names(arena_state.allocator());
+    var out: Writer.Allocating = .init(init.gpa);
+    errdefer out.deinit();
+    if (tables_only) {
+        try out.writer.writeByte('[');
+        for (names, 0..) |name, i| {
+            if (i > 0) try out.writer.writeByte(',');
+            try out.writer.writeAll("{\"catalog\":\"scalake\",\"schema\":\"main\",\"table\":");
+            try jsonString(&out.writer, name);
+            try out.writer.writeAll(",\"comment\":\"\",\"rows\":0,\"columns\":0,\"reads\":0}");
+        }
+        try out.writer.writeAll("]\n");
+    } else {
+        try out.writer.writeAll("[{\"name\":\"scalake\",\"schemas\":[{\"name\":\"main\",\"tables\":[");
+        for (names, 0..) |name, i| {
+            if (i > 0) try out.writer.writeByte(',');
+            try jsonString(&out.writer, name);
+        }
+        try out.writer.writeAll("]}]}]\n");
+    }
+    return out.toOwnedSlice();
+}
+
+fn tableJson(init: std.process.Init, name: []const u8) ![]u8 {
+    var files: Files = .init(init.gpa, init.io, init.environ_map);
+    defer files.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
+    defer arena_state.deinit();
+    const table = try files.catalog().table(arena_state.allocator(), &.{name}) orelse return error.NoSuchTable;
+    var out: Writer.Allocating = .init(init.gpa);
+    errdefer out.deinit();
+    try out.writer.writeAll("{\"catalog\":\"scalake\",\"schema\":\"main\",\"table\":");
+    try jsonString(&out.writer, name);
+    try out.writer.writeAll(",\"comment\":\"\",\"columns\":[");
+    for (table.columns, 0..) |column, i| {
+        if (i > 0) try out.writer.writeByte(',');
+        try out.writer.writeAll("{\"name\":");
+        try jsonString(&out.writer, column.name);
+        try out.writer.writeAll(",\"type\":");
+        var type_text: Writer.Allocating = .init(init.gpa);
+        defer type_text.deinit();
+        try @import("plan").coerce.write(&type_text.writer, column.type);
+        try jsonString(&out.writer, type_text.written());
+        try out.writer.writeByte('}');
+    }
+    try out.writer.writeAll("],\"sample\":{\"columns\":[],\"rows\":[]}}\n");
+    return out.toOwnedSlice();
+}
+
+fn resultJson(gpa: std.mem.Allocator, lines: []const u8) ![]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var columns: std.ArrayList([]const u8) = .empty;
+    var rows: std.ArrayList(std.json.Value) = .empty;
+    var it = std.mem.splitScalar(u8, lines, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, arena, line, .{});
+        if (parsed.value != .object) continue;
+        if (columns.items.len == 0) {
+            var keys = parsed.value.object.iterator();
+            while (keys.next()) |entry| try columns.append(arena, entry.key_ptr.*);
+        }
+        try rows.append(arena, parsed.value);
+    }
+    var out: Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    try out.writer.writeAll("{\"columns\":[");
+    for (columns.items, 0..) |name, i| {
+        if (i > 0) try out.writer.writeByte(',');
+        try out.writer.writeAll("{\"name\":");
+        try jsonString(&out.writer, name);
+        try out.writer.writeAll(",\"type\":\"VARCHAR\"}");
+    }
+    try out.writer.writeAll("],\"rows\":[");
+    for (rows.items, 0..) |row, i| {
+        if (i > 0) try out.writer.writeByte(',');
+        try out.writer.writeByte('[');
+        for (columns.items, 0..) |name, j| {
+            if (j > 0) try out.writer.writeByte(',');
+            const value = row.object.get(name) orelse std.json.Value{ .null = {} };
+            try std.json.Stringify.value(value, .{}, &out.writer);
+        }
+        try out.writer.writeByte(']');
+    }
+    try out.writer.writeAll("]}\n");
+    return out.toOwnedSlice();
+}
+
+fn authorization(request: *std.http.Server.Request) ?[]const u8 {
+    var it = request.iterateHeaders();
+    while (it.next()) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) return header.value;
+    }
+    return null;
+}
+
+fn jsonString(w: *Writer, text: []const u8) Writer.Error!void {
+    try w.writeByte('"');
+    for (text) |c| {
+        switch (c) {
+            '"' => try w.writeAll("\\\""),
+            '\\' => try w.writeAll("\\\\"),
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            else => try w.writeByte(c),
+        }
+    }
+    try w.writeByte('"');
+}
+
+fn isLocal(bind: []const u8) bool {
+    return std.mem.eql(u8, bind, "127.0.0.1") or std.mem.eql(u8, bind, "localhost") or std.mem.eql(u8, bind, "::1");
+}
+
+fn refuse(stderr: *Writer, message: []const u8) Writer.Error!Exit {
+    try stderr.print("scalake serve: {s}\n", .{message});
+    return .usage;
+}
+
+fn sizeOf(text: []const u8) ?u64 {
+    if (text.len == 0) return null;
+    const unit = text[text.len - 1];
+    const digits = if (std.ascii.isDigit(unit)) text else text[0 .. text.len - 1];
+    const n = std.fmt.parseInt(u64, digits, 10) catch return null;
+    const scale: u64 = switch (std.ascii.toUpper(unit)) {
+        'K' => 1 << 10,
+        'M' => 1 << 20,
+        'G' => 1 << 30,
+        else => if (std.ascii.isDigit(unit)) 1 else return null,
+    };
+    return n * scale;
+}

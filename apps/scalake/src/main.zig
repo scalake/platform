@@ -38,5 +38,9 @@ test {
     _ = @import("complete.zig");
     _ = @import("output.zig");
     _ = @import("session.zig");
+    _ = @import("dml.zig");
+    _ = @import("serve.zig");
+    _ = @import("config.zig");
+    _ = @import("identity.zig");
     _ = @import("shell.zig");
 }

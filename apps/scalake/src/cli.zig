@@ -3,18 +3,20 @@
 
 const std = @import("std");
 const core = @import("core");
+const serve = @import("serve.zig");
 const shell = @import("shell.zig");
 const Writer = std.Io.Writer;
 
 pub const Exit = enum(u8) { ok = 0, failure = 1, usage = 2, cancelled = 130 };
 
-const Command = enum { help, sql, version };
+const Command = enum { help, sql, serve, version };
 
 const usage =
     \\Usage: scalake <command>
     \\
     \\Commands:
     \\  sql      Query files, in a terminal or with a script
+    \\  serve    Answer SQL on localhost
     \\  version  Print the version, commit, Zig version and target
     \\  help     Print this text
     \\
@@ -29,10 +31,11 @@ pub fn run(init: std.process.Init, args: []const []const u8, commit: ?[]const u8
     const command = parse(args[0]) orelse
         return refuse(stderr, "unknown command", args[0]);
     if (command == .sql) return shell.run(init, args[1..], stdout, stderr);
+    if (command == .serve) return serve.run(init, args[1..], stdout, stderr);
     if (args.len > 1) return refuse(stderr, "unexpected argument", args[1]);
 
     switch (command) {
-        .sql => unreachable,
+        .sql, .serve => unreachable,
         .help => try stdout.writeAll(usage),
         .version => try stdout.print("{f}", .{core.Version{ .commit = commit }}),
     }

@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) void {
 fn module(b: *std.Build, path: []const u8, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, public: bool) *std.Build.Module {
     const options: std.Build.Module.CreateOptions = .{ .root_source_file = b.path(path), .target = target, .optimize = optimize };
     const out = if (public) b.addModule("files", options) else b.createModule(options);
-    for ([_][]const u8{ "types", "columnar", "storage", "parquet", "textfile", "markdown", "sql", "plan", "exec" }) |name| {
+    for ([_][]const u8{ "types", "columnar", "storage", "parquet", "textfile", "markdown", "iceberg", "sql", "plan", "exec" }) |name| {
         out.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
     }
     return out;

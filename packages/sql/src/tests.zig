@@ -67,6 +67,7 @@ test "definitions and changes" {
         .{ "alter table t alter a type bigint", "ALTER TABLE t ALTER COLUMN a SET DATA TYPE bigint" },
         .{ "drop table if exists a, b cascade", "DROP TABLE IF EXISTS a, b CASCADE" },
         .{ "explain analyze select 1", "EXPLAIN ANALYZE SELECT 1" },
+        .{ "select * from notes version as of 12", "SELECT * FROM notes VERSION AS OF 12" },
     });
 }
 

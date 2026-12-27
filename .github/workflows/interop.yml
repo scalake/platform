@@ -42,6 +42,7 @@ jobs:
           - { package: files, parts: groups clickbench }
           - { package: files, parts: queries prune-1 }
           - { package: files, parts: prune-2 }
+          - { package: iceberg }
           - { package: markdown }
           - { package: parquet, parts: read write }
           - { package: parquet, parts: sizes }

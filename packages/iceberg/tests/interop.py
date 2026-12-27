@@ -1,0 +1,236 @@
+"""Compare Iceberg reads and writes with DuckDB."""
+
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+import duckdb
+
+ROOT = Path(__file__).resolve().parents[3]
+SCALAKE = ROOT / "apps/scalake/zig-out/bin/scalake"
+
+
+def write_table(folder: Path) -> None:
+    con = duckdb.connect()
+    con.execute("INSTALL iceberg; LOAD iceberg;")
+    con.execute(
+        "CREATE TABLE notes AS SELECT * FROM (VALUES (1, 'open', 'Ada'), (2, 'done', 'Lin')) t(id, status, owner)"
+    )
+    con.execute(f"COPY notes TO '{folder}' (FORMAT ICEBERG)")
+
+
+def scalake_rows(sql: str) -> str:
+    result = subprocess.run(
+        [str(SCALAKE), "sql", "--format", "json", sql],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise SystemExit(result.stderr or result.stdout)
+    return result.stdout
+
+
+def main() -> None:
+    if not SCALAKE.exists():
+        raise SystemExit(f"build the binary first: {SCALAKE}")
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / "notes"
+        write_table(folder)
+        con = duckdb.connect()
+        con.execute("INSTALL iceberg; LOAD iceberg;")
+        expected = con.execute(
+            f"SELECT id, status, owner FROM iceberg_scan('{folder}') ORDER BY id"
+        ).fetchall()
+        printed = scalake_rows(
+            f"select id, status, owner from iceberg_scan('{folder}') order by id"
+        )
+        got = [
+            tuple(json.loads(line)[k] for k in ("id", "status", "owner"))
+            for line in printed.splitlines()
+            if line
+        ]
+        if got != expected:
+            raise SystemExit(f"rows differ:\n scalake {got}\n duckdb {expected}")
+        folder_rows = scalake_rows(f"select id from '{folder}' order by id")
+        ids = [json.loads(line)["id"] for line in folder_rows.splitlines() if line]
+        if ids != [1, 2]:
+            raise SystemExit(f"folder read differs: {ids}")
+        missing = subprocess.run(
+            [str(SCALAKE), "sql", f"select * from iceberg_scan('{folder}-missing')"],
+            capture_output=True,
+            text=True,
+        )
+        if missing.returncode == 0 or "no such table" not in (missing.stderr + missing.stdout):
+            raise SystemExit(f"missing table was not refused: {missing.stderr}")
+
+        written = Path(tmp) / "written"
+        env = {**os.environ, "SCALAKE_WAREHOUSE": str(written)}
+        created = subprocess.run(
+            [str(SCALAKE), "sql", "create table notes (id int, status text, owner text)"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if created.returncode != 0:
+            raise SystemExit(created.stderr or created.stdout)
+        inserted = subprocess.run(
+            [
+                str(SCALAKE),
+                "sql",
+                "insert into notes values (1, 'open', 'Ada'), (2, 'done', 'Lin')",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if inserted.returncode != 0:
+            raise SystemExit(inserted.stderr or inserted.stdout)
+        table = written / "notes"
+        duck_written = con.execute(
+            f"SELECT id, status, owner FROM iceberg_scan('{table}') ORDER BY id"
+        ).fetchall()
+        printed = subprocess.run(
+            [str(SCALAKE), "sql", "--format", "json", "select id, status, owner from notes order by id"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if printed.returncode != 0:
+            raise SystemExit(printed.stderr or printed.stdout)
+        scalake_written = [
+            tuple(json.loads(line)[k] for k in ("id", "status", "owner"))
+            for line in printed.stdout.splitlines()
+            if line
+        ]
+        if duck_written != expected or scalake_written != expected:
+            raise SystemExit(
+                f"written rows differ:\n scalake {scalake_written}\n duckdb {duck_written}\n expected {expected}"
+            )
+        hint = (table / "metadata" / "version-hint.text").read_text().strip()
+        snapshot = json.loads((table / "metadata" / f"{hint}.metadata.json").read_text())[
+            "current-snapshot-id"
+        ]
+        added = subprocess.run(
+            [str(SCALAKE), "sql", "insert into notes values (3, 'open', 'Mo')"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if added.returncode != 0:
+            raise SystemExit(added.stderr or added.stdout)
+        traveled = subprocess.run(
+            [
+                str(SCALAKE),
+                "sql",
+                "--format",
+                "json",
+                f"select id, status, owner from notes version as of {snapshot} order by id",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if traveled.returncode != 0:
+            raise SystemExit(traveled.stderr or traveled.stdout)
+        as_of = [
+            tuple(json.loads(line)[k] for k in ("id", "status", "owner"))
+            for line in traveled.stdout.splitlines()
+            if line
+        ]
+        if as_of != expected:
+            raise SystemExit(f"time travel rows differ: {as_of}")
+        restarted = subprocess.run(
+            [str(SCALAKE), "sql", "--format", "json", "select id, status, owner from notes order by id"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if restarted.returncode != 0:
+            raise SystemExit(restarted.stderr or restarted.stdout)
+        after_restart = [
+            tuple(json.loads(line)[k] for k in ("id", "status", "owner"))
+            for line in restarted.stdout.splitlines()
+            if line
+        ]
+        if after_restart != expected + [(3, "open", "Mo")]:
+            raise SystemExit(f"rows after restart differ: {after_restart}")
+        if not (table / "metadata" / "version-hint.text").exists():
+            raise SystemExit(f"table files left the warehouse: {table}")
+
+        for sql in (
+            "update notes set status = 'done' where id = 1",
+            "delete from notes where owner = 'Lin'",
+            "create table incoming (id int, status text, owner text)",
+            "insert into incoming values (1, 'open', 'Ada'), (4, 'open', 'Raj')",
+            "merge into notes using incoming on notes.id = incoming.id when matched then update set status = incoming.status when not matched then insert (id, status, owner) values (incoming.id, incoming.status, incoming.owner)",
+        ):
+            ran = subprocess.run(
+                [str(SCALAKE), "sql", sql],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            if ran.returncode != 0:
+                raise SystemExit(ran.stderr or ran.stdout)
+        ref = duckdb.connect()
+        ref.execute(
+            "create table notes as select * from (values (1, 'open', 'Ada'), (2, 'done', 'Lin'), (3, 'open', 'Mo')) t(id, status, owner)"
+        )
+        ref.execute("update notes set status = 'done' where id = 1")
+        ref.execute("delete from notes where owner = 'Lin'")
+        ref.execute(
+            "create table incoming as select * from (values (1, 'open', 'Ada'), (4, 'open', 'Raj')) t(id, status, owner)"
+        )
+        ref.execute(
+            """
+            merge into notes using incoming on notes.id = incoming.id
+            when matched then update set status = incoming.status
+            when not matched then insert (id, status, owner)
+            values (incoming.id, incoming.status, incoming.owner)
+            """
+        )
+        expect_dml = ref.execute(
+            "select id, status, owner from notes order by id"
+        ).fetchall()
+        duck_dml = con.execute(
+            f"SELECT id, status, owner FROM iceberg_scan('{table}') ORDER BY id"
+        ).fetchall()
+        printed_dml = subprocess.run(
+            [
+                str(SCALAKE),
+                "sql",
+                "--format",
+                "json",
+                "select id, status, owner from notes order by id",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if printed_dml.returncode != 0:
+            raise SystemExit(printed_dml.stderr or printed_dml.stdout)
+        scalake_dml = [
+            tuple(json.loads(line)[k] for k in ("id", "status", "owner"))
+            for line in printed_dml.stdout.splitlines()
+            if line
+        ]
+        if duck_dml != expect_dml or scalake_dml != expect_dml:
+            raise SystemExit(
+                f"dml rows differ:\n scalake {scalake_dml}\n duckdb {duck_dml}\n expected {expect_dml}"
+            )
+    print("iceberg rows match DuckDB")
+
+
+if __name__ == "__main__":
+    main()
