@@ -174,6 +174,7 @@ const Unnest = struct {
                 if (has(p.key) or has(p.value)) break true;
             } else false,
             .field => |f| has(f.operand.*),
+            .each => |x| has(x.list.*) or has(x.body.*) or if (x.initial) |i| has(i.*) else false,
         };
     }
 
@@ -183,7 +184,8 @@ const Unnest = struct {
             .values => |v| for (v.rows) |row| {
                 for (row) |e| if (has(e)) return u.flat(try u.asUnion(n));
             },
-            .join => |j| if (j.condition) |c| if (has(c) and (j.kind == .inner or j.kind == .cross)) {
+            .filter => |f| if (f.input.* == .join and f.input.join.lateral) if (try u.beforeLateral(f.input.join, f.predicate)) |rows| return u.flat(rows),
+            .join => |j| if (j.lateral) return u.lateral(j) else if (j.condition) |c| if (has(c) and (j.kind == .inner or j.kind == .cross)) {
                 return u.flat(try u.filter(try u.join(.cross, j.left, j.right, null), &.{c}));
             },
             else => {},
@@ -199,12 +201,12 @@ const Unnest = struct {
                 j.left = sides[0];
                 j.right = sides[1];
             },
-            inline .project, .aggregate, .window, .sort, .distinct => |x| {
+            inline .project, .unnest, .aggregate, .window, .sort, .distinct => |x| {
                 var sides = [_]*const Node{x.input};
                 var w: Walker = .{ .u = u, .sides = &sides };
                 out = try w.own(&out);
                 switch (out) {
-                    inline .project, .aggregate, .window, .sort, .distinct => |*y| y.input = sides[0],
+                    inline .project, .unnest, .aggregate, .window, .sort, .distinct => |*y| y.input = sides[0],
                     else => unreachable,
                 }
             },
@@ -232,6 +234,65 @@ const Unnest = struct {
     fn split(u: *Unnest, e: Expr, out: *std.ArrayList(Expr)) Allocator.Error!void {
         if (e.kind != .@"and") return out.append(u.arena, e);
         for (e.kind.@"and") |x| try u.split(x, out);
+    }
+
+    /// The right side has columns of the left one.
+    fn lateral(u: *Unnest, j: @FieldType(Node, "join")) Error!*const Node {
+        const inner = j.kind == .inner or j.kind == .cross;
+        if (inner) if (try u.through(j.right, j.left)) |rows| return u.flat(try u.filter(rows, if (j.condition) |*c| c[0..1] else &.{}));
+        if (j.condition) |c| if (has(c)) {
+            if (!inner) return u.ctx.fail(c.span, "a query cannot stand in the condition of this join yet, as its right side uses columns of the left one", .{});
+            var out = j;
+            out.kind = .cross;
+            out.condition = null;
+            return u.flat(try u.filter(try u.node(.{ .join = out }), &.{c}));
+        };
+        return u.attach(try u.flat(j.left), if (inner) .inner else j.kind, j.right, &.{}, &.{}, null, j.condition);
+    }
+
+    /// Conditions on the left side alone choose its rows before the right side is
+    /// computed for them. Null if there are none.
+    fn beforeLateral(u: *Unnest, j: @FieldType(Node, "join"), predicate: Expr) Error!?*const Node {
+        const have = try u.idsOf(j.left);
+        var all: std.ArrayList(Expr) = .empty;
+        try u.split(predicate, &all);
+        var first: std.ArrayList(Expr) = .empty;
+        var later: std.ArrayList(Expr) = .empty;
+        for (all.items) |e| {
+            var ids: std.ArrayList(Id) = .empty;
+            try logical.columnsOf(u.arena, e, &ids);
+            const goes = ids.items.len > 0 and !eval.mayFail(e) and for (ids.items) |id| {
+                if (std.mem.indexOfScalar(Id, have, id) == null) break false;
+            } else true;
+            try (if (goes) &first else &later).append(u.arena, e);
+        }
+        if (first.items.len == 0) return null;
+        var out = j;
+        out.left = try u.filter(j.left, first.items);
+        return try u.filter(try u.node(.{ .join = out }), later.items);
+    }
+
+    /// `n` for each row of `left`, with its columns, if `n` makes its rows of nothing
+    /// else. Null if it has rows of its own.
+    fn through(u: *Unnest, n: *const Node, left: *const Node) Error!?*const Node {
+        var out = n.*;
+        switch (out) {
+            .one => return left,
+            inline .filter, .unnest => |*x| x.input = try u.through(x.input, left) orelse return null,
+            .project => |*p| {
+                p.input = try u.through(p.input, left) orelse return null;
+                var items: std.ArrayList(logical.Named) = .empty;
+                for (try arrange.columns(u.arena, left)) |c| {
+                    for (items.items) |i| {
+                        if (i.column.id == c.id) break;
+                    } else try items.append(u.arena, .{ .column = c, .expr = columnExpr(c) });
+                }
+                try items.appendSlice(u.arena, p.items);
+                p.items = items.items;
+            },
+            else => return null,
+        }
+        return u.new(out);
     }
 
     /// One condition after the other. Those that need less come first.
@@ -304,6 +365,11 @@ const Unnest = struct {
                         try f.look(p.value);
                     },
                     .field => |y| try f.look(y.operand.*),
+                    .each => |y| {
+                        try f.look(y.list.*);
+                        try f.look(y.body.*);
+                        if (y.initial) |i| try f.look(i.*);
+                    },
                 }
             }
         };
@@ -318,7 +384,7 @@ const Unnest = struct {
         if (inner.kind != .subquery) return null;
         const s = inner.kind.subquery;
         switch (s.kind) {
-            .exists => return try u.attach(input, if (negated) .anti else .semi, s.plan, &.{}, &.{}, null),
+            .exists => return try u.attach(input, if (negated) .anti else .semi, s.plan, &.{}, &.{}, null, null),
             .any => |x| {
                 if (negated or !std.mem.eql(u8, x.op.name, "=")) return null;
                 for (x.operands) |o| if (has(o)) return null;
@@ -328,7 +394,7 @@ const Unnest = struct {
                     try logical.columnsOf(u.arena, o, &ids);
                     safe = safe and !eval.mayFail(o);
                 }
-                if (ids.items.len == 0 or !safe or try u.touchesAny(s.plan, input)) return try u.attach(input, .semi, s.plan, s.columns, x.operands, x.op);
+                if (ids.items.len == 0 or !safe or try u.touchesAny(s.plan, input)) return try u.attach(input, .semi, s.plan, s.columns, x.operands, x.op, null);
                 return try u.sink(input, ids.items, s, x.operands, x.op);
             },
             else => return null,
@@ -356,7 +422,7 @@ const Unnest = struct {
             },
             else => {},
         }
-        return u.attach(input, .semi, s.plan, s.columns, operands, op);
+        return u.attach(input, .semi, s.plan, s.columns, operands, op, null);
     }
 
     // Subqueries as values
@@ -370,12 +436,12 @@ const Unnest = struct {
         switch (s.kind) {
             .scalar => {
                 const value = u.column(s.columns[0].name, s.columns[0].type, true);
-                side.* = try u.attach(side.*, .single, try u.projected(s.plan, &.{value}, &.{columnExpr(s.columns[0])}), &.{}, &.{}, null);
+                side.* = try u.attach(side.*, .single, try u.projected(s.plan, &.{value}, &.{columnExpr(s.columns[0])}), &.{}, &.{}, null, null);
                 return columnExpr(value);
             },
             .exists => {
                 const there = u.column("there", .boolean, false);
-                side.* = try u.attach(side.*, .left, try u.distinct(try u.projected(s.plan, &.{there}, &.{boolean(true)}), &.{there}), &.{}, &.{}, null);
+                side.* = try u.attach(side.*, .left, try u.distinct(try u.projected(s.plan, &.{there}, &.{boolean(true)}), &.{there}), &.{}, &.{}, null, null);
                 return u.not(try u.isNull(columnExpr(there)));
             },
             .any => |x| {
@@ -427,10 +493,10 @@ const Unnest = struct {
             // Whether there is a null among them. Null itself if there is nothing.
             const is_null = u.column("is_null", .boolean, false);
             const flags = try u.projected(s.plan, &.{is_null}, &.{try u.isNull(columnExpr(c))});
-            side.* = try u.attach(side.*, .left, try u.total(flags, &.{.{ .column = nulls, .function = plan.functions.get("bool_or"), .arguments = try u.arena.dupe(Expr, &.{columnExpr(is_null)}) }}), &.{}, &.{}, null);
+            side.* = try u.attach(side.*, .left, try u.total(flags, &.{.{ .column = nulls, .function = plan.functions.get("bool_or"), .arguments = try u.arena.dupe(Expr, &.{columnExpr(is_null)}) }}), &.{}, &.{}, null, null);
         }
         const values = try u.distinct(try u.projected(s.plan, &.{ value, there }, &.{ columnExpr(c), boolean(true) }), &.{ value, there });
-        side.* = try u.attach(side.*, .left, values, &.{value}, &.{operand}, op);
+        side.* = try u.attach(side.*, .left, values, &.{value}, &.{operand}, op, null);
         const found = try u.not(try u.isNull(columnExpr(there)));
         if (known) return found;
         const unknown: Expr = .{ .type = .boolean, .nullable = false, .span = operand.span, .kind = .{ .@"or" = try u.arena.dupe(Expr, &.{ columnExpr(nulls), try u.isNull(operand) }) } };
@@ -452,7 +518,7 @@ const Unnest = struct {
             .{ .column = yes, .function = or_, .arguments = try u.arena.dupe(Expr, &.{columnExpr(truth)}) },
             .{ .column = unknown, .function = or_, .arguments = try u.arena.dupe(Expr, &.{try u.isNull(columnExpr(truth))}) },
         });
-        side.* = try u.attach(side.*, .left, totals, &.{}, &.{}, null);
+        side.* = try u.attach(side.*, .left, totals, &.{}, &.{}, null, null);
         return u.choice(&.{
             .{ .when = columnExpr(yes), .then = boolean(true) },
             .{ .when = columnExpr(unknown), .then = boolean(null) },
@@ -493,8 +559,9 @@ const Unnest = struct {
 
     /// Joins the rows of `query` to `input`, each for its outer values, and where
     /// `values op operands` as well.
-    fn attach(u: *Unnest, input: *const Node, kind: Node.JoinKind, query: *const Node, values: []const Column, operands: []const Expr, op: ?*const plan.functions.Function) Error!*const Node {
+    fn attach(u: *Unnest, input: *const Node, kind: Node.JoinKind, query: *const Node, values: []const Column, operands: []const Expr, op: ?*const plan.functions.Function, condition: ?Expr) Error!*const Node {
         var on: std.ArrayList(Expr) = .empty;
+        if (condition) |c| try on.append(u.arena, c);
         const own = try u.fresh(values);
         for (operands, own) |o, v| try on.append(u.arena, try u.call(op.?, o, columnExpr(v)));
         // Its columns may be those of the input, which a join cannot tell apart
@@ -585,6 +652,13 @@ const Unnest = struct {
                 try items.appendSlice(u.arena, try w.mapper().named(p.items));
                 for (input.by) |c| try items.append(u.arena, .{ .column = c, .expr = columnExpr(c) });
                 return .{ .node = try u.node(.{ .project = .{ .input = input.node, .items = items.items } }), .by = input.by };
+            },
+            .unnest => |x| {
+                const input = try u.push(x.input, o);
+                var w: Walker = .{ .u = u, .ids = o.ids, .with = input.by };
+                var out = try w.own(n);
+                out.unnest.input = input.node;
+                return .{ .node = try u.new(out), .by = input.by };
             },
             .distinct => |d| {
                 const input = try u.push(d.input, o);
@@ -705,6 +779,16 @@ const Unnest = struct {
     }
 
     fn pushJoin(u: *Unnest, j: @FieldType(Node, "join"), o: *const Outer) Error!Pushed {
+        if (j.lateral) {
+            // The right side finds the values next to the columns of the left one
+            const left = try u.push(j.left, o);
+            var w: Walker = .{ .u = u, .ids = o.ids, .with = left.by };
+            var out = j;
+            out.left = left.node;
+            out.right = try w.deep(j.right);
+            out.condition = try w.mapper().maybe(j.condition);
+            return .{ .node = try u.node(.{ .join = out }), .by = left.by };
+        }
         const in_left = try u.touches(j.left, o.ids);
         const in_right = try u.touches(j.right, o.ids);
         var out = j;

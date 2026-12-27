@@ -118,6 +118,11 @@ pub fn Mapper(comptime Context: type) type {
                     x.* = pairs;
                 },
                 .field => |*f| f.operand = try m.one(f.operand),
+                .each => |*x| {
+                    x.list = try m.one(x.list);
+                    x.body = try m.one(x.body);
+                    if (x.initial) |i| x.initial = try m.one(i);
+                },
                 .subquery => |*s| switch (s.kind) {
                     .scalar, .exists => {},
                     inline .any, .all => |*x| x.operands = try m.list(x.operands),
@@ -138,6 +143,7 @@ pub fn Mapper(comptime Context: type) type {
                 },
                 .filter => |*f| f.predicate = try m.context.expr(f.predicate),
                 .project => |*p| p.items = try m.named(p.items),
+                .unnest => |*x| x.items = try m.named(x.items),
                 .aggregate => |*a| {
                     a.keys = try m.named(a.keys);
                     const calls = try m.arena.dupe(logical.Aggregate, a.calls);
@@ -180,7 +186,7 @@ pub fn Mapper(comptime Context: type) type {
 pub fn below(arena: Allocator, n: *Node, context: anytype, f: fn (@TypeOf(context), *const Node) Error!*const Node) Error!void {
     switch (n.*) {
         .one, .scan, .values, .cte => {},
-        inline .filter, .project, .aggregate, .window, .sort, .limit, .distinct => |*x| x.input = try f(context, x.input),
+        inline .filter, .project, .unnest, .aggregate, .window, .sort, .limit, .distinct => |*x| x.input = try f(context, x.input),
         .join => |*j| {
             j.left = try f(context, j.left);
             j.right = try f(context, j.right);

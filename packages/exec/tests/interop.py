@@ -717,6 +717,8 @@ def on_one_table(seed, start, sizes, write, queries=1000, batches=(1, 7, 64, 819
             elif limits and "needs more memory" in str(mine) and "OVER (PARTITION BY CASE" in text:
                 # The nulls, a fifth of all rows, are one partition
                 counts["a partition does not fit"] += 1
+            elif "WITH ORDINALITY" in text and 'Ambiguous reference to table "u"' in str(expected):
+                counts["DuckDB does not number a constant list"] += 1
             elif "ORDER BY non-integer literal" in str(expected):
                 counts["DuckDB does not sort by a constant"] += 1
             else:
@@ -909,6 +911,77 @@ def subquery_text(r, i):
     source = "w JOIN t ON t.id = n % 20" if "t.id" in step else "w"
     all_ = r.choice(["", " ALL"])
     return "WITH", False, f"WITH RECURSIVE w(n) AS (SELECT id + 1 FROM t WHERE id < {r.randrange(1, 9)} UNION{all_} SELECT {step} FROM {source} WHERE n < {r.randrange(2, 60)}{' AND n < (n * 7 + 1) % 50' if '%' in step and all_ else ''}) SELECT n, count(*) FROM w GROUP BY n"
+
+
+# Lists, LAMBDA, UNNEST and LATERAL
+
+
+def lambda_text(r, table, depth=2, around=()):
+    """A list of whole numbers. `around`: names that LAMBDAs around it have"""
+    def number(names):
+        x = lambda: r.choice([*names, *names, f"{table}.i8", f"{table}.u8", "2", "NULL"])
+        return r.choice([
+            lambda: f"{x()} + {x()}", lambda: f"{x()} * 3", lambda: x(), lambda: f"CASE WHEN {x()} > {x()} THEN {x()} ELSE {x()} END",
+            lambda: f"coalesce({x()}, {x()})", lambda: f"length({lambda_text(r, table, depth - 1, names)})" if depth > 0 else x(),
+        ])()
+
+    def truth(names):
+        x = lambda: r.choice([*names, *names, f"{table}.i8", "1"])
+        return r.choice([lambda: f"{x()} > {x()}", lambda: f"{x()} % 2 = 0", lambda: f"{x()} IS NOT NULL", lambda: f"({x()} < 3 OR {table}.b)", lambda: f"{table}.b"])()
+
+    if depth <= 0 or r.random() < 0.25:
+        return r.choice([f"{table}.li"] * 4 + [f"[{table}.i8, NULL, 5]", "[1, 2, NULL]", "[]::INTEGER[]", f"list_sort({table}.li)", f"list_transform({table}.ls, LAMBDA w: length(w))"])
+    inner = lambda_text(r, table, depth - 1, around)
+    x, i = f"x{len(around)}", f"i{len(around)}"
+    given, names = r.choice([(x, (*around, x)), (f"{x}, {i}", (*around, x, i))])
+    return r.choice([
+        lambda: f"list_transform({inner}, LAMBDA {given}: {number(names)})", lambda: f"list_filter({inner}, LAMBDA {given}: {truth(names)})",
+        lambda: f"[{number(names)} FOR {given} IN {inner} IF {truth(names)}]", lambda: f"[{number(names)} FOR {given} IN {inner}]",
+    ])()
+
+
+def lists_text(r, i):
+    lists = lambda table: lambda_text(r, table, r.choice([0, 1, 2]))
+    # DuckDB takes no list without elements here
+    reduced = lambda table: f"list_reduce([1, {table}.i8, {table}.u8] || {lists(table)}, LAMBDA a, x: {r.choice(['a + x', 'coalesce(a, 0) - x', 'CASE WHEN x > a THEN x ELSE a END', f'a + {table}.i8'])}{r.choice(['', ', 7'])})"
+    shape = r.random()
+    if shape < 0.35:
+        return "lambdas", False, f"SELECT t.id, {lists('t')} AS x, {r.choice([lists, reduced])('t')} AS y FROM t"
+    if shape < 0.4:
+        x = lists("t")
+        return "lambdas", False, f"SELECT {x} AS x, count(*) FROM t WHERE length({lists('t')}) > 1 GROUP BY {r.choice([x, 'x'])}"
+    if shape < 0.6:
+        more = r.choice(["", f", unnest({lists('t')}) AS y", ", unnest(t.ls) AS y", f", {lists('t')} AS y"])
+        where = r.choice(["", " WHERE t.i8 > 1", " WHERE t.b"])
+        return "UNNEST in SELECT", False, r.choice([
+            f"SELECT t.id, unnest({lists('t')}) AS x{more} FROM t{where}", f"SELECT DISTINCT unnest({lists('t')}) + 1 AS x FROM t{where}",
+            f"SELECT t.i8, count(*), unnest([count(*), sum(t.u8), t.i8]) AS x FROM t{where} GROUP BY t.i8",
+            f"SELECT x, count(*) FROM (SELECT unnest({lists('t')}) AS x{more} FROM t{where}) AS g WHERE x > {r.choice([0, 2])} GROUP BY x",
+        ])
+    word = r.choice(["", "LATERAL "])
+    join = r.choice([", {}", " CROSS JOIN {}", " JOIN {} ON {}", " LEFT JOIN {} ON {}", " LEFT JOIN {} ON {}"])
+    if shape < 0.75:
+        condition = r.choice(["true", "u.x > 1", "u.x = a.i8", "a.b"])
+        text = join.format(f"{word}unnest({lists('a')}){r.choice(['', ' WITH ORDINALITY'])} AS u(x)", condition)
+        where = r.choice(["", " WHERE u.x > 2", " WHERE a.i8 < 4 AND u.x IS NOT NULL", " WHERE a.id % 3 = 0", " WHERE u.x IN (SELECT i8 FROM t)"])
+        return "UNNEST in FROM", False, f"SELECT a.id, u.* FROM t a{text}{where}"
+    text, me = rows_text(r, ["a"], r.choice([0, 0, 1]), 1)
+    query = r.choice([
+        f"SELECT {me}.id, {me}.i8::INTEGER + a.i8 AS n {text}", f"SELECT count(*) AS id, sum({me}.u8) AS n {text}", f"SELECT {me}.i8 AS id, count(*) AS n {text} GROUP BY {me}.i8",
+        f"SELECT {me}.id, a.id AS n {text} ORDER BY {me}.i8 DESC, {me}.id LIMIT {r.choice([1, 3])}", "SELECT a.id, a.i8 + 1 AS n", f"SELECT a.i8 AS id, x AS n FROM unnest({lists('a')}) AS u(x) WHERE x > a.i8",
+        f"SELECT id, n FROM (SELECT DISTINCT {me}.i8 AS id, {me}.b AS n {text}) AS g", f"SELECT a.id, 1 AS n UNION ALL SELECT {me}.id, a.i8 {text}",
+    ])
+    text = join.format(f"{word}({query}) AS u", r.choice(["true", "u.id > 1", "u.id = a.i8", "a.b"]))
+    if r.random() < 0.3:
+        text += f", {word}(SELECT u.id + a.id AS m{r.choice(['', ' WHERE a.b'])}) AS v"
+    return "LATERAL", False, r.choice([
+        f"SELECT a.id, u.* FROM t a{text}{r.choice(['', ' WHERE a.i8 > 1', ' WHERE u.id < 5'])}",
+        f"SELECT o.id, (SELECT count(*) FROM t a{text} WHERE a.i8 = o.i8) AS x FROM t o",
+    ])
+
+
+def lists_run(seed):
+    return on_one_table(seed, 9000, [0, 12, 40, 70], lists_text, 500)
 
 
 # Random windows
@@ -1506,7 +1579,7 @@ SEED = int(os.environ.get("SEED", 0))
 
 
 def main():
-    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2", "selects", "subqueries", "windows", "regex", "optimizer", "threads", "spill", "functions"]
+    parts = [a for a in sys.argv[1:] if a != "-v"] or ["values", "sqllogictest", "random", "aggregates", "joins", "joins-1", "joins-2", "order", "order-1", "order-2", "selects", "subqueries", "lists", "windows", "regex", "optimizer", "threads", "spill", "functions"]
     failed = check_values() if "values" in parts else 0
     with ProcessPoolExecutor() as pool:
         for name in parts:
@@ -1515,7 +1588,7 @@ def main():
             if name in SUITES:
                 results = pool.map(logic_file, corpus(name))
             else:
-                results = pool.map({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "windows": windows_run, "regex": regex_run, "optimizer": optimizer_run, "threads": threads_run, "spill": spill_run, "functions": functions_run}[name], range(SEED, SEED + 12))
+                results = pool.map({"random": random_run, "aggregates": aggregates_run, "joins": joins_run, "order": order_run, "subqueries": subqueries_run, "lists": lists_run, "windows": windows_run, "regex": regex_run, "optimizer": optimizer_run, "threads": threads_run, "spill": spill_run, "functions": functions_run}[name], range(SEED, SEED + 12))
             counts, shown = Counter(), 0
             for count, failures in results:
                 counts.update(count)

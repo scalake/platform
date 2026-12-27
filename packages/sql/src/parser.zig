@@ -686,6 +686,7 @@ const Parser = struct {
             .@"[" => blk: {
                 _ = p.advance();
                 const items: []const Expr = if (p.peek().kind == .@"]") &.{} else try p.expressions();
+                if (items.len == 1 and p.isWord(0, "for")) break :blk try p.comprehension(items[0], t.span);
                 if (!p.acceptKind(.@"]")) return p.unexpected(", or ]");
                 break :blk .{ .array = items };
             },
@@ -809,6 +810,49 @@ const Parser = struct {
         const arguments = try p.arena.alloc(ast.Call.Argument, values.len);
         for (arguments, values) |*argument, value| argument.* = .{ .value = value };
         return .{ .call = .{ .name = try p.known(function, span), .arguments = arguments } };
+    }
+
+    /// `[x + 1 FOR x IN list IF x > 2]` from FOR on. It means the same as calls of
+    /// LIST_TRANSFORM and LIST_FILTER.
+    fn comprehension(p: *Parser, body: Expr, span: Span) Failure!Expr.Kind {
+        const start = p.i;
+        _ = p.advance();
+        var parameters: std.ArrayList(ast.Name) = .empty;
+        while (true) {
+            try parameters.append(p.arena, try p.readName(.free));
+            if (!p.acceptKind(.@",")) break;
+        }
+        try p.expect(.in);
+        var list = try p.expression();
+        var condition: ?Expr = null;
+        if (p.isWord(0, "if")) {
+            _ = p.advance();
+            condition = try p.expression();
+        }
+        if (!p.acceptKind(.@"]")) return p.unexpected("]");
+        const whole = p.since(start);
+        if (condition) |c| {
+            if (parameters.items.len == 1) {
+                list = .{ .span = whole, .kind = try p.simpleCall("list_filter", span, &.{ list, try p.lambda(parameters.items, c) }) };
+            } else {
+                // The number is the one before the filter. So both happen in one LAMBDA, whose
+                // values are in structs as they can be null.
+                const name: ast.Name = .{ .text = "value", .span = span };
+                const row: Expr = .{ .span = whole, .kind = .{ .column = try p.arena.dupe(ast.Name, &.{name}) } };
+                const wrapped: Expr = .{ .span = body.span, .kind = .{ .@"struct" = try p.arena.dupe(Expr.Entry, &.{.{ .name = name, .value = body }}) } };
+                const some: Expr = .{ .span = body.span, .kind = .{ .case = .{ .operand = null, .branches = try p.arena.dupe(Expr.Branch, &.{.{ .when = c, .then = wrapped }}), .otherwise = null } } };
+                const all: Expr = .{ .span = whole, .kind = try p.simpleCall("list_transform", span, &.{ list, try p.lambda(parameters.items, some) }) };
+                const there: Expr = .{ .span = whole, .kind = .{ .is = .{ .operand = try p.new(row), .what = .null, .negated = true } } };
+                const kept: Expr = .{ .span = whole, .kind = try p.simpleCall("list_filter", span, &.{ all, try p.lambda(&.{name}, there) }) };
+                const value: Expr = .{ .span = body.span, .kind = .{ .field = .{ .operand = try p.new(row), .name = name } } };
+                return p.simpleCall("list_transform", span, &.{ kept, try p.lambda(&.{name}, value) });
+            }
+        }
+        return p.simpleCall("list_transform", span, &.{ list, try p.lambda(parameters.items, body) });
+    }
+
+    fn lambda(p: *Parser, parameters: []const ast.Name, body: Expr) Failure!Expr {
+        return .{ .span = body.span, .kind = .{ .lambda = .{ .parameters = try p.arena.dupe(ast.Name, parameters), .body = try p.new(body) } } };
     }
 
     /// `substring(a FROM 1 FOR 2)` and with commas
@@ -1555,6 +1599,10 @@ const Parser = struct {
             try parts.append(p.arena, try p.toName(p.advance()));
             while (p.acceptKind(.@".")) try parts.append(p.arena, try p.readName(.any));
             result.kind = if (p.peek().kind == .@"(") .{ .function = try p.readCall(parts.items) } else .{ .name = parts.items };
+        }
+        if (result.kind == .function and p.at(.with) and p.isWord(1, "ordinality")) {
+            for (0..2) |_| _ = p.advance();
+            result.ordinality = true;
         }
         // Without AS OF it is the name of the table
         if (p.isWord(0, "version") and p.ahead(1).keyword == .as and p.isWord(2, "of")) {

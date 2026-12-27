@@ -48,3 +48,7 @@ select a from t where b like '%x%' and cast(b as int) > 1 and b <> '' and a > 1
 select t.a from t join u on t.a = u.a where (t.b = 'x' and u.d > date '2020-01-01') or (t.b = 'y' and u.a < 5)
 -- unless a branch says nothing about it
 select t.a from t join u on t.a = u.a where (t.b = 'x' and u.d > date '2020-01-01') or t.b = 'y'
+-- UNNEST and LATERAL: without a join where the right side makes rows of nothing else
+select a, x from t, unnest([a, 2]) u(x) where x > 1 and a > 5
+select t.a, n from t, lateral (select count(*) as n from u where u.a = t.a) c where t.a > 5
+select [x + a for x in [1, 2] if x > a] from t

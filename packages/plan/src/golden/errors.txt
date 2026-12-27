@@ -423,3 +423,87 @@ select 0.0000000000000000000000000000000000001 * 0.01
 line 1, column 8: this product has more than 38 digits after the point. Cast one side to DOUBLE or to fewer digits
   select 0.0000000000000000000000000000000000001 * 0.01
          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+select unnest(l_quantity) from lineitem
+----
+line 1, column 15: UNNEST takes a list, not DECIMAL(15,2)
+  select unnest(l_quantity) from lineitem
+                ^^^^^^^^^^
+
+select sum(unnest([1])) from lineitem
+----
+line 1, column 12: UNNEST can only stand in the list of SELECT and in FROM, and not within another function
+  select sum(unnest([1])) from lineitem
+             ^^^^^^^^^^^
+
+select unnest([1]) as x, count(*) from lineitem group by x
+----
+line 1, column 58: x is made by UNNEST, which GROUP BY cannot use. Put UNNEST in FROM
+  select unnest([1]) as x, count(*) from lineitem group by x
+                                                           ^
+
+select 1 from lineitem where unnest([true])
+----
+line 1, column 30: UNNEST can only stand in the list of SELECT and in FROM, and not within another function
+  select 1 from lineitem where unnest([true])
+                               ^^^^^^^^^^^^^^
+
+select list_transform(l_quantity, lambda x: x) from lineitem
+----
+line 1, column 23: list_transform takes a list, not DECIMAL(15,2)
+  select list_transform(l_quantity, lambda x: x) from lineitem
+                        ^^^^^^^^^^
+
+select list_transform([1], 2)
+----
+line 1, column 8: list_transform takes a list and a LAMBDA, like list_transform(list, LAMBDA x: x > 1)
+  select list_transform([1], 2)
+         ^^^^^^^^^^^^^^^^^^^^^^
+
+select list_filter([1], lambda x, y, z: x)
+----
+line 1, column 25: the LAMBDA of list_filter takes an element, and its number if needed
+  select list_filter([1], lambda x, y, z: x)
+                          ^^^^^^^^^^^^^^^^^
+
+select list_filter([1], lambda x: x + 1)
+----
+line 1, column 35: the LAMBDA of a filter needs a condition, but this is INTEGER
+  select list_filter([1], lambda x: x + 1)
+                                    ^^^^^
+
+select list_transform([1], lambda x: sum(x))
+----
+line 1, column 38: sum cannot stand in a LAMBDA
+  select list_transform([1], lambda x: sum(x))
+                                       ^^^^^^
+
+select list_transform([1], lambda x: (select x))
+----
+line 1, column 39: a query cannot stand in a LAMBDA
+  select list_transform([1], lambda x: (select x))
+                                        ^^^^^^^^
+
+select list_transform([1], lambda x: y)
+----
+line 1, column 38: there is no column y. Did you mean x?
+  select list_transform([1], lambda x: y)
+                                       ^
+
+select 1 from lineitem right join (select l_orderkey as y) on true
+----
+line 1, column 35: columns of the left side can only be used here with INNER, LEFT or CROSS JOIN
+  select 1 from lineitem right join (select l_orderkey as y) on true
+                                    ^^^^^^^^^^^^^^^^^^^^^^^^
+
+select lambda x: x
+----
+line 1, column 8: a LAMBDA can only stand in functions like LIST_TRANSFORM
+  select lambda x: x
+         ^^^^^^^^^^^
+
+select * from range(3) with ordinality
+----
+line 1, column 15: WITH ORDINALITY is only for UNNEST
+  select * from range(3) with ordinality
+                ^^^^^^^^^^^^^^^^^^^^^^^^

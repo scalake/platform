@@ -866,7 +866,10 @@ fn table(w: *Writer, t: ast.Table) Error!void {
     switch (t.kind) {
         .name => |p| try path(w, p),
         .file => |text| try string(w, text),
-        .function => |c| try call(w, c),
+        .function => |c| {
+            try call(w, c);
+            if (t.ordinality) try w.writeAll(" WITH ORDINALITY");
+        },
         .query => |q| {
             try w.writeByte('(');
             try query(w, q);

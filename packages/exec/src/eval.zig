@@ -7,6 +7,7 @@ const sql = @import("sql");
 const plan = @import("plan");
 const casts = @import("casts.zig");
 const functions = @import("functions.zig");
+const lists = @import("lists.zig");
 const kernels = @import("kernels.zig");
 const Allocator = std.mem.Allocator;
 const Array = columnar.Array;
@@ -242,6 +243,7 @@ pub const Evaluator = struct {
                 }
                 return .{ .array = out, .constant = d.constant };
             },
+            .each => |x| return lists.each(ev, e, x, input),
             .subquery => return ev.fail(e.span, "this subquery is not supported yet", .{}),
         }
     }
@@ -481,6 +483,7 @@ pub fn mayFail(e: Expr) bool {
             if (mayFail(b.when) or mayFail(b.then)) break true;
         } else mayFail(c.otherwise.*),
         .field => |f| mayFail(f.operand.*),
+        .each => |x| x.op == .reduce or mayFail(x.list.*) or mayFail(x.body.*),
         .map, .subquery => true,
     };
 }

@@ -190,6 +190,8 @@ pub const Table = struct {
     alias: ?Name = null,
     columns: []const Name = &.{},
     lateral: bool = false,
+    /// A function WITH ORDINALITY
+    ordinality: bool = false,
     /// `VERSION AS OF` a snapshot id
     version: ?*const Expr = null,
 

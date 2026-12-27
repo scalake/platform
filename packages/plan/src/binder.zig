@@ -110,6 +110,8 @@ const Capture = struct {
     /// Known from HAVING on
     groups: []const Named = &.{},
     windows: std.ArrayList(logical.WindowCall) = .empty,
+    /// The lists of UNNEST, with the columns of their elements
+    unnests: std.ArrayList(Named) = .empty,
     aliases: std.ArrayList(Named) = .empty,
     named_windows: []const ast.Select.NamedWindow = &.{},
 
@@ -119,6 +121,13 @@ const Capture = struct {
     }
     fn isWindow(c: *const Capture, id: Id) bool {
         for (c.windows.items) |w| if (w.column.id == id) return true;
+        return false;
+    }
+    fn hasUnnest(c: *const Capture, arena: Allocator, e: Expr) Allocator.Error!bool {
+        if (c.unnests.items.len == 0) return false;
+        var ids: std.ArrayList(Id) = .empty;
+        try logical.columnsOf(arena, e, &ids);
+        for (c.unnests.items) |u| if (std.mem.indexOfScalar(Id, ids.items, u.column.id) != null) return true;
         return false;
     }
 };
@@ -148,8 +157,8 @@ const Binder = struct {
     scope: ?*Scope = null,
     clause: Clause = .select,
     capture: ?*Capture = null,
-    /// Within the arguments of an aggregate or a window function
-    inside: enum { none, aggregate, window } = .none,
+    /// Within the arguments of an aggregate, a window function or UNNEST, or in a LAMBDA
+    inside: enum { none, aggregate, window, unnest, lambda } = .none,
 
     fn fail(b: *Binder, span: Span, comptime format: []const u8, args: anytype) Error {
         b.fault = .{ .span = span, .message = try std.fmt.allocPrint(b.arena, format, args) };
@@ -259,6 +268,9 @@ const Binder = struct {
                 switch (b.clause) {
                     .group, .having, .qualify, .order => {
                         var e = a.expr;
+                        if ((b.clause != .order or b.inside != .none) and try capture.hasUnnest(b.arena, e)) {
+                            return b.fail(span, "{s} is made by UNNEST, which {s} cannot use. Put UNNEST in FROM", .{ path[0].text, if (b.clause == .order) "an aggregate or window function" else b.clause.text() });
+                        }
                         const has_window = uses(e, capture, .windows);
                         if (has_window and b.clause == .having) return b.fail(span, "{s} is a window function, which cannot stand in HAVING. QUALIFY is for conditions on them", .{path[0].text});
                         if (b.inside != .none and has_window or b.inside == .aggregate and uses(e, capture, .any)) {
@@ -544,7 +556,7 @@ const Binder = struct {
             .row => return b.fail(span, "a row of values can only stand before IN (SELECT ...)", .{}),
             .parameter => return b.fail(span, "parameters are not supported yet", .{}),
             .collate => return b.fail(span, "COLLATE is not supported yet", .{}),
-            .lambda => return b.fail(span, "LAMBDA is not supported yet", .{}),
+            .lambda => return b.fail(span, "a LAMBDA can only stand in functions like LIST_TRANSFORM", .{}),
         }
     }
 
@@ -792,6 +804,11 @@ const Binder = struct {
                 return b.datePart(try std.ascii.allocLowerString(b.arena, c.arguments[0].value.kind.string), try b.bindExpr(c.arguments[1].value), span);
             }
         }
+        if (same(name, "unnest")) return b.unnestList(try b.unnestArgument(c, span), span);
+        for (each_functions) |f| if (same(name, f[0])) {
+            if (!plain) return b.fail(span, "{s} is no aggregate: DISTINCT, ORDER BY, FILTER and OVER cannot stand here", .{name});
+            return b.bindEach(f[1], c, name, span);
+        };
         const candidates = functions.overloads(name);
         if (candidates.len == 0) {
             var names: std.ArrayList([]const u8) = .empty;
@@ -813,6 +830,109 @@ const Binder = struct {
         return b.resolve(candidates, name, arguments, span);
     }
 
+    const EachOp = @FieldType(Expr.Each, "op");
+    const each_functions = [_]struct { []const u8, EachOp }{
+        .{ "list_transform", .transform }, .{ "array_transform", .transform }, .{ "list_apply", .transform },
+        .{ "array_apply", .transform },    .{ "apply", .transform },           .{ "list_filter", .filter },
+        .{ "array_filter", .filter },      .{ "filter", .filter },             .{ "list_reduce", .reduce },
+        .{ "array_reduce", .reduce },      .{ "reduce", .reduce },
+    };
+
+    /// `list_transform(list, LAMBDA x: x + 1)`
+    fn bindEach(b: *Binder, op: EachOp, c: ast.Call, name: []const u8, span: Span) Error!Expr {
+        const most: usize = if (op == .reduce) 3 else 2;
+        if (c.arguments.len < 2 or c.arguments.len > most or c.arguments[1].value.kind != .lambda) {
+            return b.fail(span, "{s} takes a list and a LAMBDA{s}, like {s}(list, {s})", .{ name, if (op == .reduce) ", and what to start with" else "", name, if (op == .reduce) "LAMBDA x, y: x + y" else "LAMBDA x: x > 1" });
+        }
+        const lambda = c.arguments[1].value.kind.lambda;
+        var list = try b.bindExpr(c.arguments[0].value);
+        if (list.isNull()) list = constant(.null, try functions.listOf(b.arena, .int32), list.span);
+        if (list.type != .list) return b.fail(list.span, "{s} takes a list, not {s}", .{ name, try b.describe(list) });
+        const least: usize = if (op == .reduce) 2 else 1;
+        if (lambda.parameters.len < least or lambda.parameters.len > 2) {
+            return b.fail(c.arguments[1].value.span, "the LAMBDA of {s} takes {s}", .{ name, if (op == .reduce) "the result so far and an element" else "an element, and its number if needed" });
+        }
+        const columns = try b.arena.alloc(Column, lambda.parameters.len);
+        for (columns, lambda.parameters, 0..) |*column, n, i| {
+            for (lambda.parameters[0..i]) |before| if (same(before.text, n.text)) return b.fail(n.span, "the name {s} is used twice", .{n.text});
+            column.* = .{ .id = b.id(), .name = n.text, .type = list.type.list.element };
+        }
+        if (op != .reduce) {
+            if (columns.len == 2) {
+                columns[1].type = .int64;
+                columns[1].nullable = false;
+            }
+            var body = try b.lambdaBody(columns, lambda.body.*);
+            body = if (op == .filter) try b.bindBoolean(body, "the LAMBDA of a filter") else try b.cast(body, body.type, false);
+            return .{
+                .type = if (op == .filter) list.type else try functions.listOf(b.arena, body.type),
+                .nullable = list.nullable,
+                .span = span,
+                .kind = .{ .each = .{ .op = op, .list = try b.new(list), .parameters = columns, .body = try b.new(body) } },
+            };
+        }
+        // The result so far, the elements and what comes out are of one type
+        var t = list.type.list.element;
+        var initial: ?Expr = null;
+        if (c.arguments.len == 3) {
+            var sides = [_]Expr{ .{ .type = t, .span = list.span, .kind = .{ .column = columns[1] } }, try b.bindExpr(c.arguments[2].value) };
+            t = try b.unify(&sides, "the list and what to start with");
+            initial = sides[1];
+        }
+        var body: Expr = undefined;
+        for (0..2) |_| {
+            for (columns) |*column| column.type = t;
+            body = try b.lambdaBody(columns, lambda.body.*);
+            if (body.type.eql(t)) break;
+            var sides = [_]Expr{ .{ .type = t, .span = list.span, .kind = .{ .column = columns[0] } }, body };
+            t = try b.unify(&sides, "the list and the LAMBDA");
+        }
+        for (columns) |*column| column.type = t;
+        body = try b.cast(try b.lambdaBody(columns, lambda.body.*), t, false);
+        if (initial) |*i| i.* = try b.cast(i.*, t, false);
+        list = try b.cast(list, try functions.listOf(b.arena, t), false);
+        return .{ .type = t, .span = span, .kind = .{ .each = .{
+            .op = op,
+            .list = try b.new(list),
+            .parameters = columns,
+            .body = try b.new(body),
+            .initial = if (initial) |i| try b.new(i) else null,
+        } } };
+    }
+
+    fn lambdaBody(b: *Binder, parameters: []const Column, body: ast.Expr) Error!Expr {
+        const saved = .{ b.scope, b.inside };
+        defer b.scope, b.inside = saved;
+        const items = try b.arena.alloc(Item, parameters.len);
+        for (items, parameters) |*item, c| item.* = .{ .table = &.{}, .column = c };
+        var scope: Scope = .{ .parent = b.scope, .depth = if (b.scope) |s| s.depth else 0, .items = items };
+        b.scope = &scope;
+        b.inside = .lambda;
+        return b.bindExpr(body);
+    }
+
+    /// What UNNEST in SELECT takes apart
+    fn unnestArgument(b: *Binder, c: ast.Call, span: Span) Error!Expr {
+        if (b.capture == null or b.clause != .select or b.inside != .none) return b.fail(span, "UNNEST can only stand in the list of SELECT and in FROM, and not within another function", .{});
+        if (c.arguments.len != 1 or c.distinct or c.order_by.len > 0 or c.filter != null or c.over != null) return b.fail(span, "UNNEST takes one list", .{});
+        b.inside = .unnest;
+        defer b.inside = .none;
+        return b.bindExpr(c.arguments[0].value);
+    }
+
+    /// The column of the elements. A node below makes it.
+    fn unnestList(b: *Binder, list: Expr, span: Span) Error!Expr {
+        const item = try b.elements(list);
+        try b.capture.?.unnests.append(b.arena, item);
+        return b.columnExpr(item.column, span);
+    }
+
+    fn elements(b: *Binder, list: Expr) Error!Named {
+        const e = if (list.isNull()) constant(.null, try functions.listOf(b.arena, .int32), list.span) else list;
+        if (e.type != .list) return b.fail(e.span, "UNNEST takes a list, not {s}", .{try b.describe(e)});
+        return .{ .column = .{ .id = b.id(), .name = "unnest", .type = e.type.list.element }, .expr = e };
+    }
+
     fn bindArguments(b: *Binder, c: ast.Call) Error![]Expr {
         const out = try b.arena.alloc(Expr, c.arguments.len);
         for (out, c.arguments) |*o, a| o.* = try b.bindExpr(a.value);
@@ -831,6 +951,7 @@ const Binder = struct {
             .having => if (is_window) return b.fail(span, "a window function cannot stand in HAVING. QUALIFY is for conditions on them", .{}),
             else => return b.fail(span, "{s} cannot stand in {s}{s}", .{ name, b.clause.text(), if (b.clause == .where and !is_window) ". HAVING is for conditions on groups" else "" }),
         }
+        if (b.inside == .lambda) return b.fail(span, "{s} cannot stand in a LAMBDA", .{name});
         if (b.inside == .aggregate) return b.fail(span, "{s} cannot stand within another aggregate", .{name});
         if (b.inside == .window and is_window) return b.fail(span, "a window function cannot stand within another one", .{});
 
@@ -1019,6 +1140,7 @@ const Binder = struct {
     // Subqueries
 
     fn bindSubquery(b: *Binder, q: *const ast.Query) Error!struct { bound: Bound, outer: []const Id } {
+        if (b.inside == .lambda) return b.fail(q.span, "a query cannot stand in a LAMBDA", .{});
         const saved = .{ b.clause, b.capture, b.inside };
         defer b.clause, b.capture, b.inside = saved;
         b.capture = null;
@@ -1463,6 +1585,20 @@ const Binder = struct {
                 try b.bindStar(item.expr.kind.star, item.expr.span, &scope, &items);
                 continue;
             }
+            if (item.expr.kind == .call and item.expr.kind.call.name.len == 1 and same(item.expr.kind.call.name[0].text, "unnest")) {
+                const from_list = try b.unnestArgument(item.expr.kind.call, item.expr.span);
+                // The fields of a struct become columns
+                if (from_list.type == .@"struct") {
+                    for (from_list.type.@"struct") |f| {
+                        const e = try b.bindField(from_list, .{ .text = f.name, .span = item.expr.span });
+                        try items.append(b.arena, .{ .expr = e, .column = .{ .id = 0, .name = f.name, .type = e.type, .nullable = e.nullable } });
+                    }
+                } else {
+                    const e = try b.unnestList(from_list, item.expr.span);
+                    try items.append(b.arena, .{ .expr = e, .column = .{ .id = 0, .name = if (item.alias) |a| a.text else "unnest", .type = e.type, .nullable = e.nullable } });
+                }
+                continue;
+            }
             const e = try b.bindExpr(item.expr);
             const name = if (item.alias) |a| a.text else try b.nameOf(item.expr);
             try items.append(b.arena, .{ .expr = e, .column = .{ .id = 0, .name = name, .type = e.type, .nullable = e.nullable } });
@@ -1477,6 +1613,7 @@ const Binder = struct {
 
         b.clause = .group;
         const groups = try b.bindGrouping(s.group_by, items.items, &capture);
+        for (groups.keys) |k| if (try capture.hasUnnest(b.arena, k.expr)) return b.fail(k.expr.span, "GROUP BY cannot use UNNEST of the same SELECT. Put UNNEST in FROM", .{});
         capture.groups = groups.keys;
         b.clause = .having;
         var having: ?Expr = if (s.having) |e| try b.bindBoolean(try b.bindExpr(e.*), "HAVING") else null;
@@ -1506,6 +1643,7 @@ const Binder = struct {
             for (@constCast(on)) |*e| e.* = try r.expr(e.*);
             for (by.items) |*o| o.expr = try r.expr(o.expr);
             for (capture.windows.items) |*w| w.* = try r.window(w.*);
+            for (capture.unnests.items) |*u| u.expr = try r.expr(u.expr);
             for (capture.aggregates.items) |a| if (std.mem.eql(u8, a.function.name, "grouping")) for (a.arguments) |e| {
                 const is_key = for (groups.keys) |k| {
                     if (sameExpr(k.expr, e)) break true;
@@ -1522,6 +1660,8 @@ const Binder = struct {
             if (capture.windows.items.len == 0) return b.fail(s.qualify.?.span, "QUALIFY needs a window function. HAVING and WHERE are for the rest", .{});
             from.node = try b.node(.{ .filter = .{ .input = from.node, .predicate = e } });
         }
+
+        if (capture.unnests.items.len > 0) from.node = try b.node(.{ .unnest = .{ .input = from.node, .items = capture.unnests.items } });
 
         // The result
         const columns = try b.arena.alloc(Column, items.items.len);
@@ -1745,7 +1885,7 @@ const Binder = struct {
             };
             var out = e;
             if (r.nulls) switch (e.kind) {
-                .constant, .column, .is_null, .distinct, .@"struct", .list, .map, .subquery => {},
+                .constant, .column, .is_null, .distinct, .@"struct", .list, .map, .each, .subquery => {},
                 .call => |c| out.nullable = !c.function.never_null,
                 else => out.nullable = true,
             };
@@ -1776,6 +1916,12 @@ const Binder = struct {
                     out.kind = .{ .map = list_ };
                 },
                 .field => |f| out.kind.field.operand = try r.pointer(f.operand),
+                .each => |x| {
+                    out.nullable = true;
+                    out.kind.each.list = try r.pointer(x.list);
+                    out.kind.each.body = try r.pointer(x.body);
+                    if (x.initial) |i| out.kind.each.initial = try r.pointer(i);
+                },
                 .subquery => |s| {
                     for (s.outer) |id_| for (r.scope.items) |item| {
                         if (item.column.id == id_ and !r.isKey(id_)) return r.missing(item.column.name, e.span);
@@ -1855,6 +2001,7 @@ const Binder = struct {
                 if (uses(p.key, capture, what) or uses(p.value, capture, what)) break true;
             } else false,
             .field => |f| uses(f.operand.*, capture, what),
+            .each => |x| uses(x.list.*, capture, what) or uses(x.body.*, capture, what) or if (x.initial) |i| uses(i.*, capture, what) else false,
             .subquery => |s| switch (s.kind) {
                 .scalar, .exists => false,
                 .any => |x| any(x.operands, capture, what),
@@ -1871,13 +2018,46 @@ const Binder = struct {
         if (tables.len == 0) return .{ .node = try b.node(.one), .items = &.{} };
         var out = try b.bindTable(tables[0]);
         for (tables[1..]) |t| {
-            const right = try b.bindTable(t);
+            const right, const lateral = try b.bindBeside(out, t);
             out = .{
-                .node = try b.node(.{ .join = .{ .left = out.node, .right = right.node, .kind = .cross, .condition = null } }),
+                .node = try b.node(.{ .join = .{ .left = out.node, .right = right.node, .kind = .cross, .condition = null, .lateral = lateral } }),
                 .items = try b.together(out.items, right.items, t.span),
             };
         }
         return out;
+    }
+
+    /// A query or function may use the columns of what stands left of it, with or
+    /// without the word LATERAL.
+    fn bindBeside(b: *Binder, left: From, t: ast.Table) Error!struct { From, bool } {
+        const saved = b.scope;
+        defer b.scope = saved;
+        var scope: Scope = .{ .parent = saved, .depth = if (saved) |s| s.depth + 1 else 0, .items = left.items };
+        b.scope = &scope;
+        var frame: Frame = .{ .depth = scope.depth + 1 };
+        try b.frames.append(b.arena, &frame);
+        defer _ = b.frames.pop();
+        var right = try b.bindTable(t);
+        for (frame.outer.items) |id_| {
+            if (scope.has(id_)) break;
+        } else return .{ right, false };
+        // A column that only passes through must not be the one of the left side
+        var columns: std.ArrayList(Named) = .empty;
+        const items = try b.arena.dupe(Item, right.items);
+        for (items) |*item| {
+            const known = for (columns.items) |c| {
+                if (c.expr.kind.column.id == item.column.id) break c.column.id;
+            } else null;
+            const again = known orelse b.id();
+            if (known == null) {
+                var c = item.column;
+                c.id = again;
+                try columns.append(b.arena, .{ .column = c, .expr = try b.columnExpr(item.column, t.span) });
+            }
+            item.column.id = again;
+        }
+        right = .{ .node = try b.node(.{ .project = .{ .input = right.node, .items = columns.items } }), .items = items };
+        return .{ right, true };
     }
 
     fn sameTable(x: []const []const u8, y: []const []const u8) bool {
@@ -1897,7 +2077,7 @@ const Binder = struct {
     }
 
     fn bindTable(b: *Binder, t: ast.Table) Error!From {
-        if (t.lateral) return b.fail(t.span, "LATERAL is not supported yet", .{});
+        if (t.ordinality and !same(t.kind.function.name[t.kind.function.name.len - 1].text, "unnest")) return b.fail(t.span, "WITH ORDINALITY is only for UNNEST", .{});
         switch (t.kind) {
             .join => |j| {
                 const out = try b.bindJoin(j, t.span);
@@ -1917,6 +2097,7 @@ const Binder = struct {
             .file => |path| return b.tableFunction(t, .{ .name = null, .arguments = &.{.{ .value = .{ .bytes = path } }} }, &.{}),
             .function => |c| {
                 if (c.distinct or c.order_by.len > 0 or c.within_group.len > 0 or c.nulls != null or c.filter != null or c.over != null) return b.fail(t.span, "a table function takes only arguments", .{});
+                if (c.name.len == 1 and same(c.name[0].text, "unnest")) return b.unnestTable(c, t);
                 const arguments = try b.arena.alloc(catalog.Request.Argument, c.arguments.len);
                 for (arguments, c.arguments) |*out, a| {
                     var name = a.name;
@@ -1962,6 +2143,21 @@ const Binder = struct {
                 return b.bindScan(found, t, path);
             },
         }
+    }
+
+    /// `FROM UNNEST(list)`
+    fn unnestTable(b: *Binder, c: ast.Call, t: ast.Table) Error!From {
+        if (c.arguments.len != 1 or c.arguments[0].name != null) return b.fail(t.span, "UNNEST takes one list", .{});
+        const saved = .{ b.clause, b.capture, b.inside };
+        defer b.clause, b.capture, b.inside = saved;
+        b.capture = null;
+        b.inside = .none;
+        var item = try b.elements(try b.bindExpr(c.arguments[0].value));
+        if (t.alias) |a| item.column.name = a.text;
+        const number: ?Column = if (t.ordinality) .{ .id = b.id(), .name = "ordinality", .type = .int64, .nullable = false } else null;
+        var columns = [_]Column{ item.column, number orelse undefined };
+        const n = try b.node(.{ .unnest = .{ .input = try b.node(.one), .items = try b.arena.dupe(Named, &.{item}), .ordinal = number } });
+        return b.aliased(n, columns[0..if (number == null) 1 else 2], t, c.name);
     }
 
     fn tableFunction(b: *Binder, t: ast.Table, request: catalog.Request, path: ast.Path) Error!From {
@@ -2014,7 +2210,8 @@ const Binder = struct {
 
     fn bindJoin(b: *Binder, j: *const ast.Join, span: Span) Error!From {
         const left = try b.bindTable(j.left);
-        const right = try b.bindTable(j.right);
+        const right, const lateral = try b.bindBeside(left, j.right);
+        if (lateral and j.kind != .inner and j.kind != .left and j.kind != .cross) return b.fail(j.right.span, "columns of the left side can only be used here with INNER, LEFT or CROSS JOIN", .{});
         const items = try b.arena.dupe(Item, try b.together(left.items, right.items, j.right.span));
         const kind: Node.JoinKind = switch (j.kind) {
             inline else => |k| @field(Node.JoinKind, @tagName(k)),
@@ -2065,7 +2262,7 @@ const Binder = struct {
             b.capture = null;
             condition = try b.bindBoolean(try b.bindExpr(j.condition.on), "ON");
         }
-        var out = try b.node(.{ .join = .{ .left = left.node, .right = right.node, .kind = kind, .condition = condition } });
+        var out = try b.node(.{ .join = .{ .left = left.node, .right = right.node, .kind = kind, .condition = condition, .lateral = lateral } });
         // An outer join adds rows of nulls
         for (items[0..left.items.len]) |*item| item.column.nullable = item.column.nullable or kind == .right or kind == .full;
         for (items[left.items.len..]) |*item| item.column.nullable = item.column.nullable or kind == .left or kind == .full;
@@ -2093,35 +2290,59 @@ const Binder = struct {
 
 /// Computes the same. Subqueries never do, they are only compared by place.
 pub fn sameExpr(a: Expr, b: Expr) bool {
+    return alike(a, b, null);
+}
+
+/// Parameters of two lambdas that stand for each other
+const Twins = struct { a: []const Column, b: []const Column, around: ?*const Twins };
+
+fn alike(a: Expr, b: Expr, twins: ?*const Twins) bool {
     if (std.meta.activeTag(a.kind) != b.kind or !a.type.eql(b.type)) return false;
     return switch (a.kind) {
         .constant => |x| x.eql(b.kind.constant),
-        .column => |x| x.id == b.kind.column.id,
-        .cast => |x| x.is_try == b.kind.cast.is_try and sameExpr(x.operand.*, b.kind.cast.operand.*),
-        .call => |x| x.function == b.kind.call.function and sameList(x.arguments, b.kind.call.arguments),
-        .@"and" => |x| sameList(x, b.kind.@"and"),
-        .@"or" => |x| sameList(x, b.kind.@"or"),
-        .not => |x| sameExpr(x.*, b.kind.not.*),
-        .is_null => |x| sameExpr(x.*, b.kind.is_null.*),
-        .distinct => |x| x.negated == b.kind.distinct.negated and sameExpr(x.left.*, b.kind.distinct.left.*) and sameExpr(x.right.*, b.kind.distinct.right.*),
-        .in => |x| sameExpr(x.operand.*, b.kind.in.operand.*) and sameList(x.items, b.kind.in.items),
+        .column => |x| {
+            var t = twins;
+            while (t) |pair| : (t = pair.around) for (pair.a, pair.b) |p, q| {
+                if (p.id == x.id or q.id == b.kind.column.id) return p.id == x.id and q.id == b.kind.column.id;
+            };
+            return x.id == b.kind.column.id;
+        },
+        .cast => |x| x.is_try == b.kind.cast.is_try and alike(x.operand.*, b.kind.cast.operand.*, twins),
+        .call => |x| x.function == b.kind.call.function and sameListOf(x.arguments, b.kind.call.arguments, twins),
+        .@"and" => |x| sameListOf(x, b.kind.@"and", twins),
+        .@"or" => |x| sameListOf(x, b.kind.@"or", twins),
+        .not => |x| alike(x.*, b.kind.not.*, twins),
+        .is_null => |x| alike(x.*, b.kind.is_null.*, twins),
+        .distinct => |x| x.negated == b.kind.distinct.negated and alike(x.left.*, b.kind.distinct.left.*, twins) and alike(x.right.*, b.kind.distinct.right.*, twins),
+        .in => |x| alike(x.operand.*, b.kind.in.operand.*, twins) and sameListOf(x.items, b.kind.in.items, twins),
         .case => |x| x.branches.len == b.kind.case.branches.len and for (x.branches, b.kind.case.branches) |p, q| {
-            if (!sameExpr(p.when, q.when) or !sameExpr(p.then, q.then)) break false;
-        } else sameExpr(x.otherwise.*, b.kind.case.otherwise.*),
-        .@"struct" => |x| sameList(x, b.kind.@"struct"),
-        .list => |x| sameList(x, b.kind.list),
+            if (!alike(p.when, q.when, twins) or !alike(p.then, q.then, twins)) break false;
+        } else alike(x.otherwise.*, b.kind.case.otherwise.*, twins),
+        .@"struct" => |x| sameListOf(x, b.kind.@"struct", twins),
+        .list => |x| sameListOf(x, b.kind.list, twins),
         .map => |x| x.len == b.kind.map.len and for (x, b.kind.map) |p, q| {
-            if (!sameExpr(p.key, q.key) or !sameExpr(p.value, q.value)) break false;
+            if (!alike(p.key, q.key, twins) or !alike(p.value, q.value, twins)) break false;
         } else true,
-        .field => |x| x.index == b.kind.field.index and sameExpr(x.operand.*, b.kind.field.operand.*),
+        .field => |x| x.index == b.kind.field.index and alike(x.operand.*, b.kind.field.operand.*, twins),
+        .each => |x| {
+            const y = b.kind.each;
+            if (x.op != y.op or x.parameters.len != y.parameters.len or (x.initial == null) != (y.initial == null)) return false;
+            if (x.initial) |i| if (!alike(i.*, y.initial.?.*, twins)) return false;
+            for (x.parameters, y.parameters) |p, q| if (!p.type.eql(q.type)) return false;
+            return alike(x.list.*, y.list.*, twins) and alike(x.body.*, y.body.*, &.{ .a = x.parameters, .b = y.parameters, .around = twins });
+        },
         .subquery => |x| x.plan == b.kind.subquery.plan,
     };
 }
 
-fn sameList(a: []const Expr, b: []const Expr) bool {
+fn sameListOf(a: []const Expr, b: []const Expr, twins: ?*const Twins) bool {
     if (a.len != b.len) return false;
-    for (a, b) |x, y| if (!sameExpr(x, y)) return false;
+    for (a, b) |x, y| if (!alike(x, y, twins)) return false;
     return true;
+}
+
+fn sameList(a: []const Expr, b: []const Expr) bool {
+    return sameListOf(a, b, null);
 }
 
 fn sameAggregate(a: logical.Aggregate, b: logical.Aggregate) bool {

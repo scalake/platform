@@ -239,3 +239,41 @@ Output a#1 INTEGER NOT NULL
         Scan t [a#1, b#2]
       Scan u [a#4, d#5]
 
+-- UNNEST and LATERAL: without a join where the right side makes rows of nothing else
+select a, x from t, unnest([a, 2]) u(x) where x > 1 and a > 5
+Output a#1 INTEGER NOT NULL, x#5 INTEGER
+  Project a#1, x#5
+    Project a#1, x#5 = x#4
+      Filter (x#4 > 1)
+        Unnest u#4 = [a#1, 2]
+          Filter (a#1 > 5)
+            Scan t [a#1]
+
+select t.a, n from t, lateral (select count(*) as n from u where u.a = t.a) c where t.a > 5
+Output a#1 INTEGER NOT NULL, n#7 BIGINT NOT NULL
+  Project a#1, n#7
+    With rows (cte 0) [a#1]
+        Filter (a#1 > 5)
+          Scan t [a#1]
+      With outer (cte 1) [a#8]
+          Distinct
+            Read rows (cte 0) [a#8]
+        Join inner on (a#1 IS NOT DISTINCT FROM a#12)
+          Read rows (cte 0) [a#1]
+          Project n#7 = n#6, a#12
+            Project n#6, a#12
+              Aggregate by a#12 = a#11
+                  count_star#6 = count_star() FILTER NOT is_null(there#10)
+                Join left on (a#11 IS NOT DISTINCT FROM a#9)
+                  Read outer (cte 1) [a#11]
+                  Project a#9, there#10 = true
+                    Join inner on (a#4 = a#9)
+                      Scan u [a#4]
+                          only keys of the joins above: a#4
+                      Read outer (cte 1) [a#9]
+
+select [x + a for x in [1, 2] if x > a] from t
+Output #6 INTEGER[] NOT NULL
+  Project #6 = list_transform(list_filter([1, 2], lambda x: (x#4 > a#1)), lambda x: (x#5 + a#1))
+    Scan t [a#1]
+

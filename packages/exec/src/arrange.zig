@@ -386,6 +386,11 @@ fn addColumns(arena: Allocator, node: *const Node, out: *std.ArrayList(Column)) 
         inline .scan, .values, .cte, .set, .recursive => |x| try out.appendSlice(arena, x.columns),
         inline .filter, .sort, .limit, .distinct, .with => |x| try addColumns(arena, x.input, out),
         .project => |p| for (p.items) |i| try out.append(arena, i.column),
+        .unnest => |u| {
+            try addColumns(arena, u.input, out);
+            for (u.items) |i| try out.append(arena, i.column);
+            if (u.ordinal) |c| try out.append(arena, c);
+        },
         .aggregate => |a| {
             for (a.keys) |k| try out.append(arena, k.column);
             for (a.calls) |c| try out.append(arena, c.column);

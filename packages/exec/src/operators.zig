@@ -11,6 +11,7 @@ const eval = @import("eval.zig");
 const arrange = @import("arrange.zig");
 const group = @import("group.zig");
 const join = @import("join.zig");
+const list_operators = @import("lists.zig");
 const crews = @import("crew.zig");
 const Blocks = @import("blocks.zig").Blocks;
 const rewrite = @import("rewrite.zig");
@@ -460,7 +461,7 @@ fn buildFirst(ctx: *Context, arena: Allocator, node: *const Node, keep: ?usize) 
 fn canSplit(ctx: *Context, node: *const Node) bool {
     return switch (node.*) {
         .scan => |s| if (s.source) |source| @as(*const Source, @ptrCast(@alignCast(source))).split != null else false,
-        inline .filter, .project => |x| canSplit(ctx, x.input),
+        inline .filter, .project, .unnest => |x| canSplit(ctx, x.input),
         .with => |w| canSplit(ctx, w.input),
         .aggregate => |a| for (a.calls) |c| {
             if (!aggregates.canMerge(c)) break false;
@@ -529,6 +530,17 @@ fn split(b: *crews.Builder, node: *const Node) Error!crews.Pipe {
                 const self = try arena.create(Project);
                 self.* = .{ .base = .init(input.contexts[i]), .input = o.*, .items = p.items };
                 o.* = .of(Project, self, ids);
+            }
+            return input;
+        },
+        .unnest => |u| {
+            const input = try split(b, u.input);
+            errdefer input.close();
+            const ids = try list_operators.Expand.idsOf(arena, input.operators[0].ids, u);
+            for (input.operators, 0..) |*o, i| {
+                const self = try arena.create(list_operators.Expand);
+                self.* = .init(input.contexts[i], o.*, u);
+                o.* = .of(list_operators.Expand, self, ids);
             }
             return input;
         },
@@ -782,6 +794,13 @@ fn buildOne(ctx: *Context, arena: Allocator, node: *const Node, keep: ?usize) Er
             const self = try arena.create(Limit);
             self.* = .{ .base = .init(ctx), .input = try buildFirst(ctx, arena, l.input, needed), .skip = l.offset, .left = l.limit };
             return .of(Limit, self, self.input.ids);
+        },
+        .unnest => |u| {
+            const self = try arena.create(list_operators.Expand);
+            const input = try build(ctx, arena, u.input);
+            errdefer input.close();
+            self.* = .init(ctx, input, u);
+            return .of(list_operators.Expand, self, try list_operators.Expand.idsOf(arena, input.ids, u));
         },
         .aggregate => |a| {
             const ids = try groupIds(arena, a);
@@ -1352,6 +1371,18 @@ test "subqueries, WITH and windows" {
         .{ "select lag(x, 2, -1) over (order by x) from t where x < 4", &[_]i64{ -1, -1, 0, 1 } },
         .{ "select count(distinct x // 2) over (order by x) from t where x < 4", &[_]i64{ 1, 1, 2, 2 } },
         .{ "select ntile(3) over (order by x) from t where x < 5", &[_]i64{ 1, 1, 2, 2, 3 } },
+        .{ "select unnest([x, x + 10, null])::bigint from t where x < 2 order by 1 nulls last limit 4", &[_]i64{ 0, 1, 10, 11 } },
+        .{ "select coalesce(unnest([x]), -1) + coalesce(unnest([1, 2]), 0) from t where x < 2", &[_]i64{ 1, 1, 2, 1 } },
+        .{ "select n from (select unnest([[1, 2, 3], [], null, [4]]) as l) a, unnest(l) with ordinality as u(y, n) where y <> 2", &[_]i64{ 1, 3, 1 } },
+        .{ "select x * 100 + y from t, unnest([x, 7]) u(y) where x between 2 and 3", &[_]i64{ 202, 207, 303, 307 } },
+        .{ "select coalesce(y, -1)::bigint from t left join unnest(case when x = 1 then [5, 6] end) u(y) on y > 5 where x < 3", &[_]i64{ -1, 6, -1 } },
+        .{ "select y from t a, lateral (select b.x + a.x as y from range(40) b(x) where b.x < a.x order by b.x desc limit 1) c where a.x < 4", &[_]i64{ 1, 3, 5 } },
+        .{ "select (select sum(y) from range(40) b(x), (select b.x + a.x as y) c where b.x < 3)::bigint from t a where a.x < 3", &[_]i64{ 3, 6, 9 } },
+        .{ "select coalesce(n, -1)::bigint from t a left join (select count(*) as n from range(40) b(x) where b.x < a.x) c on a.x > 1 where a.x < 4", &[_]i64{ -1, -1, 2, 3 } },
+        .{ "select unnest([y * x + i for y, i in [3, null, 4] if y > 3])::bigint from t where x < 3", &[_]i64{ 3, 7, 11 } },
+        .{ "select list_reduce([x, 2, 3], lambda a, y: a * 10 + y)::bigint from t where x in (1, 4)", &[_]i64{ 123, 423 } },
+        .{ "select length(list_filter(list_transform([1, 2, 3], lambda y: [y, x]), lambda l: length(list_filter(l, lambda z: z > x)) > 0)) from t where x < 4", &[_]i64{ 3, 2, 1, 0 } },
+        .{ "select list_reduce([]::bigint[], lambda a, y: a + y, x) from t where x < 2", &[_]i64{ 0, 1 } },
     };
     inline for (cases) |case| {
         for ([_]usize{ 1, 3, 8192 }) |batch_rows| {
@@ -1409,6 +1440,7 @@ test "a query stops at its limit, wherever it is, and gives everything back" {
     try stopsAnywhere("select x from t order by x || ' and more than twelve' desc limit 9", 9, 200);
     try stopsAnywhere("select x from t except all select range from range(3) intersect select 5", 40, 200);
     try stopsAnywhere("select sum(x) over (partition by x % 3 order by x rows between 1 preceding and 1 following exclude current row)::bigint from t where exists (select 1 from range(9) r(y) where y = x)", 9, 600);
+    try stopsAnywhere("select y * 100 + z from t, unnest(list_transform([x, 1, 2], lambda v: v + x)) u(y), (select max(b.x) as z from range(40) b(x) where b.x < y) c where x > 36", 9, 3000);
     try stopsAnywhere("with recursive a(n) as (select x from t where x < 3 union select n + 1 from a where n < 8) select n from a", 9, 600);
 }
 

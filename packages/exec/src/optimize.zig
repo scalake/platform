@@ -82,7 +82,7 @@ const Optimizer = struct {
                 count.* += each;
             },
             .one, .scan, .values => {},
-            inline .filter, .project, .aggregate, .window, .sort, .limit, .distinct => |x| readers(x.input, index, each, count),
+            inline .filter, .project, .unnest, .aggregate, .window, .sort, .limit, .distinct => |x| readers(x.input, index, each, count),
             .join => |j| {
                 readers(j.left, index, each, count);
                 readers(j.right, index, each, count);
@@ -114,7 +114,7 @@ const Optimizer = struct {
             const o = f.o;
             const e = try (rewrite.Mapper(Folder){ .arena = o.arena, .context = f }).parts(given);
             switch (e.kind) {
-                .constant, .column, .subquery, .field, .@"struct", .list, .map => return e,
+                .constant, .column, .subquery, .field, .@"struct", .list, .map, .each => return e,
                 .@"and" => |items| return o.logic(e, items, false),
                 .@"or" => |items| return o.logic(e, items, true),
                 .case => |c| {
@@ -246,6 +246,19 @@ const Optimizer = struct {
                     if (eval.mayFail(below)) try above.append(o.arena, c) else try down.append(o.arena, below);
                 }
                 p.input = try o.push(p.input, down.items);
+            },
+            .unnest => |*u| {
+                for (wanted) |c| {
+                    const ids = try o.idsIn(c);
+                    const goes = ids.len > 0 and for (ids) |id| {
+                        const is_made = for (u.items) |i| {
+                            if (i.column.id == id) break true;
+                        } else if (u.ordinal) |number| number.id == id else false;
+                        if (is_made) break false;
+                    } else true;
+                    try (if (goes) &down else &above).append(o.arena, c);
+                }
+                u.input = try o.push(u.input, down.items);
             },
             .aggregate => |*a| {
                 // What decides about a whole group
@@ -569,6 +582,7 @@ const Optimizer = struct {
                 p.items = items.items;
                 p.input = try o.pruned(p.input, reads);
             },
+            .unnest => |*u| u.input = try o.pruned(u.input, try o.under(&out, needed)),
             .aggregate => |*a| {
                 var calls: std.ArrayList(logical.Aggregate) = .empty;
                 for (a.calls) |c| if (needed.isSet(c.column.id)) try calls.append(o.arena, c);
@@ -687,7 +701,7 @@ const Optimizer = struct {
                 return o.isKey(p.input, inner.items);
             },
             .join => |j| (j.kind == .semi or j.kind == .anti) and try o.isKey(j.left, ids),
-            .scan, .cte, .recursive => false,
+            .scan, .cte, .recursive, .unnest => false,
         };
     }
 
@@ -836,6 +850,8 @@ const Optimizer = struct {
                     break :blk n;
                 },
                 .field => |x| return 1 + try f.look(x.operand.*),
+                // The body has columns that are nowhere else
+                .each => |x| 1 + try f.look(x.list.*),
             };
             if (size == 1) return 1;
             for (f.list.items) |*s| if (s.size == size and plan.sameExpr(s.expr, e)) {

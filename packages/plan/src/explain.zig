@@ -102,6 +102,13 @@ fn node(w: *Writer, n: *const Node, depth: usize) Error!void {
             try w.writeByte('\n');
             try node(w, p.input, depth + 1);
         },
+        .unnest => |u| {
+            try w.writeAll("Unnest ");
+            try named(w, u.items, depth);
+            if (u.ordinal) |c| try w.print(" with ordinality {s}", .{c.name});
+            try w.writeByte('\n');
+            try node(w, u.input, depth + 1);
+        },
         .aggregate => |a| {
             try w.writeAll("Aggregate");
             if (a.keys.len > 0) {
@@ -381,6 +388,19 @@ fn expr(w: *Writer, e: Expr, depth: usize) Error!void {
         .field => |f| {
             try expr(w, f.operand.*, depth);
             try w.print(".{s}", .{f.operand.type.@"struct"[f.index].name});
+        },
+        .each => |x| {
+            try w.print("list_{t}(", .{x.op});
+            try expr(w, x.list.*, depth);
+            try w.writeAll(", lambda ");
+            for (x.parameters, 0..) |p, i| try w.print("{s}{s}", .{ if (i > 0) ", " else "", p.name });
+            try w.writeAll(": ");
+            try expr(w, x.body.*, depth);
+            if (x.initial) |i| {
+                try w.writeAll(", ");
+                try expr(w, i.*, depth);
+            }
+            try w.writeByte(')');
         },
         .subquery => |s| {
             switch (s.kind) {

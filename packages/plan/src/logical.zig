@@ -42,10 +42,23 @@ pub const Expr = struct {
         list: []const Expr,
         map: []const Pair,
         field: struct { operand: *const Expr, index: usize },
+        each: Each,
         subquery: Subquery,
     };
     pub const Branch = struct { when: Expr, then: Expr };
     pub const Pair = struct { key: Expr, value: Expr };
+
+    /// Computes `body` for the elements of a list
+    pub const Each = struct {
+        op: enum { transform, filter, reduce },
+        list: *const Expr,
+        /// Columns that only `body` has: the element, and its number from 1 on. Of
+        /// `reduce` the result so far, and the element.
+        parameters: []const Column,
+        body: *const Expr,
+        /// What `reduce` starts with. Without it that is the first element.
+        initial: ?*const Expr = null,
+    };
 
     pub const Subquery = struct {
         plan: *const Node,
@@ -154,11 +167,21 @@ pub const Node = union(enum) {
         calls: []const Aggregate,
     },
     window: struct { input: *const Node, calls: []const WindowCall },
+    /// A row for each element of the lists side by side, with the columns of its
+    /// row. The shorter lists end with nulls.
+    unnest: struct {
+        input: *const Node,
+        items: []const Named,
+        /// The number of the element from 1 on
+        ordinal: ?Column = null,
+    },
     join: struct {
         left: *const Node,
         right: *const Node,
         kind: JoinKind,
         condition: ?Expr,
+        /// The right side has columns of the left one in its expressions
+        lateral: bool = false,
         /// The columns of both sides that are read above. Null for all.
         needed: ?[]const Column = null,
         /// Those that get the keys of the right side. `column` is the left key.
@@ -238,5 +261,16 @@ pub fn columnsOf(arena: std.mem.Allocator, e: Expr, out: *std.ArrayList(Id)) std
             try columnsOf(arena, p.value, out);
         },
         .field => |f| try columnsOf(arena, f.operand.*, out),
+        .each => |x| {
+            try columnsOf(arena, x.list.*, out);
+            if (x.initial) |i| try columnsOf(arena, i.*, out);
+            var inner: std.ArrayList(Id) = .empty;
+            defer inner.deinit(arena);
+            try columnsOf(arena, x.body.*, &inner);
+            next: for (inner.items) |id| {
+                for (x.parameters) |p| if (p.id == id) continue :next;
+                if (std.mem.indexOfScalar(Id, out.items, id) == null) try out.append(arena, id);
+            }
+        },
     }
 }

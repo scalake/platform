@@ -59,6 +59,8 @@ pub const Estimator = struct {
                 for (p.items) |i| if (e.factOfExpr(i.expr)) |fact| try e.facts.put(e.arena, i.column.id, fact);
                 return from;
             },
+            // A guess: nothing is known about lists
+            .unnest => |u| return 4 * (try e.rows(u.input) orelse return null),
             .aggregate => |a| {
                 const from = try e.rows(a.input) orelse return null;
                 var groups: f64 = 1;
