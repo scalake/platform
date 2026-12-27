@@ -107,8 +107,11 @@ test "only pages from this computer get the token of the server" {
     const from = std.mem.indexOf(u8, line, "127.0.0.1:").? + "127.0.0.1:".len;
     const port = try std.fmt.parseInt(u16, line[from..std.mem.indexOfScalarPos(u8, line, from, ' ').?], 10);
 
-    const Case = struct { host: []const u8 = "127.0.0.1", origin: []const u8 = "", status: []const u8 };
+    const Case = struct { method: []const u8 = "GET", host: []const u8 = "127.0.0.1", origin: []const u8 = "", status: []const u8 };
     for ([_]Case{
+        // These once ended the server
+        .{ .method = "POST", .status = "411" },
+        .{ .method = "POST", .host = "example.com", .status = "411" },
         .{ .status = "200" },
         .{ .origin = "Origin: http://localhost:5174\r\n", .status = "200" },
         .{ .origin = "Origin: https://example.com\r\n", .status = "403" },
@@ -121,7 +124,7 @@ test "only pages from this computer get the token of the server" {
         defer stream.close(io);
         var out_buffer: [512]u8 = undefined;
         var writer = stream.writer(io, &out_buffer);
-        try writer.interface.print("GET /v1/local-session HTTP/1.1\r\nHost: {s}\r\n{s}Connection: close\r\n\r\n", .{ case.host, case.origin });
+        try writer.interface.print("{s} /v1/local-session HTTP/1.1\r\nHost: {s}\r\n{s}Connection: close\r\n\r\n", .{ case.method, case.host, case.origin });
         try writer.interface.flush();
         var in_buffer: [2048]u8 = undefined;
         var reader = stream.reader(io, &in_buffer);

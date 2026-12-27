@@ -25,11 +25,14 @@ import pyarrow as pa
 COMMIT = "c93ac416f05635ff5cc490009add936d9753d01d"
 CORPUS = Path.home() / f".cache/scalake/sqllogictest-{COMMIT}"
 PACKAGE = Path(__file__).parent.parent
-lib = ctypes.CDLL(str(PACKAGE / "zig-out/lib/libinterop.so"))
-lib.open.restype = ctypes.c_void_p
-lib.load.restype = ctypes.c_bool
-lib.run.restype = ctypes.c_char_p
-lib.spilled.restype = ctypes.c_uint64
+LIBRARY = PACKAGE / "zig-out/lib/libinterop.so"
+# The tests of apps/scalake take only the random queries from here
+if __name__ == "__main__" or LIBRARY.exists():
+    lib = ctypes.CDLL(str(LIBRARY))
+    lib.open.restype = ctypes.c_void_p
+    lib.load.restype = ctypes.c_bool
+    lib.run.restype = ctypes.c_char_p
+    lib.spilled.restype = ctypes.c_uint64
 # Where rows go that do not fit into memory. The files have no name.
 SPILL = f"{tempfile.gettempdir()}/scalake-interop"
 

@@ -30,6 +30,7 @@ pub fn build(b: *std.Build) void {
     for ([_][]const u8{ "types", "columnar", "parquet", "textfile", "sql", "plan", "exec", "files", "authdog" }) |name| {
         exe.root_module.addImport(name, b.dependency(name, .{ .target = target, .optimize = optimize }).module(name));
     }
+    exe.root_module.addImport("scaupdb", b.dependency("scaupdb", .{ .target = target, .optimize = optimize }).module("scaupdb"));
     exe.root_module.addOptions("build_options", options);
     b.installArtifact(exe);
 

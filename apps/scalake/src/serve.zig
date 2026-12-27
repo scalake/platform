@@ -7,6 +7,7 @@ const identity_mod = @import("identity.zig");
 const Files = @import("files").Files;
 const Session = @import("session.zig").Session;
 const Exit = @import("cli.zig").Exit;
+const Engine = @import("scaup.zig").Choice;
 const Io = std.Io;
 const Writer = Io.Writer;
 
@@ -115,6 +116,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
         return .failure;
     };
     defer listener.deinit(init.io);
+    if (init.environ_map.get("SCALAKE_ENGINE")) |value| if (value.len > 0 and std.meta.stringToEnum(Engine, value) == null) {
+        return refuse(stderr, "SCALAKE_ENGINE can be scalake, auto or scaupdb");
+    };
     const identity = identity_mod.load(init.gpa, init.io, init.environ_map) catch {
         try stderr.writeAll("scalake serve: cannot keep the local identity\n");
         return .failure;
@@ -143,9 +147,17 @@ fn handle(init: std.process.Init, stream: Io.net.Stream, identity: identity_mod.
     var reader = stream.reader(init.io, &in_buffer);
     var writer = stream.writer(init.io, &out_buffer);
     var server: std.http.Server = .init(&reader.interface, &writer.interface);
-    while (true) {
+    // Until one side wants to close. Waiting then would keep out everybody else.
+    while (server.reader.state == .ready) {
         var request = server.receiveHead() catch return;
         const target = request.head.target;
+        // The library takes it for granted that a body says how long it is
+        if (request.head.method.requestHasBody() and request.head.content_length == null and request.head.transfer_encoding == .none) {
+            // Or the answer looks for the body as well
+            request.head.method = .GET;
+            try request.respond("{\"error\":\"the length of the body is missing\"}\n", .{ .status = .length_required, .keep_alive = false, .extra_headers = answer_headers[0..2] });
+            return;
+        }
         var headers_buffer = answer_headers;
         var headers: []const std.http.Header = &headers_buffer;
         // Reading a body overwrites the head
@@ -252,6 +264,7 @@ fn handle(init: std.process.Init, stream: Io.net.Stream, identity: identity_mod.
             defer out.deinit();
             var err: Writer.Allocating = .init(init.gpa);
             defer err.deinit();
+            const engine = std.meta.stringToEnum(Engine, init.environ_map.get("SCALAKE_ENGINE") orelse "") orelse .scalake;
             var session: Session = .{
                 .gpa = init.gpa,
                 .io = init.io,
@@ -264,6 +277,7 @@ fn handle(init: std.process.Init, stream: Io.net.Stream, identity: identity_mod.
                 .format = .json,
                 .max_rows = 0,
                 .threads = 1,
+                .engine = engine,
                 .memory_limit = if (init.environ_map.get("SCALAKE_MEMORY_LIMIT")) |value| sizeOf(value) else null,
             };
             const outcome = try session.run(sql);

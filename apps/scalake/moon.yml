@@ -32,12 +32,13 @@ tasks:
     inputs:
       - group://dependencies
 
-  # pyte and DuckDB are test tools and never ship.
+  # pyte, DuckDB and pyarrow are test tools and never ship.
   interop:
-    description: Use `scalake sql` in a terminal as a person would. Needs uv
+    description: Use `scalake sql` in a terminal as a person would, and compare its two engines on random queries. Needs uv
     script: >-
       zig build -Dcpu=${ZIG_CPU:-native} &&
-      uv run --no-project --with duckdb==2.0.1 --with pyte==0.8.2 python tests/interop.py
+      uv run --no-project --with duckdb==2.0.1 --with pyte==0.8.2 python tests/interop.py &&
+      uv run --no-project --with duckdb==2.0.1 --with pyarrow==27.0.0 python tests/engines.py
     toolchains: system
     inputs:
       - group://zig

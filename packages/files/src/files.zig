@@ -25,6 +25,8 @@ pub const Files = struct {
     places: places.Places,
     zone: types.Zone = .utc,
     warehouse: []const u8,
+    /// Why another engine cannot read a table that was asked for, by its path
+    only_here: ?[]const u8 = null,
 
     pub fn init(gpa: Allocator, io: Io, environ: *const std.process.Environ.Map) Files {
         return .{
@@ -47,6 +49,7 @@ pub const Files = struct {
     fn namedTable(context: *const anyopaque, arena: Allocator, path: []const []const u8, version: ?i64) plan.catalog.Error!?plan.Table {
         const f: *Files = @ptrCast(@alignCast(@constCast(context)));
         if (path.len != 1) return null;
+        f.only_here = "it does not know the tables of the warehouse";
         const folder = std.fmt.allocPrint(arena, "{s}/{s}", .{ f.warehouse, path[0] }) catch return error.OutOfMemory;
         var look: Look = .{ .files = f, .arena = arena };
         const table = arena.create(Table) catch return error.OutOfMemory;
@@ -128,9 +131,13 @@ pub const Files = struct {
     fn function(context: *const anyopaque, arena: Allocator, request: Request) plan.catalog.Error!plan.catalog.Answer {
         const f: *Files = @ptrCast(@alignCast(@constCast(context)));
         var look: Look = .{ .files = f, .arena = arena };
+        if (request.arguments.len != 1 or request.arguments[0].value != .bytes) f.only_here = "it reads a table from one file, without options";
         const table = look.table(request) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
-            error.Unknown => exec.range.table(arena, request),
+            error.Unknown => {
+                f.only_here = "it does not know this table function";
+                return exec.range.table(arena, request);
+            },
             error.Refused => .{ .refused = look.message },
         };
         return .{ .table = table };
@@ -264,8 +271,21 @@ const Look = struct {
         for (t.columns, 0..) |a, i| for (t.columns[0..i]) |b| {
             if (std.mem.eql(u8, a.name, b.name)) return look.refuse("{s}: two columns are called {s}", .{ t.list[0].path, a.name });
         };
+        if (whyOnlyHere(t, paths[0].bytes)) |why| look.files.only_here = why;
         t.source = .{ .context = t, .open = open, .split = if (t.kind == .parquet) Pieces.split else null };
         return .{ .name = if (request.name != null) shown else paths[0].bytes, .columns = t.columns, .source = &t.source };
+    }
+
+    /// Null if another engine finds the same table at this path
+    fn whyOnlyHere(t: *const Table, path: []const u8) ?[]const u8 {
+        if (t.kind != .parquet or t.list.len != 1 or !std.mem.eql(u8, t.list[0].path, path)) return "it reads a table from one Parquet file";
+        if (std.mem.indexOf(u8, path, "://") != null) return "it reads local files only";
+        for (t.columns) |c| switch (c.type) {
+            .boolean, .int8, .int16, .int32, .int64, .float64, .date, .timestamp, .string => {},
+            .decimal => |d| if (d.precision > 18) return "a file has decimals of more than 18 digits",
+            else => return "a file has a column of a type that it reads differently, or not at all",
+        };
+        return null;
     }
 
     fn setOption(look: *Look, t: *Table, shown: []const u8, name: []const u8, value: Value) Error!void {

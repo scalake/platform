@@ -30,8 +30,8 @@ $ scalake sql --format table "select status, count(*) as notes from 'notes/*.md'
 ```
 
 Scalake is an open source alternative to Databricks. It is at the start: the
-`scalake sql` shell queries files on one machine. There is no server and no
-release yet.
+`scalake sql` shell queries files on one machine, and `scalake serve` answers
+SQL on localhost. There is no release yet.
 
 ## Features
 
@@ -46,6 +46,7 @@ These parts work today:
 - Calculate expressions on columns, with more than 100 SQL functions and operators, and regular expressions as in RE2.
 - Group and summarize rows with DISTINCT, FILTER, GROUPING SETS, ROLLUP and CUBE.
 - Keep to a memory limit with `--memory-limit`. Sorts, joins and most groupings that do not fit continue on disk.
+- Run queries on a local Parquet file faster with `--engine auto`. It uses [scaupdb](https://github.com/dbrrt/scaupdb) for the queries that both engines answer alike, and keeps what they read in memory.
 - Join tables: INNER, LEFT, RIGHT, FULL, CROSS, SEMI and ANTI.
 - Sort rows by any type, and combine queries with UNION, INTERSECT and EXCEPT.
 - Use subqueries, WITH RECURSIVE, and window functions with every kind of frame.

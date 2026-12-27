@@ -14,6 +14,10 @@
         .exec = .{ .path = "../../packages/exec" },
         .files = .{ .path = "../../packages/files" },
         .authdog = .{ .path = "../../packages/authdog" },
+        .scaupdb = .{
+            .url = "git+https://github.com/dbrrt/scaupdb#7240a6b58ef4f25a1ee7f8862e5427e78dd9fd3c",
+            .hash = "scaupdb-0.0.1-PhIHBrt1DQAWaCwkabwvCk1ro54SBNBgE_RbS8D54TJm",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src" },
 }

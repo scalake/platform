@@ -10,6 +10,7 @@ const Files = @import("files").Files;
 const dml = @import("dml.zig");
 const output = @import("output.zig");
 const terminal = @import("terminal.zig");
+const scaup = @import("scaup.zig");
 const width = @import("width.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -32,6 +33,8 @@ pub const Session = struct {
     export_to: ?[]const u8 = null,
     /// How many threads a query may use
     threads: usize = 1,
+    /// What runs queries
+    engine: scaup.Choice = .scalake,
     /// Bytes of memory that a query may use
     memory_limit: ?u64 = null,
     /// Where rows go that do not fit, and how many bytes at a time
@@ -75,7 +78,7 @@ pub const Session = struct {
         progress.start();
         defer progress.stop();
 
-        s.rows(arena, statement, &ctx, &progress, started) catch |err| {
+        s.rows(arena, source, statement, &ctx, &progress, started) catch |err| {
             progress.stop();
             switch (err) {
                 error.WriteFailed => return error.WriteFailed,
@@ -97,7 +100,7 @@ pub const Session = struct {
 
     const RunError = exec.Error || output.Error || error{Reported};
 
-    fn rows(s: *Session, arena: Allocator, statement: sql.ast.Statement, ctx: *exec.Context, progress: *Progress, started: Io.Timestamp) RunError!void {
+    fn rows(s: *Session, arena: Allocator, source: []const u8, statement: sql.ast.Statement, ctx: *exec.Context, progress: *Progress, started: Io.Timestamp) RunError!void {
         const explains = statement.kind == .explain;
         const inner = if (explains) statement.kind.explain.statement.* else statement;
         if (inner.kind == .create_table or inner.kind == .insert or inner.kind == .update or inner.kind == .delete or inner.kind == .merge) {
@@ -129,7 +132,7 @@ pub const Session = struct {
 
         const path = s.export_to;
         s.export_to = null;
-        var query: exec.Query = try .open(ctx, p);
+        var query: Running = try s.start(arena, source[statement.span.start..statement.span.end], &files, ctx, p, statement.span);
         defer query.close();
         if (path) |to| return s.toFile(arena, &query, p.columns, to, progress, started);
 
@@ -155,6 +158,36 @@ pub const Session = struct {
         if (s.interactive) try s.out.print(", {f}", .{Seconds.since(started, s.io)});
         try s.out.writeAll(")\n");
         if (table.more) try s.out.print("More rows exist. {s} 0 shows all.\n", .{if (s.interactive) ".rows" else "--rows"});
+    }
+
+    /// A query in one of the engines
+    const Running = union(enum) {
+        scalake: exec.Query,
+        scaupdb: *scaup.Rows,
+
+        fn nextBatch(r: *Running, columns: []const plan.logical.Column) exec.Error!?*columnar.Batch {
+            return switch (r.*) {
+                .scalake => |*q| q.nextBatch(columns),
+                .scaupdb => |rows_| rows_.nextBatch(columns),
+            };
+        }
+        fn close(r: *Running) void {
+            switch (r.*) {
+                .scalake => |*q| q.close(),
+                .scaupdb => |rows_| rows_.close(),
+            }
+        }
+    };
+
+    fn start(s: *Session, arena: Allocator, text: []const u8, files: *const Files, ctx: *exec.Context, p: plan.Plan, span: sql.Span) RunError!Running {
+        if (s.engine != .scalake) {
+            const answer: scaup.Answer = if (files.only_here) |why| .{ .refused = why } else try scaup.run(ctx, arena, text, p);
+            switch (answer) {
+                .rows => |found| return .{ .scaupdb = found },
+                .refused => |why| if (s.engine == .scaupdb) return ctx.fail(span, "scaupdb cannot run this query: {s}", .{why}),
+            }
+        }
+        return .{ .scalake = try .open(ctx, p) };
     }
 
     fn writeTable(s: *Session, arena: Allocator, statement: sql.ast.Statement, ctx: *exec.Context) RunError!void {
@@ -317,7 +350,7 @@ pub const Session = struct {
     }
 
     /// The file appears when all rows are in it. Until then an older one stays.
-    fn toFile(s: *Session, arena: Allocator, query: *exec.Query, columns: []const plan.logical.Column, path: []const u8, progress: *Progress, started: Io.Timestamp) RunError!void {
+    fn toFile(s: *Session, arena: Allocator, query: *Running, columns: []const plan.logical.Column, path: []const u8, progress: *Progress, started: Io.Timestamp) RunError!void {
         const cwd = Io.Dir.cwd();
         // A link stays a link
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -341,7 +374,7 @@ pub const Session = struct {
         try s.out.print(", {f}\n", .{Seconds.since(started, s.io)});
     }
 
-    fn fill(s: *Session, arena: Allocator, query: *exec.Query, columns: []const plan.logical.Column, format: output.Format, out: *Writer) RunError!u64 {
+    fn fill(s: *Session, arena: Allocator, query: *Running, columns: []const plan.logical.Column, format: output.Format, out: *Writer) RunError!u64 {
         var sink = try s.sinkOf(arena, format, out, columns);
         defer sink.deinit();
         var count: u64 = 0;

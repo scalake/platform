@@ -24,6 +24,9 @@ pub const usage =
     \\  --format FORMAT      table, csv or json. In a terminal table, otherwise csv
     \\  --rows N             Show at most N rows in a table, 0 for all. Otherwise 100
     \\  --threads N          Use at most N threads. Otherwise SCALAKE_THREADS, or all cores
+    \\  --engine ENGINE      auto runs what it can in scaupdb, which is faster and keeps
+    \\                       all it reads in memory. scaupdb fails for other queries.
+    \\                       Otherwise SCALAKE_ENGINE, or scalake
     \\  --memory-limit SIZE  Memory that a query may use, such as 16GB. Rows that do
     \\                       not fit go to disk. Otherwise SCALAKE_MEMORY_LIMIT, or no
     \\                       limit
@@ -74,6 +77,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
     if (init.environ_map.get("SCALAKE_THREADS")) |value| if (value.len > 0) {
         s.threads = threadsOf(value) orelse return refuse(stderr, "SCALAKE_THREADS is not a number of threads:", value);
     };
+    if (init.environ_map.get("SCALAKE_ENGINE")) |value| if (value.len > 0) {
+        s.engine = std.meta.stringToEnum(@TypeOf(s.engine), value) orelse return refuse(stderr, "SCALAKE_ENGINE can be scalake, auto or scaupdb, not", value);
+    };
     for ([_][]const u8{ "SCALAKE_MEMORY_LIMIT", "SCALAKE_SPILL_QUOTA" }, [_]*?u64{ &s.memory_limit, &s.spill_quota }) |name, size| {
         const value = init.environ_map.get(name) orelse continue;
         if (value.len == 0) continue;
@@ -90,7 +96,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        const option = std.meta.stringToEnum(enum { @"-h", @"--help", @"-o", @"--output", @"--format", @"--rows", @"--threads", @"--memory-limit", @"--spill-dir", @"--spill-quota" }, arg) orelse {
+        const option = std.meta.stringToEnum(enum { @"-h", @"--help", @"-o", @"--output", @"--format", @"--rows", @"--threads", @"--engine", @"--memory-limit", @"--spill-dir", @"--spill-quota" }, arg) orelse {
             if (arg.len > 1 and arg[0] == '-' and arg[1] != '-') return refuse(stderr, "unknown option", arg);
             if (std.mem.startsWith(u8, arg, "--") and std.mem.indexOfAny(u8, arg, " \n") == null) return refuse(stderr, "unknown option", arg);
             if (query != null) return refuse(stderr, "a second query, or one without quotes around it:", arg);
@@ -111,6 +117,7 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
             },
             .@"--format" => s.format = formatOf(value) orelse return refuse(stderr, "the format can be table, csv or json, not", value),
             .@"--threads" => s.threads = threadsOf(value) orelse return refuse(stderr, "not a number of threads:", value),
+            .@"--engine" => s.engine = std.meta.stringToEnum(@TypeOf(s.engine), value) orelse return refuse(stderr, "the engine can be scalake, auto or scaupdb, not", value),
             .@"--memory-limit" => s.memory_limit = sizeOf(value) orelse return refuse(stderr, no_size, value),
             .@"--spill-quota" => s.spill_quota = sizeOf(value) orelse return refuse(stderr, no_size, value),
             .@"--spill-dir" => s.spill_dir = if (value.len > 0) value else return refuse(stderr, "not a folder:", value),
