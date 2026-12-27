@@ -134,6 +134,90 @@ pub fn like(text: []const u8, pattern: []const u8, escape: []const u8) bool {
     }
 }
 
+/// A pattern that is asked of many texts. Only of `%` and characters: null if there
+/// is a `_`.
+pub const Pattern = struct {
+    /// What the text starts and ends with, and what it has in between, in this order
+    first: []const u8,
+    last: []const u8 = "",
+    middle: []const []const u8 = &.{},
+    /// Without a `%` it is the whole text.
+    is_open: bool = false,
+
+    pub fn of(arena: Allocator, pattern: []const u8) Allocator.Error!?Pattern {
+        if (std.mem.indexOfScalar(u8, pattern, '_') != null) return null;
+        const from = std.mem.indexOfScalar(u8, pattern, '%') orelse return .{ .first = pattern };
+        const to = std.mem.lastIndexOfScalar(u8, pattern, '%').?;
+        var middle: std.ArrayList([]const u8) = .empty;
+        var parts = std.mem.tokenizeScalar(u8, pattern[from..to], '%');
+        while (parts.next()) |part| try middle.append(arena, part);
+        return .{ .first = pattern[0..from], .last = pattern[to + 1 ..], .middle = middle.items, .is_open = true };
+    }
+
+    /// Characters are the same if their bytes are, and none starts within another.
+    pub fn fits(p: Pattern, text: []const u8) bool {
+        if (!p.is_open) return std.mem.eql(u8, text, p.first);
+        if (text.len < p.first.len + p.last.len) return false;
+        if (!std.mem.startsWith(u8, text, p.first) or !std.mem.endsWith(u8, text, p.last)) return false;
+        var rest = text[p.first.len .. text.len - p.last.len];
+        for (p.middle) |part| rest = rest[(find(rest, part) orelse return false) + part.len ..];
+        return true;
+    }
+};
+
+/// Where `wanted` is first, which has a byte at least. Looks for its first and last
+/// byte in 16 places at once.
+pub fn find(text: []const u8, wanted: []const u8) ?usize {
+    const n = 16;
+    const Block = @Vector(n, u8);
+    if (text.len < wanted.len) return null;
+    const places = text.len - wanted.len + 1;
+    const last = wanted.len - 1;
+    if (places < n) {
+        for (0..places) |i| {
+            if (text[i] == wanted[0] and text[i + last] == wanted[last] and std.mem.eql(u8, text[i..][0..wanted.len], wanted)) return i;
+        }
+        return null;
+    }
+    const a: Block = @splat(wanted[0]);
+    const b: Block = @splat(wanted[last]);
+    var i: usize = 0;
+    while (true) {
+        const x: Block = text[i..][0..n].*;
+        const y: Block = text[i + last ..][0..n].*;
+        var both: u16 = @as(u16, @bitCast(x == a)) & @as(u16, @bitCast(y == b));
+        while (both != 0) : (both &= both - 1) {
+            const at = i + @ctz(both);
+            if (std.mem.eql(u8, text[at..][0..wanted.len], wanted)) return at;
+        }
+        if (i + n == places) return null;
+        // The last ones again, with some that were asked before
+        i = @min(i + n, places - n);
+    }
+}
+
+test "a prepared pattern fits what LIKE does" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var prng: std.Random.DefaultPrng = .init(3);
+    const random = prng.random();
+    var fitting: usize = 0;
+    for (0..60_000) |_| {
+        var text: [80]u8 = undefined;
+        var pattern: [12]u8 = undefined;
+        const t = text[0..random.uintAtMost(usize, text.len)];
+        const p = pattern[0..random.uintAtMost(usize, pattern.len)];
+        for (t) |*c| c.* = "aabc"[random.uintLessThan(usize, 4)];
+        for (p) |*c| c.* = "aabc%%"[random.uintLessThan(usize, 6)];
+        const does = like(t, p, "");
+        try std.testing.expectEqual(does, (try Pattern.of(arena_state.allocator(), p)).?.fits(t));
+        if (p.len > 0) try std.testing.expectEqual(std.mem.indexOf(u8, t, p), find(t, p));
+        fitting += @intFromBool(does);
+    }
+    try std.testing.expect(fitting > 5000);
+    try std.testing.expectEqual(null, try Pattern.of(arena_state.allocator(), "a_%"));
+}
+
 const table = @embedFile("case.bin");
 pub const Case = enum { lower, upper };
 

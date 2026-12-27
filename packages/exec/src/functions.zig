@@ -88,7 +88,7 @@ const handlers: std.StaticStringMap(Handler) = .initComptime(.{
     .{ "<<", rows(shiftLeft) },
     .{ ">>", rows(shiftRight) },
     .{ "bit_not", rows(bitNot) },
-    .{ "like", rows(like) },
+    .{ "like", likeAll },
     .{ "ilike", rows(ilike) },
     .{ "glob", rows(glob) },
     .{ "abs", &absolute },
@@ -422,6 +422,19 @@ pub fn compare(ev: *Evaluator, comptime op: kernels.Comparison, a: Datum, b: Dat
     if (a.isNothing() or b.isNothing()) return ev.nothing(.boolean);
     const data = [_]Datum{ a, b };
     var out = try ev.bitsFor(&data, length);
+    if (op == .eq or op == .ne) switch (a.array.type) {
+        .string, .binary => {
+            const many, const one = if (b.constant) .{ a, b } else .{ b, a };
+            if (one.constant and !many.constant) {
+                const wanted: Text = .of(textOf(one.array, 0));
+                findTexts(many.array, (&wanted)[0..1], out.values, op == .ne);
+                var d = out.finish();
+                try setValidity(ev, &d.array, &data);
+                return d;
+            }
+        },
+        else => {},
+    };
     switch (a.array.type) {
         .boolean, .string, .binary, .interval, .list, .@"struct", .map => {
             for (0..out.length) |i| {
@@ -437,6 +450,88 @@ pub fn compare(ev: *Evaluator, comptime op: kernels.Comparison, a: Datum, b: Dat
             return d;
         },
     }
+}
+
+fn textOf(a: Array, row: usize) []const u8 {
+    return if (a.type == .string) a.value(.string, row) else a.value(.binary, row);
+}
+
+/// A text to compare many with
+const Text = struct {
+    /// Its length, and as many of its first bytes as a view has of it
+    bits: u128,
+    mask: u128,
+    /// If the view has only some
+    whole: ?[]const u8,
+
+    const View = columnar.array.View;
+
+    fn of(bytes: []const u8) Text {
+        var view: [16]u8 = @splat(0);
+        var mask: [16]u8 = @splat(0);
+        const is_short = bytes.len <= View.inline_max;
+        const count = if (is_short) bytes.len else 4;
+        view[0..4].* = std.mem.toBytes(@as(u32, @intCast(bytes.len)));
+        @memcpy(view[4..][0..count], bytes[0..count]);
+        // What follows a short text may be anything
+        @memset(mask[0 .. 4 + count], 0xff);
+        return .{ .bits = @bitCast(view), .mask = @bitCast(mask), .whole = if (is_short) null else bytes };
+    }
+
+    inline fn is(t: *const Text, a: Array, view: u128, row: usize) bool {
+        if (view & t.mask != t.bits) return false;
+        const bytes = t.whole orelse return true;
+        return !a.isNull(row) and std.mem.eql(u8, textOf(a, row), bytes);
+    }
+};
+
+/// Sets the bits of the rows with one of the texts, or of the others. Those of nulls
+/// may be anything.
+fn findTexts(a: Array, wanted: []const Text, out: [*]u8, negated: bool) void {
+    const views: []const [16]u8 = @ptrCast(a.views());
+    var i: usize = 0;
+    while (i < views.len) : (i += 8) {
+        var bits: u8 = 0;
+        for (views[i..@min(views.len, i + 8)], 0..) |*view, k| {
+            const v: u128 = @bitCast(view.*);
+            var found = false;
+            for (wanted) |*w| found = found or w.is(a, v, i + k);
+            bits |= @as(u8, @intFromBool(found)) << @intCast(k);
+        }
+        out[i / 8] = if (negated) ~bits else bits;
+    }
+}
+
+/// IN with texts that are known. Null for anything else.
+pub fn isOneOf(ev: *Evaluator, operand: Datum, items: []const Expr, length: usize) Error!?Datum {
+    if (operand.constant or (operand.array.type != .string and operand.array.type != .binary)) return null;
+    const wanted = try ev.arena.alloc(Text, items.len);
+    for (wanted, items) |*w, item| {
+        if (item.kind != .constant or item.kind.constant != .bytes) return null;
+        w.* = .of(item.kind.constant.bytes);
+    }
+    var out = try ev.bits(length, false);
+    findTexts(operand.array, wanted, out.values, false);
+    var d = out.finish();
+    try setValidity(ev, &d.array, &.{operand});
+    return d;
+}
+
+/// LIKE, faster if the pattern is known
+fn likeAll(ev: *Evaluator, e: Expr, data: []const Datum, length: usize) Error!Datum {
+    const a = data[0];
+    if (data.len == 2 and data[1].constant and !data[1].isNothing() and !a.constant and a.array.type == .string and data[1].array.type == .string) {
+        if (try text.Pattern.of(ev.arena, data[1].array.value(.string, 0))) |pattern| {
+            var out = try ev.bits(length, false);
+            for (0..length) |i| {
+                if (!a.array.isNull(i) and pattern.fits(a.array.value(.string, i))) columnar.setBit(out.values, i);
+            }
+            var d = out.finish();
+            try setValidity(ev, &d.array, data[0..1]);
+            return d;
+        }
+    }
+    return rows(like)(ev, e, data, length);
 }
 
 // Arithmetic

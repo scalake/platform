@@ -93,9 +93,22 @@ pub const Evaluator = struct {
     pub fn select(ev: *Evaluator, condition: Expr, input: *Input) Error![]u32 {
         if (input.length == 0) return &.{};
         const d = try ev.eval(condition, input);
-        var out: std.ArrayList(u32) = try .initCapacity(ev.arena, input.length);
-        for (0..input.length) |i| if (isTrue(d, i)) out.appendAssumeCapacity(@intCast(i));
-        return out.items;
+        const out = try columnar.allocUnfilled(ev.arena, u32, null, input.length);
+        var n: usize = 0;
+        if (whole(d)) |b| {
+            for (0..(input.length + 7) / 8) |at| {
+                var bits_ = b.values[at] & b.known(at);
+                if ((at + 1) * 8 > input.length) bits_ &= (@as(u8, 1) << @intCast(input.length % 8)) - 1;
+                while (bits_ != 0) : (bits_ &= bits_ - 1) {
+                    out[n] = @intCast(at * 8 + @ctz(bits_));
+                    n += 1;
+                }
+            }
+        } else for (0..input.length) |i| if (isTrue(d, i)) {
+            out[n] = @intCast(i);
+            n += 1;
+        };
+        return out[0..n];
     }
 
     pub fn fail(ev: *Evaluator, span: sql.Span, comptime format: []const u8, args: anytype) Error {
@@ -160,6 +173,13 @@ pub const Evaluator = struct {
             .not => |x| {
                 const d = try ev.eval(x.*, input);
                 var out = try ev.bits(d.array.length, d.constant);
+                if (whole(d)) |b| {
+                    for (out.values[0 .. (d.array.length + 7) / 8], b.values) |*o, v| o.* = ~v;
+                    var result = out.finish();
+                    result.array.validity = d.array.validity;
+                    result.array.null_count = d.array.null_count;
+                    return result;
+                }
                 for (0..d.array.length) |i| out.put(i, if (d.array.isNull(i)) null else !d.array.value(.boolean, i));
                 return out.finish();
             },
@@ -181,6 +201,7 @@ pub const Evaluator = struct {
             },
             .in => |x| {
                 const operand = try ev.eval(x.operand.*, input);
+                if (try functions.isOneOf(ev, operand, x.items, input.length)) |d| return d;
                 var out: ?Datum = null;
                 for (x.items) |item| {
                     const equal = try functions.compare(ev, .eq, operand, try ev.eval(item, input), input.length);
@@ -296,6 +317,25 @@ pub const Evaluator = struct {
 
     fn combine(ev: *Evaluator, a: Datum, b: Datum, winner: bool, length: usize) Error!Datum {
         var out = try ev.bitsFor(&.{ a, b }, length);
+        if (whole(a)) |x| if (whole(b)) |y| {
+            const count = (length + 7) / 8;
+            if (a.array.null_count == 0 and b.array.null_count == 0) {
+                if (winner) {
+                    for (out.values[0..count], x.values, y.values) |*o, v, w| o.* = v | w;
+                } else for (out.values[0..count], x.values, y.values) |*o, v, w| o.* = v & w;
+                return out.finish();
+            }
+            for (0..count) |at| {
+                // Where each is surely the winner, and where the other one
+                const flip: u8 = if (winner) 0 else 0xff;
+                const wins = ((x.values[at] ^ flip) & x.known(at)) | ((y.values[at] ^ flip) & y.known(at));
+                const loses = x.known(at) & y.known(at) & ~wins;
+                out.values[at] = if (winner) wins else loses;
+                out.validity[at] = wins | loses;
+            }
+            out.null_count = columnar.array.countUnset(out.validity, 0, length);
+            return out.finish();
+        };
         for (0..out.length) |i| {
             const x: ?bool = if (a.isNull(i)) null else a.array.value(.boolean, a.row(i));
             const y: ?bool = if (b.isNull(i)) null else b.array.value(.boolean, b.row(i));
@@ -400,6 +440,22 @@ pub const Bits = struct {
         } };
     }
 };
+
+/// A value for each row whose bits start with the first of a byte
+const Whole = struct {
+    values: [*]const u8,
+    validity: ?[*]const u8,
+
+    fn known(w: Whole, at: usize) u8 {
+        return if (w.validity) |v| v[at] else 0xff;
+    }
+};
+
+fn whole(d: Datum) ?Whole {
+    if (d.constant or d.array.offset % 8 != 0) return null;
+    const from = d.array.offset / 8;
+    return .{ .values = d.array.data + from, .validity = if (d.array.null_count == 0) null else d.array.validity.? + from };
+}
 
 fn isTrue(d: Datum, i: usize) bool {
     return !d.isNull(i) and d.array.value(.boolean, d.row(i));
