@@ -176,7 +176,7 @@ pub const Evaluator = struct {
                 if (whole(d)) |b| {
                     for (out.values[0 .. (d.array.length + 7) / 8], b.values) |*o, v| o.* = ~v;
                     var result = out.finish();
-                    result.array.validity = d.array.validity;
+                    result.array.validity = b.validity;
                     result.array.null_count = d.array.null_count;
                     return result;
                 }
@@ -522,4 +522,52 @@ pub fn orderNullable(a: Array, i: usize, b: Array, j: usize) Order {
 /// For comparison a month has 30 days and a day 24 hours.
 pub fn normal(v: types.Interval) i128 {
     return (@as(i128, v.months) * 30 + v.days) * types.calendar.micros_per_day + v.micros;
+}
+
+test "conditions on a part of a column" {
+    const gpa = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var a: columnar.ValueBuilder = try .init(arena, .boolean);
+    var b: columnar.ValueBuilder = try .init(arena, .boolean);
+    const values = [_]types.Value{ .null, .{ .boolean = true }, .{ .boolean = false } };
+    for (0..90) |i| {
+        try a.append(values[i % 7 % 3]);
+        try b.append(values[i % 11 % 3]);
+    }
+    const columns = [_]Array{ try a.finish(), try b.finish() };
+    const column = struct {
+        fn of(id: Id) Expr {
+            return .{ .type = .boolean, .span = .{ .start = 0, .end = 0 }, .kind = .{ .column = .{ .id = id, .name = "", .type = .boolean, .nullable = true } } };
+        }
+    }.of;
+    const left = column(0);
+    const both = [_]Expr{ .{ .type = .boolean, .span = left.span, .kind = .{ .not = &left } }, column(1) };
+    for ([_]usize{ 0, 1, 8, 13, 16 }) |from| for ([_]usize{ 1, 7, 8, 9, 64, 71 }) |length| {
+        const parts = [_]Array{ columns[0].slice(from, length), columns[1].slice(from, length) };
+        for ([_]bool{ true, false }) |any| {
+            var ctx: @import("operators.zig").Context = .init(gpa);
+            defer ctx.deinit();
+            var base: @import("operators.zig").Base = .init(&ctx);
+            defer base.arena.deinit();
+            var ev = base.evaluator();
+            var input: Input = .{ .ids = &.{ 0, 1 }, .columns = &parts, .length = length };
+            const condition: Expr = .{ .type = .boolean, .span = left.span, .kind = if (any) .{ .@"or" = &both } else .{ .@"and" = &both } };
+            const d = try ev.eval(condition, &input);
+            const chosen = try ev.select(condition, &input);
+            var n: usize = 0;
+            for (0..length) |i| {
+                const x: ?bool = if (parts[0].isNull(i)) null else !parts[0].value(.boolean, i);
+                const y: ?bool = if (parts[1].isNull(i)) null else parts[1].value(.boolean, i);
+                const expected: ?bool = if (x == any or y == any) any else if (x == null or y == null) null else !any;
+                try std.testing.expectEqual(expected, if (d.isNull(i)) null else d.array.value(.boolean, d.row(i)));
+                if (expected == true) {
+                    try std.testing.expectEqual(i, chosen[n]);
+                    n += 1;
+                }
+            }
+            try std.testing.expectEqual(n, chosen.len);
+        }
+    };
 }
