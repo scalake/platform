@@ -107,6 +107,7 @@ pub const Session = struct {
         const explains = statement.kind == .explain;
         const inner = if (explains) statement.kind.explain.statement.* else statement;
         if (inner.kind == .create_table or inner.kind == .insert or inner.kind == .update or inner.kind == .delete or inner.kind == .merge) {
+            if (explains) return ctx.fail(statement.span, "EXPLAIN is for queries", .{});
             return s.writeTable(arena, inner, ctx);
         }
         if (inner.kind != .query) {
@@ -211,6 +212,10 @@ pub const Session = struct {
             .create_table => |create| {
                 if (create.name.len != 1) return ctx.fail(statement.span, "a table name of more than one part is not supported yet", .{});
                 if (create.partitioned_by.len > 0) return ctx.fail(statement.span, "PARTITIONED BY is not supported yet", .{});
+                if (create.temporary) return ctx.fail(statement.span, "TEMPORARY is not supported yet", .{});
+                if (create.format) |format| if (!std.ascii.eqlIgnoreCase(format.text, "iceberg")) return ctx.fail(format.span, "only tables of Iceberg can be written yet", .{});
+                if (create.constraints.len > 0) return ctx.fail(statement.span, "constraints are not supported yet", .{});
+                if (create.query != null and create.columns.len > 0) return ctx.fail(statement.span, "columns and a query together are not supported yet", .{});
                 var columns: std.ArrayList(types.DataType.Field) = .empty;
                 if (create.query) |query| {
                     const bound = plan.bind(arena, files.catalog(), query, .{}) catch return error.OutOfMemory;
@@ -222,12 +227,18 @@ pub const Session = struct {
                         },
                     };
                     for (p.columns) |column| try columns.append(arena, .{ .name = column.name, .type = column.type, .nullable = column.nullable });
-                    files.createTable(create.name[0].text, columns.items, now_ms) catch |err| return failWrite(ctx, statement.span, err);
-                    try s.insertQuery(arena, &files, create.name[0].text, query, ctx);
+                    files.createTable(create.name[0].text, columns.items, now_ms) catch |err| {
+                        if (err == error.TableExists and create.if_not_exists) return;
+                        return failWrite(ctx, statement.span, err);
+                    };
+                    try s.insertQuery(arena, &files, create.name[0].text, query, false, ctx);
                     return;
                 }
                 if (create.columns.len == 0) return ctx.fail(statement.span, "CREATE TABLE needs columns or a query", .{});
                 for (create.columns) |column| {
+                    if (column.default != null) return ctx.fail(column.name.span, "DEFAULT is not supported yet", .{});
+                    if (column.generated != null) return ctx.fail(column.name.span, "GENERATED is not supported yet", .{});
+                    if (column.constraints.len > 0) return ctx.fail(column.name.span, "constraints are not supported yet", .{});
                     const t = switch (plan.coerce.fromSql(arena, column.type) catch return error.OutOfMemory) {
                         .type => |t| t,
                         .unknown => |name| return ctx.fail(column.type.span, "{s} is not supported yet", .{name}),
@@ -238,29 +249,45 @@ pub const Session = struct {
                     }
                     try columns.append(arena, .{ .name = column.name.text, .type = t, .nullable = !column.not_null });
                 }
-                files.createTable(create.name[0].text, columns.items, now_ms) catch |err| return failWrite(ctx, statement.span, err);
+                files.createTable(create.name[0].text, columns.items, now_ms) catch |err| {
+                    if (err == error.TableExists and create.if_not_exists) return;
+                    return failWrite(ctx, statement.span, err);
+                };
             },
             .insert => |insert| {
                 if (insert.table.len != 1) return ctx.fail(statement.span, "a table name of more than one part is not supported yet", .{});
                 const query = insert.source orelse return ctx.fail(statement.span, "INSERT needs rows", .{});
-                try s.insertQuery(arena, &files, insert.table[0].text, query, ctx);
+                if (insert.columns.len == 0) return s.insertQuery(arena, &files, insert.table[0].text, query, insert.overwrite, ctx);
+                const columns = try tableColumns(arena, &files, insert.table[0].text, ctx, statement.span);
+                try checkNames(columns, insert.columns, ctx);
+                const text = dml.insertSql(arena, columns, insert.columns, query) catch return ctx.fail(statement.span, "this INSERT is not supported yet", .{});
+                errdefer pointAt(ctx, statement.span);
+                const parsed = sql.parse(arena, text) catch return error.OutOfMemory;
+                if (parsed.errors.len > 0 or parsed.statements.len != 1 or parsed.statements[0].kind != .query) return ctx.fail(statement.span, "this INSERT is not supported yet", .{});
+                try s.insertQuery(arena, &files, insert.table[0].text, parsed.statements[0].kind.query, insert.overwrite, ctx);
             },
             .update => |update| {
                 if (update.table.len != 1) return ctx.fail(statement.span, "a table name of more than one part is not supported yet", .{});
                 if (update.from.len > 0) return ctx.fail(statement.span, "UPDATE FROM is not supported yet", .{});
                 const columns = try tableColumns(arena, &files, update.table[0].text, ctx, statement.span);
-                const text = dml.updateSql(arena, update.table[0].text, columns, update.set, update.where) catch return ctx.fail(statement.span, "this UPDATE is not supported yet", .{});
+                try checkSet(columns, update.set, ctx);
+                const text = dml.updateSql(arena, update.table[0].text, update.alias, columns, update.set, update.where) catch return ctx.fail(statement.span, "this UPDATE is not supported yet", .{});
                 try s.replaceFromSql(arena, &files, update.table[0].text, text, ctx, statement.span);
             },
             .delete => |delete| {
                 if (delete.table.len != 1) return ctx.fail(statement.span, "a table name of more than one part is not supported yet", .{});
                 if (delete.using.len > 0) return ctx.fail(statement.span, "DELETE USING is not supported yet", .{});
-                const text = dml.deleteSql(arena, delete.table[0].text, delete.where) catch return ctx.fail(statement.span, "this DELETE is not supported yet", .{});
+                const text = dml.deleteSql(arena, delete.table[0].text, delete.alias, delete.where) catch return ctx.fail(statement.span, "this DELETE is not supported yet", .{});
                 try s.replaceFromSql(arena, &files, delete.table[0].text, text, ctx, statement.span);
             },
             .merge => |merge| {
                 if (merge.table.len != 1) return ctx.fail(statement.span, "a table name of more than one part is not supported yet", .{});
                 const columns = try tableColumns(arena, &files, merge.table[0].text, ctx, statement.span);
+                for (merge.clauses) |clause| switch (clause.action) {
+                    .update => |set| try checkSet(columns, set, ctx),
+                    .insert => |new| try checkNames(columns, new.columns, ctx),
+                    .nothing, .delete => {},
+                };
                 const check = dml.mergeCheckSql(arena, merge, columns) catch return ctx.fail(statement.span, "this MERGE is not supported yet", .{});
                 if (try s.queryHasRows(arena, &files, check, ctx, statement.span)) return ctx.fail(statement.span, "MERGE matched more than one source row", .{});
                 const text = dml.mergeSql(arena, merge, columns) catch return ctx.fail(statement.span, "this MERGE is not supported yet", .{});
@@ -275,7 +302,37 @@ pub const Session = struct {
         return (table orelse return ctx.fail(span, "no such table", .{})).columns;
     }
 
+    fn checkSet(columns: []const types.DataType.Field, set: []const sql.ast.Assignment, ctx: *exec.Context) RunError!void {
+        for (set, 0..) |item, i| {
+            if (item.column.len != 1) return ctx.fail(item.column[0].span, "SET takes the name of a column alone", .{});
+            try checkName(columns, item.column[0], ctx);
+            for (set[0..i]) |other| if (std.ascii.eqlIgnoreCase(other.column[0].text, item.column[0].text)) return namedTwice(item.column[0], ctx);
+        }
+    }
+
+    fn checkNames(columns: []const types.DataType.Field, names: []const sql.ast.Name, ctx: *exec.Context) RunError!void {
+        for (names, 0..) |name, i| {
+            try checkName(columns, name, ctx);
+            for (names[0..i]) |other| if (std.ascii.eqlIgnoreCase(other.text, name.text)) return namedTwice(name, ctx);
+        }
+    }
+
+    fn checkName(columns: []const types.DataType.Field, name: sql.ast.Name, ctx: *exec.Context) RunError!void {
+        for (columns) |column| if (std.ascii.eqlIgnoreCase(column.name, name.text)) return;
+        return ctx.fail(name.span, "the table has no column {s}", .{name.text});
+    }
+
+    fn namedTwice(name: sql.ast.Name, ctx: *exec.Context) RunError {
+        return ctx.fail(name.span, "column {s} is named twice", .{name.text});
+    }
+
+    /// A fault in a rewritten query has a place that the user never wrote.
+    fn pointAt(ctx: *exec.Context, span: sql.Span) void {
+        if (ctx.fault) |*fault| fault.span = span;
+    }
+
     fn queryHasRows(s: *Session, arena: Allocator, files: *Files, source: []const u8, ctx: *exec.Context, span: sql.Span) RunError!bool {
+        errdefer pointAt(ctx, span);
         const parsed = sql.parse(arena, source) catch return error.OutOfMemory;
         if (parsed.errors.len > 0 or parsed.statements.len != 1 or parsed.statements[0].kind != .query) return ctx.fail(span, "this MERGE is not supported yet", .{});
         const bound = plan.bind(arena, files.catalog(), parsed.statements[0].kind.query, .{}) catch return error.OutOfMemory;
@@ -298,6 +355,7 @@ pub const Session = struct {
     }
 
     fn replaceFromSql(s: *Session, arena: Allocator, files: *Files, name: []const u8, source: []const u8, ctx: *exec.Context, span: sql.Span) RunError!void {
+        errdefer pointAt(ctx, span);
         const parsed = sql.parse(arena, source) catch return error.OutOfMemory;
         if (parsed.errors.len > 0 or parsed.statements.len != 1 or parsed.statements[0].kind != .query) return ctx.fail(span, "cannot write the table", .{});
         const bound = plan.bind(arena, files.catalog(), parsed.statements[0].kind.query, .{}) catch return error.OutOfMemory;
@@ -320,7 +378,7 @@ pub const Session = struct {
         files.replaceTable(name, batches.items, now_ms) catch |err| return failWrite(ctx, span, err);
     }
 
-    fn insertQuery(s: *Session, arena: Allocator, files: *Files, name: []const u8, query: *const sql.ast.Query, ctx: *exec.Context) RunError!void {
+    fn insertQuery(s: *Session, arena: Allocator, files: *Files, name: []const u8, query: *const sql.ast.Query, overwrite: bool, ctx: *exec.Context) RunError!void {
         const bound = plan.bind(arena, files.catalog(), query, .{}) catch return error.OutOfMemory;
         const p = switch (bound) {
             .plan => |p| p,
@@ -338,7 +396,7 @@ pub const Session = struct {
         }
         while (try q.nextBatch(p.columns)) |batch| try batches.append(s.gpa, batch);
         const now_ms: i64 = @intCast(@divFloor(Io.Timestamp.now(s.io, .real).toNanoseconds(), 1_000_000));
-        files.appendTable(name, batches.items, now_ms) catch |err| return failWrite(ctx, query.span, err);
+        (if (overwrite) files.replaceTable(name, batches.items, now_ms) else files.appendTable(name, batches.items, now_ms)) catch |err| return failWrite(ctx, query.span, err);
     }
 
     fn failWrite(ctx: *exec.Context, span: sql.Span, err: anyerror) RunError {

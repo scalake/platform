@@ -1,6 +1,8 @@
-//! Rewrites UPDATE, DELETE and MERGE into a query of the rows that remain.
+//! Rewrites UPDATE, DELETE and MERGE into a query of the rows that remain, and
+//! INSERT into one of the rows as the table has them.
 
 const std = @import("std");
+const plan = @import("plan");
 const sql = @import("sql");
 const types = @import("types");
 const Allocator = std.mem.Allocator;
@@ -8,10 +10,40 @@ const Writer = std.Io.Writer;
 
 pub const Error = error{ Unsupported, OutOfMemory } || Writer.Error;
 
-pub fn deleteSql(arena: Allocator, table: []const u8, where: ?*const sql.ast.Expr) Error![]const u8 {
+/// The rows of a query for the columns `names`, in the order of the table
+pub fn insertSql(arena: Allocator, columns: []const types.DataType.Field, names: []const sql.ast.Name, query: *const sql.ast.Query) Error![]const u8 {
+    var out: Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    try w.writeAll("select ");
+    for (columns, 0..) |column, i| {
+        if (i > 0) try w.writeAll(", ");
+        const is_named = for (names) |name| {
+            if (std.ascii.eqlIgnoreCase(name.text, column.name)) break true;
+        } else false;
+        if (is_named) try ident(w, column.name) else {
+            try w.writeAll("cast(null as ");
+            try plan.coerce.write(w, column.type);
+            try w.writeByte(')');
+        }
+        try w.writeAll(" as ");
+        try ident(w, column.name);
+    }
+    try w.writeAll(" from (");
+    try sql.print.query(w, query);
+    try w.writeAll(") as \"__scalake_rows\"(");
+    for (names, 0..) |name, i| {
+        if (i > 0) try w.writeAll(", ");
+        try ident(w, name.text);
+    }
+    try w.writeByte(')');
+    return out.written();
+}
+
+pub fn deleteSql(arena: Allocator, table: []const u8, alias: ?sql.ast.Name, where: ?*const sql.ast.Expr) Error![]const u8 {
     var out: Writer.Allocating = .init(arena);
     try out.writer.writeAll("select * from ");
     try ident(&out.writer, table);
+    try asAlias(&out.writer, alias);
     if (where) |pred| {
         try out.writer.writeAll(" where not coalesce((");
         try sql.print.expression(&out.writer, pred.*);
@@ -22,7 +54,7 @@ pub fn deleteSql(arena: Allocator, table: []const u8, where: ?*const sql.ast.Exp
     return out.written();
 }
 
-pub fn updateSql(arena: Allocator, table: []const u8, columns: []const types.DataType.Field, set: []const sql.ast.Assignment, where: ?*const sql.ast.Expr) Error![]const u8 {
+pub fn updateSql(arena: Allocator, table: []const u8, alias: ?sql.ast.Name, columns: []const types.DataType.Field, set: []const sql.ast.Assignment, where: ?*const sql.ast.Expr) Error![]const u8 {
     var out: Writer.Allocating = .init(arena);
     try out.writer.writeAll("select ");
     for (columns, 0..) |column, i| {
@@ -47,6 +79,7 @@ pub fn updateSql(arena: Allocator, table: []const u8, columns: []const types.Dat
     }
     try out.writer.writeAll(" from ");
     try ident(&out.writer, table);
+    try asAlias(&out.writer, alias);
     return out.written();
 }
 
@@ -88,7 +121,20 @@ pub fn mergeSql(arena: Allocator, merge: sql.ast.Merge, columns: []const types.D
     for (columns, 0..) |column, i| {
         if (i > 0) try w.writeAll(", ");
         if (matched) |clause| switch (clause.action) {
-            .update => |set| if (assignment(set, column.name)) |value| {
+            .update => |set| if (set.len == 0) {
+                // SET *
+                try w.writeAll("case when ");
+                try ident(w, source_alias);
+                try w.writeAll(".\"__scalake_match\" then ");
+                try ident(w, source_alias);
+                try w.writeByte('.');
+                try ident(w, column.name);
+                try w.writeAll(" else ");
+                try ident(w, target);
+                try w.writeByte('.');
+                try ident(w, column.name);
+                try w.writeAll(" end");
+            } else if (assignment(set, column.name)) |value| {
                 try w.writeAll("case when ");
                 try ident(w, source_alias);
                 try w.writeAll(".\"__scalake_match\" then (");
@@ -171,7 +217,8 @@ pub fn mergeSql(arena: Allocator, merge: sql.ast.Merge, columns: []const types.D
             try w.writeAll(" on ");
             try sql.print.expression(w, merge.on);
             if (clause.condition) |extra| {
-                try w.writeAll(" and (");
+                // Not in ON: a row that fails it would count as not matched
+                try w.writeAll(" where (");
                 try sql.print.expression(w, extra);
                 try w.writeByte(')');
             }
@@ -208,6 +255,12 @@ pub fn mergeCheckSql(arena: Allocator, merge: sql.ast.Merge, columns: []const ty
     }
     try w.writeAll(" having count(*) > 1 limit 1");
     return out.written();
+}
+
+fn asAlias(w: *Writer, alias: ?sql.ast.Name) Writer.Error!void {
+    const name = alias orelse return;
+    try w.writeAll(" as ");
+    try ident(w, name.text);
 }
 
 fn aliasOf(table: sql.ast.Table) Error![]const u8 {

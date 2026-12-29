@@ -113,6 +113,73 @@ test "a table by its name" {
     try expectStream("status,id\ndone,2\n", result.stdout);
 }
 
+/// Runs a script in a folder of its own. It ends with the error, if one is
+/// expected, and otherwise prints `stdout`.
+fn expectScript(script: []const u8, expected: Expected) !void {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const program = buffer[0..try std.Io.Dir.cwd().realPathFile(testing.io, exe, &buffer)];
+    const result = try std.process.run(testing.allocator, testing.io, .{
+        .argv = &.{ program, "sql", "--format", "csv", script },
+        .cwd = .{ .dir = tmp.dir },
+    });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    errdefer std.debug.print("in: {s}\n{s}", .{ script, result.stderr });
+    try testing.expectEqualStrings(expected.stdout, result.stdout);
+    try expectStream(expected.stderr, result.stderr);
+    try testing.expectEqual(std.process.Child.Term{ .exited = expected.code }, result.term);
+}
+
+const two_rows = "create table t (a int, b int); insert into t values (1, 10), (2, 20);";
+
+test "insert puts values into the columns that it names" {
+    try expectScript(two_rows ++ "insert into t (b, a) values (30, 3); select * from t order by a", .{ .code = 0, .stdout = "a,b\n1,10\n2,20\n3,30\n" });
+    try expectScript(two_rows ++ "insert into t (B) select 5; select * from t order by b", .{ .code = 0, .stdout = "a,b\n,5\n1,10\n2,20\n" });
+    try expectScript(two_rows ++ "insert into t (a, c) values (3, 30)", .{ .code = 1, .stderr = "the table has no column c" });
+    try expectScript(two_rows ++ "insert into t (a, a) values (3, 30)", .{ .code = 1, .stderr = "column a is named twice" });
+    try expectScript(two_rows ++ "insert into t (a, b) values (3)", .{ .code = 1, .stderr = "Error at line 1" });
+}
+
+test "insert overwrite leaves only the new rows" {
+    try expectScript(two_rows ++ "insert overwrite t values (7, 70); select * from t", .{ .code = 0, .stdout = "a,b\n7,70\n" });
+    try expectScript(two_rows ++ "insert overwrite t select * from t where a = 2; select * from t", .{ .code = 0, .stdout = "a,b\n2,20\n" });
+}
+
+test "merge keeps to the conditions of its clauses" {
+    const tables = two_rows ++ "create table s (a int, b int); insert into s values (1, 11), (5, 50), (6, 60);";
+    try expectScript(tables ++ "merge into t using s on t.a = s.a when not matched and s.b > 50 then insert (a, b) values (s.a, s.b); select * from t order by a", .{ .code = 0, .stdout = "a,b\n1,10\n2,20\n6,60\n" });
+    try expectScript(tables ++ "merge into t using s on t.a = s.a when matched then update set * when not matched then insert *; select * from t order by a", .{ .code = 0, .stdout = "a,b\n1,11\n2,20\n5,50\n6,60\n" });
+    try expectScript(tables ++ "merge into t using s on t.a = s.a when matched then update set c = 1", .{ .code = 1, .stderr = "the table has no column c" });
+    try expectScript(tables ++ "merge into t using s on t.a = s.a when not matched then insert (a, c) values (1, 2)", .{ .code = 1, .stderr = "the table has no column c" });
+}
+
+test "update and delete know the table by its alias" {
+    try expectScript(two_rows ++ "update t as x set b = x.b + 1 where x.a = 1; select * from t order by a", .{ .code = 0, .stdout = "a,b\n1,11\n2,20\n" });
+    try expectScript(two_rows ++ "delete from t x where x.a = 1; select * from t", .{ .code = 0, .stdout = "a,b\n2,20\n" });
+    try expectScript(two_rows ++ "update t set c = 1", .{ .code = 1, .stderr = "the table has no column c" });
+    // A fault of the query that the statement becomes
+    try expectScript(two_rows ++ "update t set b = 1 where nothing_like_this = 1", .{ .code = 1, .stderr = "nothing_like_this" });
+}
+
+test "explain changes nothing" {
+    try expectScript(two_rows ++ "explain delete from t", .{ .code = 1, .stderr = "EXPLAIN is for queries" });
+}
+
+test "create table refuses what it would forget" {
+    try expectScript(two_rows ++ "create table if not exists t (z int); select * from t order by a", .{ .code = 0, .stdout = "a,b\n1,10\n2,20\n" });
+    for ([_][2][]const u8{
+        .{ "create table n (a int default 5)", "DEFAULT is not supported yet" },
+        .{ "create table n (a int generated always as (1))", "GENERATED is not supported yet" },
+        .{ "create table n (a int primary key)", "constraints are not supported yet" },
+        .{ "create table n (a int, check (a > 0))", "constraints are not supported yet" },
+        .{ "create temporary table n (a int)", "TEMPORARY is not supported yet" },
+        .{ "create table n (a int) using delta", "only tables of Iceberg" },
+        .{ "create table n (x int) as select 1 as a", "columns and a query" },
+    }) |case| try expectScript(case[0], .{ .code = 1, .stderr = case[1] });
+}
+
 test "the cache can be set" {
     try expectRun(&.{ "sql", "--cache-memory", "0", "--cache-size", "1GB", "select 1 as x" }, .{ .code = 0, .stdout = "1" });
     try expectRun(&.{ "sql", "--cache-memory", "much", "select 1" }, .{ .code = 2, .stderr = "not a size" });
