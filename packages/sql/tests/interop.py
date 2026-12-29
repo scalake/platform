@@ -19,7 +19,8 @@ import duckdb
 import sqlglot
 
 PACKAGE = Path(__file__).parent.parent
-lib = ctypes.CDLL(str(PACKAGE / "zig-out/lib/libinterop.so"))
+suffix = "dylib" if sys.platform == "darwin" else "so"
+lib = ctypes.CDLL(str(PACKAGE / f"zig-out/lib/libinterop.{suffix}"))
 lib.parse.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
 lib.free.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
 connection = None

@@ -12,7 +12,8 @@ from pathlib import Path
 import duckdb
 
 PACKAGE = Path(__file__).parent.parent
-lib = ctypes.CDLL(str(PACKAGE / "zig-out/lib/libinterop.so"))
+suffix = "dylib" if sys.platform == "darwin" else "so"
+lib = ctypes.CDLL(str(PACKAGE / f"zig-out/lib/libinterop.{suffix}"))
 lib.open.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
 lib.open.restype = ctypes.c_void_p
 lib.bind.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]

@@ -29,7 +29,8 @@ import clickbench  # noqa: E402
 from tpch_files import TABLES, on_files  # noqa: E402
 from s3_server import NAME, s3 as s3_server  # noqa: E402
 
-lib = ctypes.CDLL(str(PACKAGE / "zig-out/lib/libinterop.so"))
+suffix = "dylib" if sys.platform == "darwin" else "so"
+lib = ctypes.CDLL(str(PACKAGE / f"zig-out/lib/libinterop.{suffix}"))
 lib.open.restype = ctypes.c_void_p
 lib.files_skipped.restype = ctypes.c_uint64
 lib.start.restype = lib.next.restype = ctypes.c_char_p

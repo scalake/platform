@@ -22,7 +22,8 @@ CORPUS = Path.home() / ".cache/scalake" / f"parquet-testing-{COMMIT}"
 HERE = Path(__file__).parent
 OUT = HERE.parent / "zig-out"
 
-lib = ctypes.CDLL(str(OUT / "lib/libinterop.so"))
+suffix = "dylib" if sys.platform == "darwin" else "so"
+lib = ctypes.CDLL(str(OUT / f"lib/libinterop.{suffix}"))
 for name in ("open", "next"):
     getattr(lib, name).restype = ctypes.c_char_p
 lib.open.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int64, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p)]

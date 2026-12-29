@@ -25,7 +25,8 @@ import pyarrow as pa
 COMMIT = "c93ac416f05635ff5cc490009add936d9753d01d"
 CORPUS = Path.home() / f".cache/scalake/sqllogictest-{COMMIT}"
 PACKAGE = Path(__file__).parent.parent
-LIBRARY = PACKAGE / "zig-out/lib/libinterop.so"
+suffix = "dylib" if sys.platform == "darwin" else "so"
+LIBRARY = PACKAGE / f"zig-out/lib/libinterop.{suffix}"
 # The tests of apps/scalake take only the random queries from here
 if __name__ == "__main__" or LIBRARY.exists():
     lib = ctypes.CDLL(str(LIBRARY))
