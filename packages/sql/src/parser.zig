@@ -724,99 +724,123 @@ const Parser = struct {
                 return .{ .not = try p.new(try p.above(3)) };
             },
             .case => return p.readCase(),
-            .cast, .try_cast => if (is_call) {
-                _ = p.advance();
-                _ = p.advance();
-                const operand = try p.new(try p.expression());
-                try p.expect(.as);
-                const to = try p.dataType();
-                try p.expectKind(.@")");
-                return .{ .cast = .{ .operand = operand, .type = to, .is_try = keyword == .try_cast } };
-            },
-            .exists => if (is_call) {
-                _ = p.advance();
-                _ = p.advance();
-                const q = try p.wantQuery();
-                try p.expectKind(.@")");
-                return .{ .exists = q };
-            },
+            .cast, .try_cast => if (is_call) return p.readCast(keyword == .try_cast),
+            .exists => if (is_call) return p.readExists(),
             .interval => switch (next.kind) {
                 .string, .escape_string, .dollar_string, .integer, .decimal, .@"(", .parameter => return p.readInterval(),
                 else => {},
             },
-            .extract => if (is_call) {
-                _ = p.advance();
-                _ = p.advance();
-                const field = if (isString(p.peek())) try p.readString() else (try p.readName(.function)).text;
-                try p.expect(.from);
-                const operand = try p.new(try p.expression());
-                try p.expectKind(.@")");
-                return .{ .extract = .{ .field = try std.ascii.allocLowerString(p.arena, field), .operand = operand } };
-            },
+            .extract => if (is_call) return p.readExtract(),
             .substring => if (is_call) return p.substring(),
-            .position => if (is_call) {
-                _ = p.advance();
-                _ = p.advance();
-                const part = try p.above(7);
-                if (p.accept(.in)) {
-                    const whole = try p.above(7);
-                    try p.expectKind(.@")");
-                    return p.simpleCall("position", t.span, &.{ whole, part });
-                }
-                try p.expectKind(.@",");
-                const second = try p.expression();
-                try p.expectKind(.@")");
-                return p.simpleCall("position", t.span, &.{ part, second });
-            },
+            .position => if (is_call) return p.position(),
             .trim => if (is_call) return p.trim(),
             .array => if (next.kind == .@"[") {
                 _ = p.advance();
                 return (try p.prefix(min)).kind;
             } else if (is_call) {
                 const inner = p.ahead(2).keyword;
-                if (inner == .select or inner == .with) {
-                    _ = p.advance();
-                    const q_start = p.i;
-                    _ = p.advance();
-                    const q = try p.readQuery();
-                    try p.expectKind(.@")");
-                    return p.simpleCall("array", t.span, &.{.{ .span = p.since(q_start), .kind = .{ .query = q } }});
-                }
+                if (inner == .select or inner == .with) return p.arrayOfQuery();
             },
-            .row => if (is_call) {
-                _ = p.advance();
-                _ = p.advance();
-                const items: []const Expr = if (p.peek().kind == .@")") &.{} else try p.expressions();
-                try p.expectKind(.@")");
-                return .{ .row = items };
-            },
-            .map => if (next.kind == .@"{") {
-                _ = p.advance();
-                _ = p.advance();
-                var pairs: std.ArrayList(Expr.Pair) = .empty;
-                while (p.peek().kind != .@"}") {
-                    const key = try p.expression();
-                    try p.expectKind(.@":");
-                    try pairs.append(p.arena, .{ .key = key, .value = try p.expression() });
-                    if (!p.acceptKind(.@",")) break;
-                }
-                try p.expectKind(.@"}");
-                return .{ .map = pairs.items };
-            },
-            .lambda => {
-                _ = p.advance();
-                var parameters: std.ArrayList(ast.Name) = .empty;
-                while (true) {
-                    try parameters.append(p.arena, try p.readName(.free));
-                    if (!p.acceptKind(.@",")) break;
-                }
-                try p.expectKind(.@":");
-                return .{ .lambda = .{ .parameters = parameters.items, .body = try p.new(try p.expression()) } };
-            },
+            .row => if (is_call) return p.readRow(),
+            .map => if (next.kind == .@"{") return p.readMap(),
+            .lambda => return p.readLambda(),
             .time, .timestamp => if (next.keyword == .with or next.keyword == .without) return p.typed(),
             else => {},
         }
         return p.columnOrCall();
+    }
+
+    // These are not in `wordExpr` because it is on the stack once per level, and
+    // a debug build gives every value of every branch a place there. `endCall` and
+    // `readStar` are on their own for the same reason.
+
+    fn readCast(p: *Parser, is_try: bool) Failure!Expr.Kind {
+        _ = p.advance();
+        _ = p.advance();
+        const operand = try p.new(try p.expression());
+        try p.expect(.as);
+        const to = try p.dataType();
+        try p.expectKind(.@")");
+        return .{ .cast = .{ .operand = operand, .type = to, .is_try = is_try } };
+    }
+
+    fn readExists(p: *Parser) Failure!Expr.Kind {
+        _ = p.advance();
+        _ = p.advance();
+        const q = try p.wantQuery();
+        try p.expectKind(.@")");
+        return .{ .exists = q };
+    }
+
+    fn readExtract(p: *Parser) Failure!Expr.Kind {
+        _ = p.advance();
+        _ = p.advance();
+        const field = if (isString(p.peek())) try p.readString() else (try p.readName(.function)).text;
+        try p.expect(.from);
+        const operand = try p.new(try p.expression());
+        try p.expectKind(.@")");
+        return .{ .extract = .{ .field = try std.ascii.allocLowerString(p.arena, field), .operand = operand } };
+    }
+
+    /// `position(a IN b)` and with a comma
+    fn position(p: *Parser) Failure!Expr.Kind {
+        const span = p.advance().span;
+        _ = p.advance();
+        const part = try p.above(7);
+        if (p.accept(.in)) {
+            const whole = try p.above(7);
+            try p.expectKind(.@")");
+            return p.simpleCall("position", span, &.{ whole, part });
+        }
+        try p.expectKind(.@",");
+        const second = try p.expression();
+        try p.expectKind(.@")");
+        return p.simpleCall("position", span, &.{ part, second });
+    }
+
+    /// `ARRAY(SELECT …)`
+    fn arrayOfQuery(p: *Parser) Failure!Expr.Kind {
+        const span = p.advance().span;
+        const start = p.i;
+        _ = p.advance();
+        const q = try p.readQuery();
+        try p.expectKind(.@")");
+        return p.simpleCall("array", span, &.{.{ .span = p.since(start), .kind = .{ .query = q } }});
+    }
+
+    fn readRow(p: *Parser) Failure!Expr.Kind {
+        _ = p.advance();
+        _ = p.advance();
+        const items: []const Expr = if (p.peek().kind == .@")") &.{} else try p.expressions();
+        try p.expectKind(.@")");
+        return .{ .row = items };
+    }
+
+    /// `MAP {'a': 1}`
+    fn readMap(p: *Parser) Failure!Expr.Kind {
+        _ = p.advance();
+        _ = p.advance();
+        var pairs: std.ArrayList(Expr.Pair) = .empty;
+        while (p.peek().kind != .@"}") {
+            const key = try p.expression();
+            try p.expectKind(.@":");
+            try pairs.append(p.arena, .{ .key = key, .value = try p.expression() });
+            if (!p.acceptKind(.@",")) break;
+        }
+        try p.expectKind(.@"}");
+        return .{ .map = pairs.items };
+    }
+
+    /// `LAMBDA x, y: x + y`
+    fn readLambda(p: *Parser) Failure!Expr.Kind {
+        _ = p.advance();
+        var parameters: std.ArrayList(ast.Name) = .empty;
+        while (true) {
+            try parameters.append(p.arena, try p.readName(.free));
+            if (!p.acceptKind(.@",")) break;
+        }
+        try p.expectKind(.@":");
+        return .{ .lambda = .{ .parameters = parameters.items, .body = try p.new(try p.expression()) } };
     }
 
     fn simpleCall(p: *Parser, function: []const u8, span: Span, values: []const Expr) Failure!Expr.Kind {
@@ -990,9 +1014,16 @@ const Parser = struct {
         _ = p.advance();
         var c: ast.Call = .{ .name = function };
         if (p.accept(.distinct)) c.distinct = true else _ = p.accept(.all);
+        c.arguments = try p.callArguments();
+        try p.endCall(&c);
+        return c;
+    }
+
+    fn callArguments(p: *Parser) Failure![]const ast.Call.Argument {
         var arguments: std.ArrayList(ast.Call.Argument) = .empty;
         if (p.peek().kind != .@")" and !p.at(.order)) while (true) {
-            var argument: ast.Call.Argument = .{ .value = undefined };
+            const argument = try arguments.addOne(p.arena);
+            argument.* = .{ .value = undefined };
             if (p.ahead(1).kind == .@"=>") {
                 argument.name = try p.readName(.any);
                 _ = p.advance();
@@ -1003,12 +1034,15 @@ const Parser = struct {
                 argument.value = try p.expression();
                 if (argument.value.kind != .call) return p.fail(argument.value.span, "only COLUMNS(...) can follow this *", .{});
             } else argument.value = try p.starOr();
-            try arguments.append(p.arena, argument);
             if (!p.another()) break;
         };
-        c.arguments = arguments.items;
+        return arguments.items;
+    }
+
+    /// What follows the arguments, and the parenthesis
+    fn endCall(p: *Parser, c: *ast.Call) Failure!void {
         if (p.at(.order)) c.order_by = try p.orderBy();
-        try p.nulls(&c);
+        try p.nulls(c);
         if (!p.acceptKind(.@")")) return p.unexpected(", or )");
         if (p.at(.within) and p.ahead(1).keyword == .group) {
             _ = p.advance();
@@ -1024,12 +1058,11 @@ const Parser = struct {
             c.filter = try p.new(try p.expression());
             try p.expectKind(.@")");
         }
-        if (c.nulls == null) try p.nulls(&c);
+        if (c.nulls == null) try p.nulls(c);
         if (p.at(.over) and (p.ahead(1).kind == .@"(" or isName(p.ahead(1), .free))) {
             _ = p.advance();
             c.over = if (p.peek().kind == .@"(") .{ .window = try p.readWindow() } else .{ .name = try p.readName(.free) };
         }
-        return c;
     }
 
     fn nulls(p: *Parser, c: *ast.Call) Failure!void {
@@ -1039,10 +1072,13 @@ const Parser = struct {
 
     /// `*`, `t.*` with what may follow, or an expression
     fn starOr(p: *Parser) Failure!Expr {
-        const start = p.i;
         var n: usize = 0;
         while (isName(p.ahead(n), if (n == 0) .free else .any) and p.ahead(n + 1).kind == .@".") n += 2;
-        if (p.ahead(n).kind != .@"*") return p.expression();
+        return if (p.ahead(n).kind == .@"*") p.readStar() else p.expression();
+    }
+
+    fn readStar(p: *Parser) Failure!Expr {
+        const start = p.i;
         var star: Expr.Star = .{};
         var of: std.ArrayList(ast.Name) = .empty;
         while (p.peek().kind != .@"*") {
