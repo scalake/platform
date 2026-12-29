@@ -399,7 +399,9 @@ def many_groups(limit):
     """Runs in a process of its own, to see how much memory that takes."""
     import resource
 
-    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+    # In bytes on macOS, in kilobytes elsewhere
+    unit = 1 if sys.platform == "darwin" else 1024
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
     start, rows, total, session = time.monotonic(), 0, 0, Session()
     text = f"select x, count(*) as n from (select range * 7 as x from range({GROUPS})) as t group by x"
     try:
@@ -411,7 +413,7 @@ def many_groups(limit):
         result = (rows, total)
     except Failed as e:
         result = str(e)
-    return result, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024 - before, time.monotonic() - start
+    return result, resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit - before, time.monotonic() - start
 
 
 def groups():
