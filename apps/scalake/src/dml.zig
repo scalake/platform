@@ -300,7 +300,7 @@ fn printSource(w: *Writer, table: sql.ast.Table) Error!void {
     }
 }
 
-fn ident(w: *Writer, name: []const u8) Writer.Error!void {
+pub fn ident(w: *Writer, name: []const u8) Writer.Error!void {
     try w.writeByte('"');
     for (name) |c| {
         if (c == '"') try w.writeByte('"');

@@ -290,7 +290,7 @@ fn writeMetadata(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []c
     _ = try store.put(hint_key, hint_text, .always);
 }
 
-fn writeIcebergType(w: *std.Io.Writer, t: DataType) Error!void {
+pub fn writeIcebergType(w: *std.Io.Writer, t: DataType) (error{UnsupportedType} || std.Io.Writer.Error)!void {
     switch (t) {
         .boolean => try w.writeAll("\"boolean\""),
         .int8, .int16, .int32 => try w.writeAll("\"int\""),

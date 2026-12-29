@@ -33,6 +33,47 @@ def scalake_rows(sql: str) -> str:
     return result.stdout
 
 
+# Each is made into a view. Those that follow can read it.
+VIEWS = [
+    "select id, status from notes where id > 1",
+    "with n as (select owner, id * 10 as x from notes) select owner, sum(x) as total from n group by owner",
+    "select a.id, b.total from notes a left join v1 b on a.owner = b.owner",
+    "select id, row_number() over (order by owner desc) as place from notes qualify place < 3",
+    "select id from v0 union all select id + 100 from v2",
+    "select id, (select max(x.id) from v0 x where x.id <= n.id) as latest from notes n",
+    "select owner from notes order by id limit 2",
+    "select n.owner, count(*) as c from v4 x join notes n on n.id = x.id % 100 group by all having count(*) > 1",
+    "with recursive r as (select 1 as i union all select i + 1 from r where i < 4) select r.i, notes.owner from r left join notes on notes.id = r.i",
+]
+
+
+def compare_views(env: dict[str, str], ref: duckdb.DuckDBPyConnection) -> None:
+    def run(sql: str) -> list[tuple]:
+        ran = subprocess.run(
+            [str(SCALAKE), "sql", "--rows", "0", "--format", "json", sql],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if ran.returncode != 0:
+            raise SystemExit(f"{sql}\n{ran.stderr or ran.stdout}")
+        return sorted((tuple(json.loads(line).values()) for line in ran.stdout.splitlines()), key=repr)
+
+    for i, query in enumerate(VIEWS):
+        run(f"create view v{i} as {query}")
+        ref.execute(f"create view v{i} as {query}")
+    for change in ("", "insert into notes values (2, 'open', 'Lin'), (3, 'done', 'Eva')"):
+        if change:
+            run(change)
+            ref.execute(change)
+        for i, query in enumerate(VIEWS):
+            expected = sorted(ref.execute(f"select * from v{i}").fetchall(), key=repr)
+            for sql in (f"select * from v{i}", query):
+                if (got := run(sql)) != expected:
+                    raise SystemExit(f"{sql}\n scalake {got}\n duckdb {expected}")
+
+
 def main() -> None:
     if not SCALAKE.exists():
         raise SystemExit(f"build the binary first: {SCALAKE}")
@@ -229,7 +270,8 @@ def main() -> None:
             raise SystemExit(
                 f"dml rows differ:\n scalake {scalake_dml}\n duckdb {duck_dml}\n expected {expect_dml}"
             )
-    print("iceberg rows match DuckDB")
+        compare_views(env, ref)
+    print("iceberg rows and views match DuckDB")
 
 
 if __name__ == "__main__":

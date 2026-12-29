@@ -22,6 +22,8 @@ const Span = sql.Span;
 pub const Options = struct {
     /// In which text without an offset is read as an instant
     zone: types.Zone = .utc,
+    /// The view that the query is for, which it cannot read
+    view: ?[]const u8 = null,
 };
 
 pub const Result = union(enum) { plan: logical.Plan, fault: sql.Error };
@@ -29,6 +31,7 @@ pub const Result = union(enum) { plan: logical.Plan, fault: sql.Error };
 /// The plan points into `query`, which must live as long.
 pub fn bind(arena: Allocator, tables: catalog.Catalog, query: *const ast.Query, options: Options) catalog.Error!Result {
     var b: Binder = .{ .arena = arena, .tables = tables, .options = options };
+    if (options.view) |name| try b.views.append(arena, name);
     const bound = b.bindQuery(query) catch |err| switch (err) {
         error.Refused => return .{ .fault = b.fault.? },
         else => |e| return e,
@@ -45,6 +48,38 @@ pub fn bind(arena: Allocator, tables: catalog.Catalog, query: *const ast.Query, 
         node.scan.positions = positions.items;
     }
     return .{ .plan = .{ .root = bound.node, .columns = bound.columns, .next_id = b.next_id + 1, .next_cte = b.next_cte } };
+}
+
+/// Each level takes stack
+const max_views = 32;
+
+/// A copy of a part of a query that is all at one place
+fn placed(arena: Allocator, part: anytype, span: Span) Allocator.Error!@TypeOf(part) {
+    const T = @TypeOf(part);
+    if (T == Span) return span;
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| {
+            var out: T = undefined;
+            inline for (info.fields) |field| @field(out, field.name) = try placed(arena, @field(part, field.name), span);
+            return out;
+        },
+        .@"union" => switch (part) {
+            inline else => |value, tag| return @unionInit(T, @tagName(tag), try placed(arena, value, span)),
+        },
+        .optional => return if (part) |value| try placed(arena, value, span) else null,
+        .pointer => |info| {
+            if (info.child == u8) return part;
+            if (info.size == .one) {
+                const out = try arena.create(info.child);
+                out.* = try placed(arena, part.*, span);
+                return out;
+            }
+            const out = try arena.alloc(info.child, part.len);
+            for (out, part) |*to, from| to.* = try placed(arena, from, span);
+            return out;
+        },
+        else => return part,
+    }
 }
 
 /// Refused: `fault` says why.
@@ -165,6 +200,8 @@ const Binder = struct {
     used: std.AutoHashMapUnmanaged(Id, void) = .empty,
     scans: std.ArrayList(*Node) = .empty,
     ctes: std.ArrayList(Cte) = .empty,
+    /// Those that are being bound, each within the one before
+    views: std.ArrayList([]const u8) = .empty,
     /// Subqueries around the current place
     frames: std.ArrayList(*Frame) = .empty,
     scope: ?*Scope = null,
@@ -2586,9 +2623,49 @@ const Binder = struct {
                     for (b.ctes.items) |c| try names.append(b.arena, c.name);
                     return b.fail(pathSpan(path), "there is no table {s}{s}", .{ try b.pathText(path), try b.hint(path[path.len - 1].text, names.items) });
                 };
+                if (found.view) |view| return b.bindView(found.name, view, t, path);
                 return b.bindScan(found, t, path);
             },
         }
+    }
+
+    /// Binds the query of a view, which sees nothing of the query around it.
+    fn bindView(b: *Binder, name: []const u8, view: catalog.View, t: ast.Table, path: ast.Path) Error!From {
+        const span = pathSpan(path);
+        if (t.version != null) return b.fail(span, "{s} is a view, and a view has no versions", .{name});
+        for (b.views.items) |open| if (same(open, name)) return b.fail(span, "{s} would read itself", .{name});
+        if (b.views.items.len == max_views) return b.fail(span, "views are nested more than {d} levels deep", .{max_views});
+        const text = view.sql orelse return b.fail(span, "the view {s} is written in the SQL of another engine", .{name});
+        const parsed = try sql.parse(b.arena, text);
+        if (parsed.errors.len > 0 or parsed.statements.len != 1 or parsed.statements[0].kind != .query) return b.fail(span, "the view {s} has a text that is no query", .{name});
+        // Nobody sees that text, so that all faults are where the view is named
+        const query = try placed(b.arena, parsed.statements[0].kind.query, span);
+        const bound = blk: {
+            const saved = .{ b.scope, b.clause, b.capture, b.macro, b.choice, b.trying, b.inside, b.ctes, b.frames };
+            defer b.scope, b.clause, b.capture, b.macro, b.choice, b.trying, b.inside, b.ctes, b.frames = saved;
+            b.scope = null;
+            b.clause = .select;
+            b.capture = null;
+            b.macro = null;
+            b.choice = null;
+            b.trying = null;
+            b.inside = .none;
+            b.ctes = .empty;
+            b.frames = .empty;
+            try b.views.append(b.arena, name);
+            defer _ = b.views.pop();
+            break :blk b.bindQuery(query) catch |err| {
+                if (err == error.Refused) if (b.fault) |*fault| {
+                    fault.message = try std.fmt.allocPrint(b.arena, "in the view {s}: {s}", .{ name, fault.message });
+                };
+                return err;
+            };
+        };
+        const is_same = bound.columns.len == view.columns.len and for (bound.columns, view.columns) |c, wanted| {
+            if (!std.mem.eql(u8, c.name, wanted)) break false;
+        } else true;
+        if (!is_same) return b.fail(span, "the view {s} has to be made again: its columns are no longer those that it was made with", .{name});
+        return b.aliased(bound.node, bound.columns, t, path);
     }
 
     /// `FROM UNNEST(list)`

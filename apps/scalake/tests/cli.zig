@@ -163,6 +163,85 @@ test "update and delete know the table by its alias" {
     try expectScript(two_rows ++ "update t set b = 1 where nothing_like_this = 1", .{ .code = 1, .stderr = "nothing_like_this" });
 }
 
+test "a view has the rows of its query" {
+    const view = two_rows ++ "create view v as select a, b * 2 as c from t where a > 1;";
+    try expectScript(view ++ "select * from v", .{ .code = 0, .stdout = "a,c\n2,40\n" });
+    try expectScript(view ++ "insert into t values (3, 30); select c from v order by c", .{ .code = 0, .stdout = "c\n40\n60\n" });
+    try expectScript(view ++ "select x.c, v.a from v as x join v on x.a = v.a", .{ .code = 0, .stdout = "c,a\n40,2\n" });
+    try expectScript(two_rows ++ "create view v (x) as select a, b from t; select * from v order by x", .{ .code = 0, .stdout = "x,b\n1,10\n2,20\n" });
+    try expectScript(view ++ "create view w as with t as (select 7 as z) select v.c, t.z from v, t; select * from w", .{ .code = 0, .stdout = "c,z\n40,7\n" });
+    try expectScript(view ++ "create table u as select * from v; select * from u", .{ .code = 0, .stdout = "a,c\n2,40\n" });
+}
+
+test "a view sees nothing of the query around it" {
+    const view = two_rows ++ "create view v as select a from t;";
+    try expectScript(view ++ "with t as (select 9 as a) select v.a from v, t order by 1", .{ .code = 0, .stdout = "a\n1\n2\n" });
+    try expectScript(two_rows ++ "create view v as select a, a + 1 as d from t; select (select max(d) from v where v.a = t.a) as m from t order by 1", .{ .code = 0, .stdout = "m\n2\n3\n" });
+}
+
+test "views are replaced and dropped" {
+    const view = two_rows ++ "create view v as select a from t;";
+    try expectScript(view ++ "create or replace view v as select b from t; select * from v order by b", .{ .code = 0, .stdout = "b\n10\n20\n" });
+    try expectScript(view ++ "create view if not exists v as select b from t; select * from v order by a", .{ .code = 0, .stdout = "a\n1\n2\n" });
+    try expectScript(view ++ "drop view v; create table v (z int); insert into v values (5); select * from v", .{ .code = 0, .stdout = "z\n5\n" });
+    try expectScript(view ++ "drop view v; drop view if exists v, w; select count(*) as n from t", .{ .code = 0, .stdout = "n\n2\n" });
+    try expectScript(view ++ "show tables; drop view v; show tables", .{ .code = 0, .stdout = "name\nt\nv\nname\nt\n" });
+    for ([_][2][]const u8{
+        .{ "create view v as select b from t", "the view v already exists" },
+        .{ "create table v (z int)", "a view has this name" },
+        .{ "create or replace view t as select 1 as x", "a table has this name" },
+        .{ "create view if not exists t as select 1 as x", "a table has this name" },
+        .{ "drop view t", "t is a table" },
+        .{ "drop view if exists t", "t is a table" },
+        .{ "drop view w", "there is no view w" },
+        .{ "drop view v; select * from v", "there is no table v" },
+        .{ "drop table t", "only DROP VIEW can run yet" },
+        .{ "create view \"../v\" as select 1 as x", "a view cannot have this name" },
+        .{ "create temporary view w as select 1 as x", "TEMPORARY is not supported yet" },
+        .{ "create or replace view if not exists w as select 1 as x", "OR REPLACE and IF NOT EXISTS" },
+        .{ "create view w as select a, a from t", "two columns are called a" },
+        .{ "create view w (x, y) as select a from t", "2 names for 1 column" },
+        .{ "create view w as select nothing from t", "there is no column nothing" },
+        .{ "explain create view w as select 1 as x", "EXPLAIN is for queries" },
+        .{ "select * from v version as of 1", "a view has no versions" },
+    }) |case| {
+        const script = try std.mem.concat(testing.allocator, u8, &.{ view, case[0] });
+        defer testing.allocator.free(script);
+        try expectScript(script, .{ .code = 1, .stderr = case[1] });
+    }
+}
+
+test "a view is not written to" {
+    const view = two_rows ++ "create view v as select a, b from t;";
+    for ([_][]const u8{
+        "insert into v values (3, 30)",
+        "insert into v (a) values (3)",
+        "insert overwrite v values (3, 30)",
+        "update v set b = 1",
+        "delete from v",
+        "merge into v using t on v.a = t.a when matched then delete",
+    }) |change| {
+        const script = try std.mem.concat(testing.allocator, u8, &.{ view, change });
+        defer testing.allocator.free(script);
+        try expectScript(script, .{ .code = 1, .stderr = "v is a view, and only tables can be written" });
+    }
+}
+
+test "a view that reads itself is refused" {
+    const views = "create view v as select 1 as a; create view w as select a from v;";
+    try expectScript(views ++ "create or replace view v as select a from v", .{ .code = 1, .stderr = "v would read itself" });
+    try expectScript(views ++ "create or replace view v as select a from w", .{ .code = 1, .stderr = "v would read itself" });
+}
+
+test "a mistake in a view is shown where the view is named" {
+    const views = "create view v as select 1 as a; create view w as select a + 1 as long_name_for_a_column from v;";
+    try expectScript(views ++ "create or replace view v as select 1 as b; select * from w", .{ .code = 1, .stderr = "in the view w: there is no column a" });
+    try expectScript(views ++ "drop view v; select * from w", .{ .code = 1, .stderr = "in the view w: there is no table v" });
+    try expectScript("create view v as select 1 as a; create view w as select * from v; create or replace view v as select 1 as a, 2 as b; select * from w", .{ .code = 1, .stderr = "its columns are no longer those that it was made with" });
+    // Only known when it runs. The place is one of a short query, though the view is long
+    try expectScript("create view v as select 'this text is no number at all' as a; create view w as select 1 as b, cast(a as int) as c from v; select * from w", .{ .code = 1, .stdout = "b,c\n", .stderr = "Error at line 1" });
+}
+
 test "explain changes nothing" {
     try expectScript(two_rows ++ "explain delete from t", .{ .code = 1, .stderr = "EXPLAIN is for queries" });
 }

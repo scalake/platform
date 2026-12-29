@@ -9,6 +9,8 @@ const DataType = types.DataType;
 
 pub const Error = error{
     NotIceberg,
+    /// A view, which `view.zig` reads
+    IsView,
     Corrupt,
     UnsupportedVersion,
     UnsupportedDeletes,
@@ -59,11 +61,8 @@ pub const Table = struct {
         };
         errdefer table.arena.deinit();
         const arena = table.arena.allocator();
-        const metadata_key = try findMetadata(arena, store, prefix);
-        const metadata_bytes = try readAll(arena, store, metadata_key, max_metadata);
-        const parsed = std.json.parseFromSlice(std.json.Value, arena, metadata_bytes, .{}) catch return error.Corrupt;
-        const root = parsed.value;
-        if (root != .object) return error.Corrupt;
+        const root: std.json.Value = .{ .object = try readMetadata(arena, store, prefix) };
+        if (isView(root.object)) return error.IsView;
         const format_version = intField(root.object, "format-version") orelse return error.Corrupt;
         if (format_version < 1) return error.Corrupt;
         if (format_version > 2) return error.UnsupportedVersion;
@@ -106,6 +105,17 @@ pub const Table = struct {
         table.arena.deinit();
     }
 };
+
+/// The newest metadata of a table or view
+pub fn readMetadata(arena: Allocator, store: storage.Storage, prefix: []const u8) Error!std.json.ObjectMap {
+    const bytes = try readAll(arena, store, try findMetadata(arena, store, prefix), max_metadata);
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Corrupt;
+    return if (root == .object) root.object else error.Corrupt;
+}
+
+pub fn isView(root: std.json.ObjectMap) bool {
+    return root.contains("view-uuid");
+}
 
 fn findMetadata(arena: Allocator, store: storage.Storage, prefix: []const u8) Error![]const u8 {
     const folder = try join(arena, prefix, "metadata");
@@ -274,7 +284,7 @@ fn resolve(arena: Allocator, prefix: []const u8, path: []const u8) Error![]const
     return join(arena, prefix, rest);
 }
 
-fn join(arena: Allocator, prefix: []const u8, name: []const u8) Allocator.Error![]const u8 {
+pub fn join(arena: Allocator, prefix: []const u8, name: []const u8) Allocator.Error![]const u8 {
     if (prefix.len == 0) return arena.dupe(u8, name);
     return std.fmt.allocPrint(arena, "{s}/{s}", .{ prefix, name });
 }
@@ -297,12 +307,12 @@ fn readAll(arena: Allocator, store: storage.Storage, key: []const u8, limit: usi
     return bytes;
 }
 
-fn stringField(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+pub fn stringField(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
     const value = object.get(name) orelse return null;
     return if (value == .string) value.string else null;
 }
 
-fn intField(object: std.json.ObjectMap, name: []const u8) ?i64 {
+pub fn intField(object: std.json.ObjectMap, name: []const u8) ?i64 {
     const value = object.get(name) orelse return null;
     return switch (value) {
         .integer => |n| n,

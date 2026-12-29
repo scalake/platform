@@ -12,6 +12,15 @@ pub const Table = struct {
     columns: []const types.DataType.Field,
     /// For who runs the plan: where the rows come from
     source: ?*const anyopaque = null,
+    /// If it is a view, which has no columns or source of its own
+    view: ?View = null,
+};
+
+pub const View = struct {
+    /// Null if there is only the text of another engine
+    sql: ?[]const u8,
+    /// The names of its columns when it was made
+    columns: []const []const u8 = &.{},
 };
 
 /// `read_csv('a.csv', header = false)`

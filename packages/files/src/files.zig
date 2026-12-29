@@ -58,7 +58,10 @@ pub const Files = struct {
         table.* = .{ .files = f, .kind = .iceberg };
         look.loadIceberg(table, folder, version) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Refused => return null,
+            error.Refused => {
+                if (!look.is_view) return null;
+                return .{ .name = path[0], .columns = &.{}, .view = try f.viewAt(arena, folder) orelse return null };
+            },
             error.Unknown => return null,
         };
         table.source = .{ .context = table, .open = open, .split = Pieces.split };
@@ -73,6 +76,9 @@ pub const Files = struct {
         var it = dir.iterate();
         while (it.next(f.io) catch return error.CatalogFailed) |entry| {
             if (entry.kind != .directory) continue;
+            // What was dropped leaves a folder without it
+            const metadata = try std.fmt.allocPrint(arena, "{s}/metadata", .{entry.name});
+            dir.access(f.io, metadata, .{}) catch continue;
             try names.append(arena, try arena.dupe(u8, entry.name));
         }
         return names.toOwnedSlice(arena);
@@ -87,6 +93,7 @@ pub const Files = struct {
         defer f.gpa.free(location);
         iceberg.write.create(f.gpa, f.io, place.store, place.pattern, location, columns, now_ms) catch |err| return switch (err) {
             error.Exists => error.TableExists,
+            error.IsView => error.IsView,
             error.UnsupportedType => error.UnsupportedType,
             else => error.CatalogFailed,
         };
@@ -120,6 +127,46 @@ pub const Files = struct {
         iceberg.write.replace(f.gpa, f.io, place.store, place.pattern, location, batches, now_ms) catch |err| return switch (err) {
             error.NotIceberg, error.MissingFile => error.NoSuchTable,
             error.SchemaMismatch => error.SchemaMismatch,
+            else => error.CatalogFailed,
+        };
+    }
+
+    /// Null if it cannot be read
+    fn viewAt(f: *Files, arena: Allocator, folder: []const u8) Allocator.Error!?plan.catalog.View {
+        const place = f.places.table(folder) catch return null;
+        const view = iceberg.view.open(arena, place.store, place.pattern) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.NoDialect => .{ .sql = null },
+            else => null,
+        };
+        return .{ .sql = view.sql, .columns = view.columns };
+    }
+
+    /// With `replaces` a view that is there gets the new query. A table never does.
+    pub fn createView(f: *Files, name: []const u8, columns: []const Field, text: []const u8, replaces: bool, now_ms: i64) !void {
+        const folder = try std.fmt.allocPrint(f.gpa, "{s}/{s}", .{ f.warehouse, name });
+        defer f.gpa.free(folder);
+        Io.Dir.cwd().createDirPath(f.io, folder) catch return error.CatalogFailed;
+        const place = f.places.table(folder) catch return error.CatalogFailed;
+        const location = try absoluteLocation(f, folder);
+        defer f.gpa.free(location);
+        iceberg.view.create(f.gpa, f.io, place.store, place.pattern, location, columns, text, replaces, now_ms) catch |err| return switch (err) {
+            error.Exists => error.ViewExists,
+            error.IsTable, error.UnsupportedType, error.Changed, error.OutOfMemory => |e| e,
+            else => error.CatalogFailed,
+        };
+    }
+
+    pub fn dropView(f: *Files, name: []const u8) !void {
+        const folder = try std.fmt.allocPrint(f.gpa, "{s}/{s}", .{ f.warehouse, name });
+        defer f.gpa.free(folder);
+        const place = f.places.table(folder) catch |err| return switch (err) {
+            error.NotFound => error.NoSuchView,
+            else => error.CatalogFailed,
+        };
+        iceberg.view.drop(f.gpa, place.store, place.pattern) catch |err| return switch (err) {
+            error.NotIceberg => error.NoSuchView,
+            error.IsTable, error.OutOfMemory => |e| e,
             else => error.CatalogFailed,
         };
     }
@@ -219,6 +266,8 @@ const Look = struct {
     files: *Files,
     arena: Allocator,
     message: []const u8 = "",
+    /// There is a view where a table was looked for
+    is_view: bool = false,
 
     const Error = error{ Refused, Unknown } || Allocator.Error;
 
@@ -407,6 +456,7 @@ const Look = struct {
         };
         var opened = iceberg.Table.openAt(look.files.gpa, place.store, place.pattern, version) catch |err| {
             if (err == error.NotIceberg) return look.refuse("'{s}' has no ending that says what it is. Use read_parquet, read_csv, read_json, markdown or iceberg_scan", .{path});
+            look.is_view = err == error.IsView;
             return look.failed(path, err);
         };
         defer opened.deinit();
@@ -558,6 +608,7 @@ fn describe(err: anyerror) []const u8 {
 fn describeIceberg(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.NotIceberg => "this is no Iceberg table",
+        error.IsView => "this is a view, which is read by its name in the warehouse",
         error.UnsupportedVersion => "this Iceberg format version is not supported yet",
         error.UnsupportedDeletes => "Iceberg delete files are not supported yet",
         error.UnsupportedFormat => "Iceberg data files other than Parquet are not supported yet",

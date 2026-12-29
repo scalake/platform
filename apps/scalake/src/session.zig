@@ -106,12 +106,12 @@ pub const Session = struct {
     fn rows(s: *Session, arena: Allocator, source: []const u8, statement: sql.ast.Statement, ctx: *exec.Context, progress: *Progress, started: Io.Timestamp) RunError!void {
         const explains = statement.kind == .explain;
         const inner = if (explains) statement.kind.explain.statement.* else statement;
-        if (inner.kind == .create_table or inner.kind == .insert or inner.kind == .update or inner.kind == .delete or inner.kind == .merge) {
+        if (inner.kind == .create_table or inner.kind == .insert or inner.kind == .update or inner.kind == .delete or inner.kind == .merge or inner.kind == .create_view or inner.kind == .drop) {
             if (explains) return ctx.fail(statement.span, "EXPLAIN is for queries", .{});
-            return s.writeTable(arena, inner, ctx);
+            return s.writeTable(arena, source, inner, ctx);
         }
         if (inner.kind != .query) {
-            return ctx.fail(statement.span, "only queries, CREATE TABLE, INSERT, UPDATE, DELETE, MERGE and EXPLAIN can run yet", .{});
+            return ctx.fail(statement.span, "only queries, CREATE TABLE, INSERT, UPDATE, DELETE, MERGE, CREATE VIEW, DROP VIEW and EXPLAIN can run yet", .{});
         }
         var files: Files = .init(s.gpa, s.io, s.environ);
         defer files.deinit();
@@ -203,7 +203,7 @@ pub const Session = struct {
         return .{ .scalake = try .open(ctx, p) };
     }
 
-    fn writeTable(s: *Session, arena: Allocator, statement: sql.ast.Statement, ctx: *exec.Context) RunError!void {
+    fn writeTable(s: *Session, arena: Allocator, source: []const u8, statement: sql.ast.Statement, ctx: *exec.Context) RunError!void {
         var files: Files = .init(s.gpa, s.io, s.environ);
         defer files.deinit();
         files.places.cache = s.cache;
@@ -256,6 +256,7 @@ pub const Session = struct {
             },
             .insert => |insert| {
                 if (insert.table.len != 1) return ctx.fail(statement.span, "a table name of more than one part is not supported yet", .{});
+                try checkTable(arena, &files, insert.table[0], ctx);
                 const query = insert.source orelse return ctx.fail(statement.span, "INSERT needs rows", .{});
                 if (insert.columns.len == 0) return s.insertQuery(arena, &files, insert.table[0].text, query, insert.overwrite, ctx);
                 const columns = try tableColumns(arena, &files, insert.table[0].text, ctx, statement.span);
@@ -269,6 +270,7 @@ pub const Session = struct {
             .update => |update| {
                 if (update.table.len != 1) return ctx.fail(statement.span, "a table name of more than one part is not supported yet", .{});
                 if (update.from.len > 0) return ctx.fail(statement.span, "UPDATE FROM is not supported yet", .{});
+                try checkTable(arena, &files, update.table[0], ctx);
                 const columns = try tableColumns(arena, &files, update.table[0].text, ctx, statement.span);
                 try checkSet(columns, update.set, ctx);
                 const text = dml.updateSql(arena, update.table[0].text, update.alias, columns, update.set, update.where) catch return ctx.fail(statement.span, "this UPDATE is not supported yet", .{});
@@ -277,11 +279,13 @@ pub const Session = struct {
             .delete => |delete| {
                 if (delete.table.len != 1) return ctx.fail(statement.span, "a table name of more than one part is not supported yet", .{});
                 if (delete.using.len > 0) return ctx.fail(statement.span, "DELETE USING is not supported yet", .{});
+                try checkTable(arena, &files, delete.table[0], ctx);
                 const text = dml.deleteSql(arena, delete.table[0].text, delete.alias, delete.where) catch return ctx.fail(statement.span, "this DELETE is not supported yet", .{});
                 try s.replaceFromSql(arena, &files, delete.table[0].text, text, ctx, statement.span);
             },
             .merge => |merge| {
                 if (merge.table.len != 1) return ctx.fail(statement.span, "a table name of more than one part is not supported yet", .{});
+                try checkTable(arena, &files, merge.table[0], ctx);
                 const columns = try tableColumns(arena, &files, merge.table[0].text, ctx, statement.span);
                 for (merge.clauses) |clause| switch (clause.action) {
                     .update => |set| try checkSet(columns, set, ctx),
@@ -293,8 +297,95 @@ pub const Session = struct {
                 const text = dml.mergeSql(arena, merge, columns) catch return ctx.fail(statement.span, "this MERGE is not supported yet", .{});
                 try s.replaceFromSql(arena, &files, merge.table[0].text, text, ctx, statement.span);
             },
+            .create_view => {
+                try createView(arena, &files, source, statement, now_ms, ctx);
+            },
+            .drop => |drop| {
+                if (drop.what != .view) return ctx.fail(statement.span, "only DROP VIEW can run yet", .{});
+                if (drop.cascade orelse false) return ctx.fail(statement.span, "CASCADE is not supported yet", .{});
+                // Before the first is dropped
+                for (drop.names) |path| {
+                    try checkViewName(path, ctx);
+                    const name = path[0];
+                    const found = files.catalog().table(arena, &.{name.text}) catch return error.OutOfMemory;
+                    if (found) |table| {
+                        if (table.view == null) return ctx.fail(name.span, "{s} is a table", .{name.text});
+                    } else if (!drop.if_exists) return ctx.fail(name.span, "there is no view {s}", .{name.text});
+                }
+                for (drop.names) |path| files.dropView(path[0].text) catch |err| switch (err) {
+                    error.NoSuchView => if (!drop.if_exists) return ctx.fail(path[0].span, "there is no view {s}", .{path[0].text}),
+                    error.IsTable => return ctx.fail(path[0].span, "{s} is a table", .{path[0].text}),
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return ctx.fail(path[0].span, "the view {s} cannot be dropped", .{path[0].text}),
+                };
+            },
             else => unreachable,
         }
+    }
+
+    fn createView(arena: Allocator, files: *Files, source: []const u8, statement: sql.ast.Statement, now_ms: i64, ctx: *exec.Context) RunError!void {
+        const create = statement.kind.create_view;
+        try checkViewName(create.name, ctx);
+        const name = create.name[0];
+        if (create.temporary) return ctx.fail(statement.span, "TEMPORARY is not supported yet", .{});
+        if (create.replace and create.if_not_exists) return ctx.fail(statement.span, "OR REPLACE and IF NOT EXISTS do not go together", .{});
+        const found = files.catalog().table(arena, &.{name.text}) catch return error.OutOfMemory;
+        if (found) |table| {
+            if (table.view == null) return ctx.fail(name.span, "a table has this name", .{});
+            if (create.if_not_exists) return;
+            if (!create.replace) return ctx.fail(name.span, "the view {s} already exists", .{name.text});
+        }
+        const bound = plan.bind(arena, files.catalog(), create.query, .{ .view = name.text }) catch return error.OutOfMemory;
+        const p = switch (bound) {
+            .plan => |p| p,
+            .fault => |fault| {
+                ctx.fault = fault;
+                return error.Failed;
+            },
+        };
+        if (create.columns.len > p.columns.len) return ctx.fail(create.columns[p.columns.len].span, "there are {d} names for {d} column{s}", .{ create.columns.len, p.columns.len, if (p.columns.len == 1) "" else "s" });
+        const columns = try arena.alloc(types.DataType.Field, p.columns.len);
+        for (columns, p.columns, 0..) |*column, from, i| {
+            column.* = .{ .name = if (i < create.columns.len) create.columns[i].text else from.name, .type = from.type, .nullable = from.nullable };
+            for (columns[0..i]) |other| if (std.ascii.eqlIgnoreCase(other.name, column.name)) {
+                return ctx.fail(create.query.span, "two columns are called {s}: rename one with AS", .{column.name});
+            };
+        }
+        var text = source[create.query.span.start..create.query.span.end];
+        if (create.columns.len > 0) {
+            var renamed: Writer.Allocating = .init(arena);
+            const w = &renamed.writer;
+            w.print("SELECT * FROM ({s}) AS v (", .{text}) catch return error.OutOfMemory;
+            for (create.columns, 0..) |column, i| {
+                if (i > 0) w.writeAll(", ") catch return error.OutOfMemory;
+                dml.ident(w, column.text) catch return error.OutOfMemory;
+            }
+            w.writeByte(')') catch return error.OutOfMemory;
+            text = renamed.written();
+        }
+        files.createView(name.text, columns, text, create.replace, now_ms) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            // Somebody was faster
+            error.ViewExists => if (create.if_not_exists) {} else ctx.fail(name.span, "the view {s} already exists", .{name.text}),
+            error.IsTable => ctx.fail(name.span, "a table has this name", .{}),
+            error.Changed => ctx.fail(name.span, "the view {s} was changed by somebody else in the meantime", .{name.text}),
+            error.UnsupportedType => ctx.fail(create.query.span, "a view cannot have a column of this type yet", .{}),
+            else => ctx.fail(statement.span, "cannot write the view", .{}),
+        };
+    }
+
+    /// It becomes the name of a folder.
+    fn checkViewName(path: sql.ast.Path, ctx: *exec.Context) RunError!void {
+        if (path.len != 1) return ctx.fail(path[0].span, "a view name of more than one part is not supported yet", .{});
+        const name = path[0].text;
+        if (name.len == 0 or name[0] == '.' or std.mem.indexOfAny(u8, name, "/\\\x00") != null) return ctx.fail(path[0].span, "a view cannot have this name", .{});
+    }
+
+    /// If there is nothing, what comes after says so.
+    fn checkTable(arena: Allocator, files: *Files, name: sql.ast.Name, ctx: *exec.Context) RunError!void {
+        const found = files.catalog().table(arena, &.{name.text}) catch return error.OutOfMemory;
+        const table = found orelse return;
+        if (table.view != null) return ctx.fail(name.span, "{s} is a view, and only tables can be written", .{name.text});
     }
 
     fn tableColumns(arena: Allocator, files: *Files, name: []const u8, ctx: *exec.Context, span: sql.Span) RunError![]const types.DataType.Field {
@@ -402,6 +493,7 @@ pub const Session = struct {
     fn failWrite(ctx: *exec.Context, span: sql.Span, err: anyerror) RunError {
         return switch (err) {
             error.TableExists => ctx.fail(span, "the table already exists", .{}),
+            error.IsView => ctx.fail(span, "a view has this name", .{}),
             error.NoSuchTable => ctx.fail(span, "no such table", .{}),
             error.UnsupportedType => ctx.fail(span, "this column type is not supported yet", .{}),
             error.SchemaMismatch => ctx.fail(span, "the rows do not match the table", .{}),

@@ -4,7 +4,11 @@ const std = @import("std");
 const authdog = @import("authdog");
 const config_file = @import("config.zig");
 const identity_mod = @import("identity.zig");
+const plan = @import("plan");
+const sql_text = @import("sql");
 const storage = @import("storage");
+const types = @import("types");
+const dml = @import("dml.zig");
 const Files = @import("files").Files;
 const Settings = @import("caching.zig").Settings;
 const Session = @import("session.zig").Session;
@@ -351,25 +355,43 @@ fn tableJson(init: std.process.Init, name: []const u8) ![]u8 {
     defer files.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(init.gpa);
     defer arena_state.deinit();
-    const table = try files.catalog().table(arena_state.allocator(), &.{name}) orelse return error.NoSuchTable;
+    const arena = arena_state.allocator();
+    const table = try files.catalog().table(arena, &.{name}) orelse return error.NoSuchTable;
+    const columns = if (table.view == null) table.columns else try viewColumns(arena, &files, name);
     var out: Writer.Allocating = .init(init.gpa);
     errdefer out.deinit();
     try out.writer.writeAll("{\"catalog\":\"scalake\",\"schema\":\"main\",\"table\":");
     try jsonString(&out.writer, name);
     try out.writer.writeAll(",\"comment\":\"\",\"columns\":[");
-    for (table.columns, 0..) |column, i| {
+    for (columns, 0..) |column, i| {
         if (i > 0) try out.writer.writeByte(',');
         try out.writer.writeAll("{\"name\":");
         try jsonString(&out.writer, column.name);
         try out.writer.writeAll(",\"type\":");
         var type_text: Writer.Allocating = .init(init.gpa);
         defer type_text.deinit();
-        try @import("plan").coerce.write(&type_text.writer, column.type);
+        try plan.coerce.write(&type_text.writer, column.type);
         try jsonString(&out.writer, type_text.written());
         try out.writer.writeByte('}');
     }
     try out.writer.writeAll("],\"sample\":{\"columns\":[],\"rows\":[]}}\n");
     return out.toOwnedSlice();
+}
+
+/// A view has the columns that its query gives now.
+fn viewColumns(arena: std.mem.Allocator, files: *Files, name: []const u8) ![]const types.DataType.Field {
+    var text: Writer.Allocating = .init(arena);
+    try text.writer.writeAll("SELECT * FROM ");
+    try dml.ident(&text.writer, name);
+    const parsed = try sql_text.parse(arena, text.written());
+    if (parsed.errors.len > 0) return error.NoSuchTable;
+    const p = switch (try plan.bind(arena, files.catalog(), parsed.statements[0].kind.query, .{})) {
+        .plan => |p| p,
+        .fault => return error.NoSuchTable,
+    };
+    const columns = try arena.alloc(types.DataType.Field, p.columns.len);
+    for (columns, p.columns) |*column, from| column.* = .{ .name = from.name, .type = from.type, .nullable = from.nullable };
+    return columns;
 }
 
 fn resultJson(gpa: std.mem.Allocator, lines: []const u8) ![]u8 {
