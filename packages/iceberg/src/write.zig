@@ -15,6 +15,12 @@ pub const Error = error{
     NotIceberg,
     UnsupportedType,
     SchemaMismatch,
+    /// Somebody else changed the table in the meantime
+    Changed,
+    NoColumn,
+    ColumnExists,
+    /// Something of the table is made of the column, or there is no other
+    ColumnUsed,
 } || table_mod.Error || parquet.writer.Error || avro_write.Error || std.Io.Writer.Error;
 
 const manifest_list_schema =
@@ -34,9 +40,17 @@ pub fn create(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []cons
         error.NotIceberg, error.MissingFile => {},
         else => |e| return e,
     }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fields: std.json.Array = .init(arena);
+    for (columns, 1..) |column, id| try fields.append(try fieldValue(arena, column, @intCast(id)));
     var uuid: [16]u8 = undefined;
     io.random(&uuid);
-    try writeMetadata(gpa, io, store, prefix, location, columns, .{
+    try writeMetadata(gpa, io, store, prefix, location, .{
+        .schemas = &.{try schemaValue(arena, .empty, fields, 0)},
+        .schema_id = 0,
+        .last_id = @intCast(columns.len),
         .uuid = &uuid,
         .snapshot_id = null,
         .parent_id = null,
@@ -85,7 +99,7 @@ fn commit(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []const u8
         const fields = try gpa.alloc(columnar.Field, table.columns.len);
         defer gpa.free(fields);
         for (fields, table.columns) |*field, column| field.* = .{ .name = column.name, .type = column.type, .nullable = column.nullable };
-        var writer = try parquet.Writer.init(gpa, &parquet_bytes.writer, fields, .{});
+        var writer = try parquet.Writer.init(gpa, &parquet_bytes.writer, fields, .{ .field_ids = table.ids });
         defer writer.deinit();
         for (batches) |batch| {
             const renamed = try columnar.Batch.create(gpa);
@@ -111,8 +125,10 @@ fn commit(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []const u8
     var uuid: [16]u8 = undefined;
     io.random(&uuid);
 
+    var schema_buffer: [20]u8 = undefined;
+    const schema_id = std.fmt.bufPrint(&schema_buffer, "{d}", .{table.schema_id}) catch unreachable;
     var manifest_writer = try avro_write.Writer.initMeta(gpa, manifest_schema, &.{
-        .{ "schema-id", "0" },
+        .{ "schema-id", schema_id },
         .{ "partition-spec", "[]" },
         .{ "partition-spec-id", "0" },
         .{ "format-version", "2" },
@@ -196,7 +212,10 @@ fn commit(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []const u8
 
     var table_uuid: [16]u8 = undefined;
     if (!parseUuid(table.uuid, &table_uuid)) io.random(&table_uuid);
-    try writeMetadata(gpa, io, store, prefix, location, table.columns, .{
+    try writeMetadata(gpa, io, store, prefix, location, .{
+        .schemas = table.schemas,
+        .schema_id = table.schema_id,
+        .last_id = table.last_id,
         .uuid = &table_uuid,
         .snapshot_id = snapshot_id,
         .parent_id = if (table.snapshot_id < 0) null else table.snapshot_id,
@@ -214,7 +233,148 @@ fn commit(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []const u8
     });
 }
 
+/// What can be done to the columns of a table. Its rows stay as they are.
+pub const Change = union(enum) {
+    /// Null in the rows that are there, so it has to be nullable
+    add: DataType.Field,
+    drop: []const u8,
+    rename: struct { from: []const u8, to: []const u8 },
+};
+
+/// Gives the table a new schema and keeps the old ones for its old snapshots.
+pub fn alter(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []const u8, change: Change, now_ms: i64) Error!void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const opened = try table_mod.openRoot(arena, store, prefix) orelse return error.NotIceberg;
+    var root = opened.object;
+    if (table_mod.isView(root)) return error.IsView;
+    const version = table_mod.intField(root, "format-version") orelse return error.Corrupt;
+    if (version < 1) return error.Corrupt;
+    if (version > 2) return error.UnsupportedVersion;
+
+    const schemas = try table_mod.schemasOf(arena, root);
+    const old = try table_mod.findSchema(schemas, table_mod.intField(root, "current-schema-id") orelse 0);
+    const old_fields = old.get("fields") orelse return error.Corrupt;
+    if (old_fields != .array) return error.Corrupt;
+    var schema_id: i64 = 0;
+    for (schemas) |item| {
+        if (item != .object) return error.Corrupt;
+        schema_id = @max(schema_id, 1 + (table_mod.intField(item.object, "schema-id") orelse 0));
+    }
+    var last_id = table_mod.intField(root, "last-column-id") orelse 0;
+    for (old_fields.array.items) |item| {
+        if (item != .object) return error.Corrupt;
+        last_id = @max(last_id, table_mod.intField(item.object, "id") orelse return error.Corrupt);
+    }
+
+    var fields = try old_fields.array.clone();
+    switch (change) {
+        .add => |field| {
+            if (find(fields.items, field.name) != null) return error.ColumnExists;
+            last_id = std.math.add(i64, last_id, 1) catch return error.Corrupt;
+            try fields.append(try fieldValue(arena, field, last_id));
+        },
+        .drop => |name| {
+            const at = find(fields.items, name) orelse return error.NoColumn;
+            if (fields.items.len == 1 or isUsed(root, old, table_mod.intField(fields.items[at].object, "id").?)) return error.ColumnUsed;
+            _ = fields.orderedRemove(at);
+        },
+        .rename => |names| {
+            const at = find(fields.items, names.from) orelse return error.NoColumn;
+            if (find(fields.items, names.to)) |other| if (other != at) return error.ColumnExists;
+            var field = try fields.items[at].object.clone(arena);
+            try field.put(arena, "name", .{ .string = names.to });
+            fields.items[at] = .{ .object = field };
+        },
+    }
+
+    const schema = try schemaValue(arena, old, fields, schema_id);
+    var all: std.json.Array = .init(arena);
+    try all.appendSlice(schemas);
+    try all.append(schema);
+    try root.put(arena, "schemas", .{ .array = all });
+    try root.put(arena, "current-schema-id", .{ .integer = schema_id });
+    // Format version 1 has the newest once more
+    if (root.contains("schema")) try root.put(arena, "schema", schema);
+    try root.put(arena, "last-column-id", .{ .integer = last_id });
+    try root.put(arena, "last-updated-ms", .{ .integer = @max(now_ms, table_mod.intField(root, "last-updated-ms") orelse 0) });
+    const bytes = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = root }, .{});
+    try publish(arena, io, store, prefix, bytes, opened.hint);
+}
+
+fn find(fields: []const std.json.Value, name: []const u8) ?usize {
+    for (fields, 0..) |field, i| {
+        if (std.ascii.eqlIgnoreCase(table_mod.stringField(field.object, "name") orelse continue, name)) return i;
+    }
+    return null;
+}
+
+/// Whether partitions, a sort order or the identity of the rows need the column
+fn isUsed(root: std.json.ObjectMap, schema: std.json.ObjectMap, id: i64) bool {
+    if (schema.get("identifier-field-ids")) |ids| if (ids == .array) for (ids.array.items) |item| {
+        if (item == .integer and item.integer == id) return true;
+    };
+    for ([_][]const u8{ "partition-specs", "sort-orders" }) |name| {
+        const list = root.get(name) orelse continue;
+        if (list != .array) continue;
+        for (list.array.items) |item| {
+            if (item != .object) continue;
+            if (usesSource(item.object.get("fields"), id)) return true;
+        }
+    }
+    return usesSource(root.get("partition-spec"), id);
+}
+
+fn usesSource(fields: ?std.json.Value, id: i64) bool {
+    const list = fields orelse return false;
+    if (list != .array) return false;
+    for (list.array.items) |item| {
+        if (item == .object and table_mod.intField(item.object, "source-id") == id) return true;
+    }
+    return false;
+}
+
+/// What `old` has besides its fields stays.
+fn schemaValue(arena: Allocator, old: std.json.ObjectMap, fields: std.json.Array, id: i64) Allocator.Error!std.json.Value {
+    var schema = try old.clone(arena);
+    try schema.put(arena, "type", .{ .string = "struct" });
+    try schema.put(arena, "schema-id", .{ .integer = id });
+    try schema.put(arena, "fields", .{ .array = fields });
+    return .{ .object = schema };
+}
+
+fn fieldValue(arena: Allocator, column: DataType.Field, id: i64) Error!std.json.Value {
+    var kind: std.Io.Writer.Allocating = .init(arena);
+    try writeIcebergType(&kind.writer, column.type);
+    var field: std.json.ObjectMap = .empty;
+    try field.put(arena, "id", .{ .integer = id });
+    try field.put(arena, "name", .{ .string = column.name });
+    try field.put(arena, "required", .{ .bool = !column.nullable });
+    try field.put(arena, "type", .{ .string = std.mem.trim(u8, kind.written(), "\"") });
+    return .{ .object = field };
+}
+
+/// Makes `bytes` the newest metadata, unless the hint is not the one that was there
+/// when the old metadata was read.
+pub fn publish(arena: Allocator, io: std.Io, store: storage.Storage, prefix: []const u8, bytes: []const u8, hint: ?storage.ETag) (error{Changed} || storage.Error || Allocator.Error)!void {
+    var file_id: [16]u8 = undefined;
+    io.random(&file_id);
+    const name = try std.fmt.allocPrint(arena, "{x}", .{&file_id});
+    const key = try table_mod.join(arena, prefix, try std.fmt.allocPrint(arena, "metadata/{s}.metadata.json", .{name}));
+    _ = try store.put(key, bytes, .if_absent);
+    const condition: storage.storage.Condition = if (hint) |etag| .{ .if_match = etag } else .if_absent;
+    _ = store.put(try table_mod.hintKey(arena, prefix), name, condition) catch |err| {
+        // Nothing leads to the file yet, unless it is not known whether the hint does
+        if (err != error.OutcomeUnknown) store.delete(key) catch {};
+        return if (err == error.PreconditionFailed) error.Changed else err;
+    };
+}
+
 const Meta = struct {
+    schemas: []const std.json.Value,
+    schema_id: i64,
+    last_id: i32,
     uuid: *const [16]u8,
     snapshot_id: ?i64,
     parent_id: ?i64,
@@ -231,29 +391,21 @@ const Meta = struct {
     deleted_files: usize,
 };
 
-fn writeMetadata(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []const u8, location: []const u8, columns: []const DataType.Field, meta: Meta) Error!void {
+fn writeMetadata(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []const u8, location: []const u8, meta: Meta) Error!void {
     var file_id: [16]u8 = undefined;
     io.random(&file_id);
     const uuid = meta.uuid;
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
     const w = &out.writer;
-    try w.print("{{\"format-version\":2,\"table-uuid\":\"{x:0>2}{x:0>2}{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}\",\"location\":\"{s}\",\"last-sequence-number\":{d},\"last-updated-ms\":{d},\"last-column-id\":{d},\"schemas\":[{{\"type\":\"struct\",\"fields\":[", .{
-        uuid[0],  uuid[1],       uuid[2],     uuid[3],     uuid[4],  uuid[5],  uuid[6],  uuid[7],
-        uuid[8],  uuid[9],       uuid[10],    uuid[11],    uuid[12], uuid[13], uuid[14], uuid[15],
-        location, meta.sequence, meta.now_ms, columns.len,
+    try w.print("{{\"format-version\":2,\"table-uuid\":\"{x:0>2}{x:0>2}{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}-{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}{x:0>2}\",\"location\":\"{s}\",\"last-sequence-number\":{d},\"last-updated-ms\":{d},\"last-column-id\":{d},\"schemas\":", .{
+        uuid[0],  uuid[1],       uuid[2],     uuid[3],      uuid[4],  uuid[5],  uuid[6],  uuid[7],
+        uuid[8],  uuid[9],       uuid[10],    uuid[11],     uuid[12], uuid[13], uuid[14], uuid[15],
+        location, meta.sequence, meta.now_ms, meta.last_id,
     });
-    for (columns, 0..) |column, i| {
-        if (i > 0) try w.writeByte(',');
-        try w.print("{{\"name\":\"{s}\",\"id\":{d},\"required\":{s},\"type\":", .{
-            column.name,
-            i + 1,
-            if (column.nullable) "false" else "true",
-        });
-        try writeIcebergType(w, column.type);
-        try w.writeByte('}');
-    }
-    try w.writeAll("],\"schema-id\":0}],\"current-schema-id\":0,\"partition-specs\":[{\"spec-id\":0,\"fields\":[]}],\"default-spec-id\":0,\"last-partition-id\":0,\"properties\":{},");
+    try std.json.Stringify.value(meta.schemas, .{}, w);
+    try w.print(",\"current-schema-id\":{d},", .{meta.schema_id});
+    try w.writeAll("\"partition-specs\":[{\"spec-id\":0,\"fields\":[]}],\"default-spec-id\":0,\"last-partition-id\":0,\"properties\":{},");
     if (meta.snapshot_id) |snapshot_id| {
         try w.print("\"current-snapshot-id\":{d},\"snapshots\":[", .{snapshot_id});
         for (meta.previous_json, 0..) |snapshot, i| {
@@ -263,8 +415,8 @@ fn writeMetadata(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []c
         if (meta.previous_json.len > 0) try w.writeByte(',');
         try w.print("{{\"snapshot-id\":{d},", .{snapshot_id});
         if (meta.parent_id) |parent| try w.print("\"parent-snapshot-id\":{d},", .{parent});
-        try w.print("\"timestamp-ms\":{d},\"summary\":{{\"operation\":\"{s}\",\"added-data-files\":\"{d}\",\"added-records\":\"{d}\",\"deleted-data-files\":\"{d}\",\"total-data-files\":\"{d}\",\"total-records\":\"{d}\"}},\"sequence-number\":{d},\"manifest-list\":\"{s}\",\"schema-id\":0}}],\"snapshot-log\":[", .{
-            meta.now_ms, meta.operation, meta.added_files, meta.added_rows, meta.deleted_files, meta.total_files, meta.total_rows, meta.sequence, meta.manifest_list.?,
+        try w.print("\"timestamp-ms\":{d},\"summary\":{{\"operation\":\"{s}\",\"added-data-files\":\"{d}\",\"added-records\":\"{d}\",\"deleted-data-files\":\"{d}\",\"total-data-files\":\"{d}\",\"total-records\":\"{d}\"}},\"sequence-number\":{d},\"manifest-list\":\"{s}\",\"schema-id\":{d}}}],\"snapshot-log\":[", .{
+            meta.now_ms, meta.operation, meta.added_files, meta.added_rows, meta.deleted_files, meta.total_files, meta.total_rows, meta.sequence, meta.manifest_list.?, meta.schema_id,
         });
         for (meta.previous, 0..) |snapshot, i| {
             if (i > 0) try w.writeByte(',');

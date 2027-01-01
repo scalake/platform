@@ -131,6 +131,22 @@ pub const Files = struct {
         };
     }
 
+    pub const Change = iceberg.write.Change;
+
+    pub fn alterTable(f: *Files, name: []const u8, change: Change, now_ms: i64) !void {
+        const folder = try std.fmt.allocPrint(f.gpa, "{s}/{s}", .{ f.warehouse, name });
+        defer f.gpa.free(folder);
+        const place = f.places.table(folder) catch |err| return switch (err) {
+            error.NotFound => error.NoSuchTable,
+            else => error.CatalogFailed,
+        };
+        iceberg.write.alter(f.gpa, f.io, place.store, place.pattern, change, now_ms) catch |err| return switch (err) {
+            error.NotIceberg, error.MissingFile => error.NoSuchTable,
+            error.IsView, error.UnsupportedType, error.Changed, error.NoColumn, error.ColumnExists, error.ColumnUsed, error.OutOfMemory => |e| e,
+            else => error.CatalogFailed,
+        };
+    }
+
     /// Null if it cannot be read
     fn viewAt(f: *Files, arena: Allocator, folder: []const u8) Allocator.Error!?plan.catalog.View {
         const place = f.places.table(folder) catch return null;
@@ -223,6 +239,8 @@ const Place = union(enum) {
     /// The number of the column in each file
     file: usize,
     folder: usize,
+    /// The file is older than the column, which is null in all of its rows.
+    absent,
 };
 
 /// All that is known of a table before it is read. It lives in the arena of the
@@ -234,6 +252,8 @@ const Table = struct {
     columns: []const Field = &.{},
     /// What the files have
     file_columns: []const Field = &.{},
+    /// The field ids of `file_columns` in a table of Iceberg. A file may lack some.
+    ids: ?[]const i32 = null,
     /// For each column. Null if there are only those of the files.
     places: ?[]const Place = null,
     /// Whether folders are columns. Null: if all files have the same keys
@@ -254,7 +274,7 @@ const Table = struct {
         const ranges = try arena.alloc(exec.Statistics.Range, t.columns.len);
         for (ranges, 0..) |*range, i| range.* = if (t.places) |all| switch (all[i]) {
             .file => |at| own.columns[at],
-            .folder => .{},
+            .folder, .absent => .{},
         } else own.columns[i];
         t.statistics = .{ .rows = own.rows, .columns = ranges };
         return &t.statistics;
@@ -466,6 +486,7 @@ const Look = struct {
         }
         t.columns = columns;
         t.file_columns = columns;
+        t.ids = try arena.dupe(i32, opened.ids);
         const list = try arena.alloc(File, opened.files.len);
         for (list, opened.files) |*file, key| {
             file.* = .{
@@ -639,7 +660,7 @@ const Shape = struct {
         errdefer positions.deinit(gpa);
         for (chosen, wanted) |*place, w| {
             place.* = all[w];
-            if (place.* == .folder) continue;
+            if (place.* != .file) continue;
             try positions.append(gpa, place.file);
             place.file = positions.items.len - 1;
         }
@@ -649,6 +670,19 @@ const Shape = struct {
     fn deinit(self: Shape, gpa: Allocator) void {
         gpa.free(self.places orelse return);
         gpa.free(self.positions);
+    }
+
+    /// The same for a file that `openParquet` opened
+    fn of(self: Shape, gpa: Allocator, opened: OpenParquet) Allocator.Error!Shape {
+        const own = opened.places orelse return self;
+        const base = self.places orelse return .{ .places = own, .positions = opened.columns };
+        const combined = try gpa.alloc(Place, base.len);
+        for (combined, base) |*out, place| out.* = switch (place) {
+            .file => |k| own[k],
+            .folder, .absent => place,
+        };
+        gpa.free(own);
+        return .{ .places = combined, .positions = opened.columns };
     }
 
     /// The condition for the rows of one file. `.never` if it needs none.
@@ -661,6 +695,7 @@ const Shape = struct {
                 return switch (p.places[column]) {
                     .file => |at| .{ .column = at },
                     .folder => |k| .{ .value = p.values[k] },
+                    .absent => .{ .value = .null },
                 };
             }
         };
@@ -692,7 +727,7 @@ const Filler = struct {
                 if (place == .file) continue;
                 const kind = t.columns[w].type;
                 var one: columnar.ValueBuilder = try .init(arena, kind);
-                one.append(t.list[file].values[place.folder]) catch |err| switch (err) {
+                one.append(if (place == .folder) t.list[file].values[place.folder] else .null) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => unreachable, // it was made for this type
                 };
@@ -706,7 +741,7 @@ const Filler = struct {
         }
         for (self.columns[0..kinds.len], self.columns[kinds.len..], kinds) |*column, all, place| column.* = switch (place) {
             .file => |at| from[at],
-            .folder => all.slice(0, length),
+            .folder, .absent => all.slice(0, length),
         };
         return self.columns[0..kinds.len];
     }
@@ -747,7 +782,7 @@ const TableReader = struct {
     object: ?storage.Object = null,
     current: union(enum) {
         none,
-        parquet: struct { file: parquet.File, columns: []usize, group: usize = 0, reader: ?parquet.RowGroup = null, late: Late.State = .init(true) },
+        parquet: struct { file: parquet.File, columns: []usize, shape: Shape, group: usize = 0, reader: ?parquet.RowGroup = null, late: Late.State = .init(true) },
         csv: textfile.csv.Reader,
         json: textfile.json.Reader,
         markdown: markdown.Source,
@@ -772,7 +807,7 @@ const TableReader = struct {
                 if (p.group < p.file.row_groups.len) if (try ends.of(&p.file, p.columns, p.group, max_rows)) |two| {
                     _ = nextGroup(self.counts, &p.file, p.columns, null, p.group);
                     p.group += 1;
-                    return .{ .columns = try self.filler.fill(self.table, self.shape, self.positions, self.index - 1, two, 2), .length = 2 };
+                    return .{ .columns = try self.filler.fill(self.table, p.shape, self.positions, self.index - 1, two, 2), .length = 2 };
                 };
             };
             const found = self.read(max_rows) catch |err| return self.failed(ctx, err);
@@ -781,9 +816,12 @@ const TableReader = struct {
                 continue;
             };
             self.batch = batch;
-            const all = self.current != .parquet;
-            for (self.columns, self.shape.positions, 0..) |*column, position, i| column.* = batch.columns[if (all) position else i];
-            const columns = try self.filler.fill(self.table, self.shape, self.positions, self.index - 1, self.columns, batch.length);
+            // Parquet files give only what is asked for
+            const shape, const from = if (self.current == .parquet) .{ self.current.parquet.shape, batch.columns } else blk: {
+                for (self.columns, self.shape.positions) |*column, position| column.* = batch.columns[position];
+                break :blk .{ self.shape, self.columns };
+            };
+            const columns = try self.filler.fill(self.table, shape, self.positions, self.index - 1, from, batch.length);
             return .{ .columns = columns, .length = batch.length };
         }
     }
@@ -837,8 +875,15 @@ const TableReader = struct {
         switch (t.kind) {
             .iceberg => unreachable,
             .parquet => {
-                const opened = try openParquet(self.gpa, ctx, t, file, object, self.shape.positions);
-                self.current = .{ .parquet = .{ .file = opened.file, .columns = opened.columns } };
+                var opened = try openParquet(self.gpa, ctx, t, file, object, self.shape.positions);
+                const shape = self.shape.of(self.gpa, opened) catch |err| {
+                    if (opened.places) |all| self.gpa.free(all);
+                    self.gpa.free(opened.columns);
+                    opened.file.deinit();
+                    return err;
+                };
+                self.current = .{ .parquet = .{ .file = opened.file, .columns = opened.columns, .shape = shape } };
+                if (opened.places != null) self.own_check = try shape.settle(self.check_arena.allocator(), self.check, file);
             },
             .csv => {
                 // Not in one step: a failure would leave the tag without a reader
@@ -892,7 +937,7 @@ const TableReader = struct {
             .none => {},
             .parquet => |*p| {
                 if (p.reader) |*reader| reader.deinit();
-                self.gpa.free(p.columns);
+                OpenParquet.free(self.gpa, p.columns, p.shape, self.shape);
                 p.file.deinit();
             },
             inline else => |*reader| reader.deinit(),
@@ -1132,23 +1177,49 @@ fn openGroup(counts: ?*Counts, gpa: Allocator, file: *const parquet.File, column
 }
 
 /// Where the columns at `positions` of the table are in a file
-const OpenParquet = struct { file: parquet.File, columns: []usize };
+const OpenParquet = struct {
+    file: parquet.File,
+    /// Of those that it has
+    columns: []usize,
+    /// For each position, if the file does not have them all
+    places: ?[]const Place,
+
+    fn free(gpa: Allocator, columns: []const usize, own: Shape, shape: Shape) void {
+        if (own.places) |all| if (shape.places == null or all.ptr != shape.places.?.ptr) gpa.free(all);
+        gpa.free(columns);
+    }
+};
 
 fn openParquet(gpa: Allocator, ctx: *exec.Context, t: *const Table, file: File, object: storage.Object, positions: []const usize) exec.Error!OpenParquet {
-    const columns = try gpa.alloc(usize, positions.len);
-    errdefer gpa.free(columns);
+    var columns: std.ArrayList(usize) = try .initCapacity(gpa, positions.len);
+    defer columns.deinit(gpa);
     var opened = parquet.File.openAs(gpa, object, t.parquet) catch |err| return unreadable(ctx, file, null, err);
     errdefer opened.deinit();
-    if (opened.columns.len != t.file_columns.len) return ctx.fail(nowhere, "{s} has {d} columns, but {s} has {d}", .{ file.path, opened.columns.len, t.list[0].path, t.file_columns.len });
-    for (columns, positions) |*c, position| {
+    // One that was added to the table later may have none
+    const ids = for (opened.columns) |column| {
+        if (column.id != null) break t.ids;
+    } else null;
+    if (ids == null and opened.columns.len != t.file_columns.len) return ctx.fail(nowhere, "{s} has {d} columns, but {s} has {d}", .{ file.path, opened.columns.len, t.list[0].path, t.file_columns.len });
+    const mapped = try gpa.alloc(Place, positions.len);
+    defer gpa.free(mapped);
+    for (mapped, positions) |*place, position| {
         const wanted = t.file_columns[position];
-        c.* = for (opened.columns, 0..) |column, i| {
-            if (std.mem.eql(u8, column.name, wanted.name)) break i;
-        } else return ctx.fail(nowhere, "{s} has no column {s}, but {s} has", .{ file.path, wanted.name, t.list[0].path });
-        const node = opened.columns[c.*].node catch |err| return unreadable(ctx, file, null, err);
+        const at = for (opened.columns, 0..) |column, i| {
+            if (if (ids) |all| column.id == all[position] else std.mem.eql(u8, column.name, wanted.name)) break i;
+        } else {
+            if (ids == null) return ctx.fail(nowhere, "{s} has no column {s}, but {s} has", .{ file.path, wanted.name, t.list[0].path });
+            if (!wanted.nullable) return ctx.fail(nowhere, "{s} has no values for the column {s}, which needs them", .{ file.path, wanted.name });
+            place.* = .absent;
+            continue;
+        };
+        const node = opened.columns[at].node catch |err| return unreadable(ctx, file, null, err);
         if (!node.type.eql(wanted.type) or (node.nullable and !wanted.nullable)) return ctx.fail(nowhere, "the column {s} has another type in {s} than in {s}", .{ wanted.name, file.path, t.list[0].path });
+        place.* = .{ .file = columns.items.len };
+        columns.appendAssumeCapacity(at);
     }
-    return .{ .file = opened, .columns = columns };
+    const own: ?[]const Place = if (columns.items.len < positions.len) try gpa.dupe(Place, mapped) else null;
+    errdefer if (own) |all| gpa.free(all);
+    return .{ .file = opened, .columns = try columns.toOwnedSlice(gpa), .places = own };
 }
 
 fn unreadable(ctx: *exec.Context, file: File, column: ?[]const u8, err: anyerror) exec.Error {
@@ -1183,6 +1254,9 @@ const Pieces = struct {
         object: storage.Object,
         file: parquet.File,
         columns: []usize,
+        shape: Shape,
+        /// Whether only this file has it
+        has_shape: bool,
         check: ?exec.prune.Check,
         late: Late.State = .init(true),
         /// Has the condition
@@ -1194,6 +1268,7 @@ const Pieces = struct {
             o.file.deinit();
             o.object.close();
             o.gpa.free(o.columns);
+            if (o.has_shape) o.gpa.free(o.shape.places.?);
             o.arena.deinit();
             o.gpa.destroy(o);
         }
@@ -1224,7 +1299,7 @@ const Pieces = struct {
         const file = self.table.list[index];
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         errdefer arena.deinit();
-        const check = try self.shape.settle(arena.allocator(), self.check, file);
+        var check = try self.shape.settle(arena.allocator(), self.check, file);
         if (check != null and check.? == .never) {
             Counts.add(self.counts, .files_skipped, 1);
             arena.deinit();
@@ -1232,10 +1307,30 @@ const Pieces = struct {
         }
         const object = openCounted(self.gpa, file, self.counts) catch |err| return unreadable(ctx, file, null, err);
         errdefer object.close();
+        var opened = try openParquet(self.gpa, ctx, self.table, file, object, self.shape.positions);
+        const shape = self.shape.of(self.gpa, opened) catch |err| {
+            if (opened.places) |all| self.gpa.free(all);
+            self.gpa.free(opened.columns);
+            opened.file.deinit();
+            return err;
+        };
+        errdefer {
+            OpenParquet.free(self.gpa, opened.columns, shape, self.shape);
+            opened.file.deinit();
+        }
+        if (opened.places != null) {
+            check = try shape.settle(arena.allocator(), self.check, file);
+            if (check != null and check.? == .never) {
+                Counts.add(self.counts, .files_skipped, 1);
+                OpenParquet.free(self.gpa, opened.columns, shape, self.shape);
+                opened.file.deinit();
+                object.close();
+                arena.deinit();
+                return null;
+            }
+        }
         const o = try self.gpa.create(Opened);
-        errdefer self.gpa.destroy(o);
-        const opened = try openParquet(self.gpa, ctx, self.table, file, object, self.shape.positions);
-        o.* = .{ .gpa = self.gpa, .object = object, .file = opened.file, .columns = opened.columns, .check = check, .arena = arena };
+        o.* = .{ .gpa = self.gpa, .object = object, .file = opened.file, .columns = opened.columns, .shape = shape, .has_shape = opened.places != null, .check = check, .arena = arena };
         return o;
     }
 
@@ -1304,7 +1399,7 @@ const PieceReader = struct {
             if (self.rows == null) {
                 try ctx.check();
                 if (self.pieces.only_ends) if (try self.ends.of(&p.opened.file, p.opened.columns, p.group, max_rows)) |two| {
-                    const columns = try self.filler.fill(self.pieces.table, self.pieces.shape, self.pieces.positions, p.index, two, 2);
+                    const columns = try self.filler.fill(self.pieces.table, p.opened.shape, self.pieces.positions, p.index, two, 2);
                     // Its memory is not that of the file
                     self.done();
                     return .{ .columns = columns, .length = 2, .order = order };
@@ -1317,7 +1412,7 @@ const PieceReader = struct {
             }
             self.batch = self.rows.?.next(max_rows) catch |err| return unreadable(ctx, file, self.rows.?.failed, err);
             if (self.batch) |batch| {
-                const columns = try self.filler.fill(self.pieces.table, self.pieces.shape, self.pieces.positions, p.index, batch.columns, batch.length);
+                const columns = try self.filler.fill(self.pieces.table, p.opened.shape, self.pieces.positions, p.index, batch.columns, batch.length);
                 return .{ .columns = columns, .length = batch.length, .order = order };
             }
             self.done();

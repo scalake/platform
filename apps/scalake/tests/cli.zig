@@ -242,6 +242,83 @@ test "a mistake in a view is shown where the view is named" {
     try expectScript("create view v as select 'this text is no number at all' as a; create view w as select 1 as b, cast(a as int) as c from v; select * from w", .{ .code = 1, .stdout = "b,c\n", .stderr = "Error at line 1" });
 }
 
+test "columns are added, renamed and dropped" {
+    try expectScript(two_rows ++ "alter table t add column c text; insert into t values (3, 30, 'x'); select * from t order by a", .{ .code = 0, .stdout = "a,b,c\n1,10,\n2,20,\n3,30,x\n" });
+    try expectScript(two_rows ++ "alter table t rename column B to z; insert into t values (3, 30); select z, a from t order by a", .{ .code = 0, .stdout = "z,a\n10,1\n20,2\n30,3\n" });
+    try expectScript(two_rows ++ "alter table t drop column a; insert into t values (30); select * from t order by b", .{ .code = 0, .stdout = "b\n10\n20\n30\n" });
+    // Values stay with their column, whatever has its name now
+    try expectScript(two_rows ++ "alter table t drop column b; alter table t add column b int; insert into t values (3, 30); select * from t order by a", .{ .code = 0, .stdout = "a,b\n1,\n2,\n3,30\n" });
+    try expectScript(two_rows ++ "alter table t rename a to x; alter table t rename b to a; alter table t rename x to b; select a, b from t order by a", .{ .code = 0, .stdout = "a,b\n10,1\n20,2\n" });
+    try expectScript(two_rows ++ "alter table t add column if not exists B text; alter table t drop column if exists z; alter table if exists u add column c int; select * from t order by a", .{ .code = 0, .stdout = "a,b\n1,10\n2,20\n" });
+    // A name that JSON has to escape
+    try expectScript(two_rows ++ "alter table t rename a to \"a \"\"q\"\"\"; select b from t where \"a \"\"q\"\"\" = 2", .{ .code = 0, .stdout = "b\n20\n" });
+}
+
+test "rows without a column that came later are still found" {
+    const added = two_rows ++ "alter table t add column c int; insert into t values (3, 30, 300), (4, 40, null);";
+    try expectScript(added ++ "select a from t where c is null order by a", .{ .code = 0, .stdout = "a\n1\n2\n4\n" });
+    try expectScript(added ++ "select a from t where c = 300", .{ .code = 0, .stdout = "a\n3\n" });
+    try expectScript(added ++ "select a from t where coalesce(c, 7) = 7 and b > 10 order by a", .{ .code = 0, .stdout = "a\n2\n4\n" });
+    try expectScript(added ++ "select c from t order by c nulls first limit 3", .{ .code = 0, .stdout = "c\n\n\n\n" });
+    try expectScript(added ++ "select count(*) as n, count(c) as c, min(c) as low, max(a) as high from t", .{ .code = 0, .stdout = "n,c,low,high\n4,1,300,4\n" });
+    try expectScript(added ++ "update t set c = a where c is null; delete from t where a = 1; select * from t order by a", .{ .code = 0, .stdout = "a,b,c\n2,20,2\n3,30,300\n4,40,4\n" });
+    // Several threads reading files with and without the new column
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\"$0" sql "create table t (a int, b int); insert into t values (1, 10), (2, 20); alter table t add column c int; insert into t values (3, 30, 300), (4, 40, null)" &&
+        \\"$0" sql --threads 4 --format csv "select a from t where c = 300 order by a; select a from t where c is null order by a"
+    ;
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const program = buffer[0..try std.Io.Dir.cwd().realPathFile(testing.io, exe, &buffer)];
+    const result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "sh", "-c", script, program }, .cwd = .{ .dir = tmp.dir } });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    try testing.expectEqualStrings("", result.stderr);
+    try testing.expectEqualStrings("a\n3\na\n1\n2\n4\n", result.stdout);
+}
+
+test "alter table refuses what it cannot keep" {
+    for ([_][2][]const u8{
+        .{ "alter table t add column B int", "the table already has a column b" },
+        .{ "alter table t add column c int default 5", "DEFAULT is not supported yet" },
+        .{ "alter table t add column c int not null", "NOT NULL" },
+        .{ "alter table t add column c int primary key", "constraints are not supported yet" },
+        .{ "alter table t add column c int[]", "a nested column is not supported yet" },
+        .{ "alter table t drop column c", "the table has no column c" },
+        .{ "alter table t drop column a; alter table t drop column b", "the only column" },
+        .{ "alter table t rename column c to d", "the table has no column c" },
+        .{ "alter table t rename column a to B", "the table already has a column b" },
+        .{ "alter table t rename to u", "only ADD, DROP and RENAME COLUMN can run yet" },
+        .{ "alter table t alter column a type bigint", "only ADD, DROP and RENAME COLUMN can run yet" },
+        .{ "alter table u add column c int", "there is no table u" },
+        .{ "create view v as select 1 as a; alter table v add column c int", "v is a view" },
+        .{ "explain alter table t add column c int", "EXPLAIN is for queries" },
+    }) |case| {
+        const script = try std.mem.concat(testing.allocator, u8, &.{ two_rows, case[0] });
+        defer testing.allocator.free(script);
+        try expectScript(script, .{ .code = 1, .stderr = case[1] });
+    }
+}
+
+test "an old version keeps its columns" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const script =
+        \\"$0" sql "create table t (a int, b int); insert into t values (1, 10)" &&
+        \\id=$(sed 's/.*"current-snapshot-id":\([0-9]*\).*/\1/' "warehouse/t/metadata/$(cat warehouse/t/metadata/version-hint.text).metadata.json") &&
+        \\"$0" sql "alter table t rename a to x; alter table t drop b; alter table t add b text; insert into t values (2, 'new')" &&
+        \\"$0" sql --format csv "select * from t order by x; select * from t version as of $id"
+    ;
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const program = buffer[0..try std.Io.Dir.cwd().realPathFile(testing.io, exe, &buffer)];
+    const result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "sh", "-c", script, program }, .cwd = .{ .dir = tmp.dir } });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    try testing.expectEqualStrings("", result.stderr);
+    try testing.expectEqualStrings("x,b\n1,\n2,new\na,b\n1,10\n", result.stdout);
+}
+
 test "explain changes nothing" {
     try expectScript(two_rows ++ "explain delete from t", .{ .code = 1, .stderr = "EXPLAIN is for queries" });
 }

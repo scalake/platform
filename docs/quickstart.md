@@ -92,4 +92,5 @@ Anonymous requests are denied. The console catalog and SQL editor fetch a local 
 - `'folder/*.parquet'`, `'data.csv'` and `'events.json'` can be queried the same way.
 - `scalake sql -o open.parquet "select ..."` writes the rows to a file.
 - `INSERT`, `UPDATE`, `DELETE`, `MERGE` and `VERSION AS OF` work on a named table.
+- `ALTER TABLE` adds, renames and drops columns on a named table while keeping old versions readable.
 - `CREATE VIEW` and `DROP VIEW` keep a query under a name.

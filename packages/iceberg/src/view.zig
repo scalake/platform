@@ -29,28 +29,9 @@ pub const View = struct {
     columns: []const []const u8,
 };
 
-const Opened = struct { root: std.json.ObjectMap, hint: ?storage.ETag };
-
-/// Null if nothing is there
-fn openRoot(arena: Allocator, store: storage.Storage, prefix: []const u8) Error!?Opened {
-    // Before the metadata, so that a change in between is noticed
-    const hint: ?storage.ETag = if (store.open(try hintKey(arena, prefix))) |object| blk: {
-        defer object.close();
-        break :blk object.etag;
-    } else |err| switch (err) {
-        error.NotFound => null,
-        else => |e| return e,
-    };
-    const root = table_mod.readMetadata(arena, store, prefix) catch |err| switch (err) {
-        error.NotIceberg => return null,
-        else => |e| return e,
-    };
-    return .{ .root = root, .hint = hint };
-}
-
 pub fn open(arena: Allocator, store: storage.Storage, prefix: []const u8) Error!View {
-    const opened = try openRoot(arena, store, prefix) orelse return error.NotIceberg;
-    const root = opened.root;
+    const opened = try table_mod.openRoot(arena, store, prefix) orelse return error.NotIceberg;
+    const root = opened.object;
     if (!table_mod.isView(root)) return error.IsTable;
     if ((table_mod.intField(root, "format-version") orelse return error.Corrupt) != 1) return error.UnsupportedVersion;
     const current = table_mod.intField(root, "current-version-id") orelse return error.Corrupt;
@@ -82,18 +63,18 @@ pub fn create(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []cons
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const old = try openRoot(arena, store, prefix);
+    const old = try table_mod.openRoot(arena, store, prefix);
     var uuid: []const u8 = undefined;
     var id: i64 = 1;
     if (old) |o| {
-        if (!table_mod.isView(o.root)) return error.IsTable;
+        if (!table_mod.isView(o.object)) return error.IsTable;
         if (!replaces) return error.Exists;
-        uuid = table_mod.stringField(o.root, "view-uuid") orelse return error.Corrupt;
-        for (try listOf(o.root, "versions")) |item| {
+        uuid = table_mod.stringField(o.object, "view-uuid") orelse return error.Corrupt;
+        for (try listOf(o.object, "versions")) |item| {
             if (item != .object) return error.Corrupt;
             id = @max(id, 1 + (table_mod.intField(item.object, "version-id") orelse return error.Corrupt));
         }
-        for (try listOf(o.root, "schemas")) |item| {
+        for (try listOf(o.object, "schemas")) |item| {
             if (item != .object) return error.Corrupt;
             id = @max(id, 1 + (table_mod.intField(item.object, "schema-id") orelse return error.Corrupt));
         }
@@ -111,7 +92,7 @@ pub fn create(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []cons
     try field(&json, "location", location);
     try json.objectField("schemas");
     try json.beginArray();
-    if (old) |o| for (try listOf(o.root, "schemas")) |item| try json.write(item);
+    if (old) |o| for (try listOf(o.object, "schemas")) |item| try json.write(item);
     try json.beginObject();
     try field(&json, "type", "struct");
     try field(&json, "schema-id", id);
@@ -123,7 +104,7 @@ pub fn create(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []cons
     try field(&json, "current-version-id", id);
     try json.objectField("versions");
     try json.beginArray();
-    if (old) |o| for (try listOf(o.root, "versions")) |item| try json.write(item);
+    if (old) |o| for (try listOf(o.object, "versions")) |item| try json.write(item);
     try json.write(.{
         .@"version-id" = id,
         .@"timestamp-ms" = now_ms,
@@ -135,22 +116,12 @@ pub fn create(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []cons
     try json.endArray();
     try json.objectField("version-log");
     try json.beginArray();
-    if (old) |o| for (try listOf(o.root, "version-log")) |item| try json.write(item);
+    if (old) |o| for (try listOf(o.object, "version-log")) |item| try json.write(item);
     try json.write(.{ .@"timestamp-ms" = now_ms, .@"version-id" = id });
     try json.endArray();
     try json.endObject();
 
-    var file_id: [16]u8 = undefined;
-    io.random(&file_id);
-    const name = try std.fmt.allocPrint(arena, "{x}", .{&file_id});
-    const key = try table_mod.join(arena, prefix, try std.fmt.allocPrint(arena, "metadata/{s}.metadata.json", .{name}));
-    _ = try store.put(key, out.written(), .if_absent);
-    const condition: storage.storage.Condition = if (old) |o| if (o.hint) |etag| .{ .if_match = etag } else .if_absent else .if_absent;
-    _ = store.put(try hintKey(arena, prefix), name, condition) catch |err| {
-        // Nothing leads to the file yet, unless it is not known whether the hint does
-        if (err != error.OutcomeUnknown) store.delete(key) catch {};
-        return if (err == error.PreconditionFailed) error.Changed else err;
-    };
+    try write.publish(arena, io, store, prefix, out.written(), if (old) |o| o.hint else null);
 }
 
 /// Removes the view, never a table.
@@ -158,20 +129,16 @@ pub fn drop(gpa: Allocator, store: storage.Storage, prefix: []const u8) Error!vo
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const opened = try openRoot(arena, store, prefix) orelse return error.NotIceberg;
-    if (!table_mod.isView(opened.root)) return error.IsTable;
+    const opened = try table_mod.openRoot(arena, store, prefix) orelse return error.NotIceberg;
+    if (!table_mod.isView(opened.object)) return error.IsTable;
     // If this stops halfway, what is left is still a view that can be dropped
-    try store.delete(try hintKey(arena, prefix));
+    try store.delete(try table_mod.hintKey(arena, prefix));
     const folder = try table_mod.join(arena, prefix, "metadata/");
     while (true) {
         const page = try store.list(arena, .{ .prefix = folder });
         for (page.entries) |entry| try store.delete(entry.key);
         if (!page.truncated) break;
     }
-}
-
-fn hintKey(arena: Allocator, prefix: []const u8) Allocator.Error![]const u8 {
-    return table_mod.join(arena, prefix, "metadata/version-hint.text");
 }
 
 fn listOf(object: std.json.ObjectMap, name: []const u8) error{Corrupt}![]const Value {
@@ -270,13 +237,13 @@ test "a view is made, replaced and dropped" {
     try testing.expectEqualStrings("SELECT '\"\n'", first.sql);
     try testing.expectEqual(3, first.columns.len);
     try testing.expectEqualStrings(columns[0].name, first.columns[0]);
-    const uuid = table_mod.stringField((try openRoot(arena, store, "v")).?.root, "view-uuid").?;
+    const uuid = table_mod.stringField((try table_mod.openRoot(arena, store, "v")).?.object, "view-uuid").?;
 
     try create(testing.allocator, testing.io, store, "v", "file:///v", columns[0..1], "SELECT 2", true, 2);
     const second = try open(arena, store, "v");
     try testing.expectEqualStrings("SELECT 2", second.sql);
     try testing.expectEqual(1, second.columns.len);
-    const root = (try openRoot(arena, store, "v")).?.root;
+    const root = (try table_mod.openRoot(arena, store, "v")).?.object;
     try testing.expectEqualStrings(uuid, table_mod.stringField(root, "view-uuid").?);
     try testing.expectEqual(2, root.get("versions").?.array.items.len);
 

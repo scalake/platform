@@ -50,6 +50,8 @@ pub const Unit = enum { millis, micros, nanos };
 /// A column of the table. Its type may be one that cannot be read.
 pub const Column = struct {
     name: []const u8,
+    /// What Iceberg knows the column by, if the file says it
+    id: ?i32 = null,
     node: error{ Corrupt, UnsupportedType }!Node,
     first_leaf: usize,
     leaf_count: usize,
@@ -116,6 +118,7 @@ pub fn columns(arena: Allocator, elements: []const format.SchemaElement) Error![
         const end = if (i + 1 < all.len) root.children[i + 1].leaf else parser.leaves;
         column.* = .{
             .name = raw.element.name,
+            .id = raw.element.field_id,
             .first_leaf = raw.leaf,
             .leaf_count = end - raw.leaf,
             .node = convert(arena, raw, 0) catch |err| switch (err) {

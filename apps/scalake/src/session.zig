@@ -106,12 +106,12 @@ pub const Session = struct {
     fn rows(s: *Session, arena: Allocator, source: []const u8, statement: sql.ast.Statement, ctx: *exec.Context, progress: *Progress, started: Io.Timestamp) RunError!void {
         const explains = statement.kind == .explain;
         const inner = if (explains) statement.kind.explain.statement.* else statement;
-        if (inner.kind == .create_table or inner.kind == .insert or inner.kind == .update or inner.kind == .delete or inner.kind == .merge or inner.kind == .create_view or inner.kind == .drop) {
+        if (inner.kind == .create_table or inner.kind == .insert or inner.kind == .update or inner.kind == .delete or inner.kind == .merge or inner.kind == .create_view or inner.kind == .drop or inner.kind == .alter_table) {
             if (explains) return ctx.fail(statement.span, "EXPLAIN is for queries", .{});
             return s.writeTable(arena, source, inner, ctx);
         }
         if (inner.kind != .query) {
-            return ctx.fail(statement.span, "only queries, CREATE TABLE, INSERT, UPDATE, DELETE, MERGE, CREATE VIEW, DROP VIEW and EXPLAIN can run yet", .{});
+            return ctx.fail(statement.span, "only queries, CREATE TABLE, ALTER TABLE, INSERT, UPDATE, DELETE, MERGE, CREATE VIEW, DROP VIEW and EXPLAIN can run yet", .{});
         }
         var files: Files = .init(s.gpa, s.io, s.environ);
         defer files.deinit();
@@ -300,6 +300,9 @@ pub const Session = struct {
             .create_view => {
                 try createView(arena, &files, source, statement, now_ms, ctx);
             },
+            .alter_table => {
+                try alterTable(arena, &files, statement, now_ms, ctx);
+            },
             .drop => |drop| {
                 if (drop.what != .view) return ctx.fail(statement.span, "only DROP VIEW can run yet", .{});
                 if (drop.cascade orelse false) return ctx.fail(statement.span, "CASCADE is not supported yet", .{});
@@ -372,6 +375,83 @@ pub const Session = struct {
             error.UnsupportedType => ctx.fail(create.query.span, "a view cannot have a column of this type yet", .{}),
             else => ctx.fail(statement.span, "cannot write the view", .{}),
         };
+    }
+
+    fn alterTable(arena: Allocator, files: *Files, statement: sql.ast.Statement, now_ms: i64, ctx: *exec.Context) RunError!void {
+        const alter = statement.kind.alter_table;
+        if (alter.name.len != 1) return ctx.fail(alter.name[0].span, "a table name of more than one part is not supported yet", .{});
+        const name = alter.name[0];
+        const change: Files.Change = switch (alter.change) {
+            .add_column => |add| blk: {
+                if (add.column.default != null) return ctx.fail(add.column.name.span, "DEFAULT is not supported yet", .{});
+                if (add.column.generated != null) return ctx.fail(add.column.name.span, "GENERATED is not supported yet", .{});
+                if (add.column.not_null) return ctx.fail(add.column.name.span, "a new column cannot be NOT NULL", .{});
+                if (add.column.constraints.len > 0) return ctx.fail(add.column.name.span, "constraints are not supported yet", .{});
+                const t = switch (plan.coerce.fromSql(arena, add.column.type) catch return error.OutOfMemory) {
+                    .type => |t| t,
+                    .unknown => |unknown| return ctx.fail(add.column.type.span, "{s} is not supported yet", .{unknown}),
+                };
+                switch (t) {
+                    .list, .@"struct", .map => return ctx.fail(add.column.type.span, "a nested column is not supported yet", .{}),
+                    else => {},
+                }
+                break :blk .{ .add = .{ .name = add.column.name.text, .type = t, .nullable = true } };
+            },
+            .drop_column => |drop| .{ .drop = drop.name.text },
+            .rename_column => |ren| .{ .rename = .{ .from = ren.from.text, .to = ren.to.text } },
+            else => return ctx.fail(statement.span, "only ADD, DROP and RENAME COLUMN can run yet", .{}),
+        };
+        const found = files.catalog().table(arena, &.{name.text}) catch return error.OutOfMemory;
+        if (found) |table| {
+            if (table.view != null) return ctx.fail(name.span, "{s} is a view, and only tables can be altered", .{name.text});
+            switch (alter.change) {
+                .add_column => |add| if (findColumn(table.columns, add.column.name.text)) |existing| {
+                    if (add.if_not_exists) return;
+                    return ctx.fail(add.column.name.span, "the table already has a column {s}", .{existing.name});
+                },
+                .drop_column => |drop| {
+                    if (findColumn(table.columns, drop.name.text) == null) {
+                        if (drop.if_exists) return;
+                        return ctx.fail(drop.name.span, "the table has no column {s}", .{drop.name.text});
+                    }
+                    if (table.columns.len == 1) return ctx.fail(drop.name.span, "cannot drop {s}: it is the only column", .{drop.name.text});
+                },
+                .rename_column => |ren| {
+                    const from_col = findColumn(table.columns, ren.from.text) orelse return ctx.fail(ren.from.span, "the table has no column {s}", .{ren.from.text});
+                    if (findColumn(table.columns, ren.to.text)) |existing| {
+                        if (!std.ascii.eqlIgnoreCase(from_col.name, existing.name)) return ctx.fail(ren.to.span, "the table already has a column {s}", .{existing.name});
+                    }
+                },
+                else => unreachable,
+            }
+        } else {
+            if (alter.if_exists) return;
+            return ctx.fail(name.span, "there is no table {s}", .{name.text});
+        }
+        files.alterTable(name.text, change, now_ms) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.NoSuchTable => if (alter.if_exists) {} else ctx.fail(name.span, "there is no table {s}", .{name.text}),
+            error.IsView => ctx.fail(name.span, "{s} is a view, and only tables can be altered", .{name.text}),
+            error.Changed => ctx.fail(name.span, "the table {s} was changed by somebody else in the meantime", .{name.text}),
+            error.ColumnExists => switch (alter.change) {
+                .add_column => |add| if (add.if_not_exists) {} else ctx.fail(add.column.name.span, "the table already has a column {s}", .{add.column.name.text}),
+                .rename_column => |ren| ctx.fail(ren.to.span, "the table already has a column {s}", .{ren.to.text}),
+                else => unreachable,
+            },
+            error.NoColumn => switch (alter.change) {
+                .drop_column => |drop| if (drop.if_exists) {} else ctx.fail(drop.name.span, "the table has no column {s}", .{drop.name.text}),
+                .rename_column => |ren| ctx.fail(ren.from.span, "the table has no column {s}", .{ren.from.text}),
+                else => unreachable,
+            },
+            error.ColumnUsed => ctx.fail(statement.span, "cannot drop the column: it is the only column or used by the table", .{}),
+            error.UnsupportedType => ctx.fail(statement.span, "this column type is not supported yet", .{}),
+            else => ctx.fail(statement.span, "cannot alter the table", .{}),
+        };
+    }
+
+    fn findColumn(columns: []const types.DataType.Field, name: []const u8) ?types.DataType.Field {
+        for (columns) |column| if (std.ascii.eqlIgnoreCase(column.name, name)) return column;
+        return null;
     }
 
     /// It becomes the name of a folder.

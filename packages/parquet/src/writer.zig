@@ -30,6 +30,8 @@ pub const Options = struct {
     /// Columns that get a bloom filter, by position. Of a nested column all
     /// parts get one. Booleans never do.
     bloom_filters: []const usize = &.{},
+    /// One for each column. Without them they are counted from 1.
+    field_ids: ?[]const i32 = null,
 };
 
 /// Rows that are taken from a batch at once. Pages end between them.
@@ -72,8 +74,9 @@ pub const Writer = struct {
             field.name = try arena.dupe(u8, field.name);
             field.type = try field.type.dupe(arena);
             field.metadata = null;
+            const at = elements.list.items.len;
             try elements.add(field.name, field.type, field.nullable);
-            elements.list.items[elements.list.items.len - 1].field_id = @intCast(i + 1);
+            elements.list.items[at].field_id = if (options.field_ids) |ids| ids[i] else @intCast(i + 1);
         }
         // Parsed like a file's schema, so that the levels are what readers expect
         const columns = schema.columns(arena, elements.list.items) catch |err| return switch (err) {

@@ -33,6 +33,13 @@ pub const Snapshot = struct {
 pub const Table = struct {
     arena: std.heap.ArenaAllocator,
     columns: []const DataType.Field,
+    /// The field ids of the columns. They stay when a column gets another name.
+    ids: []const i32,
+    schema_id: i64,
+    /// All schemas that the table has or had
+    schemas: []const std.json.Value,
+    /// No column ever had a higher field id
+    last_id: i32,
     files: []const []const u8,
     format_version: i64,
     uuid: []const u8,
@@ -51,6 +58,10 @@ pub const Table = struct {
         var table: Table = .{
             .arena = .init(gpa),
             .columns = &.{},
+            .ids = &.{},
+            .schema_id = 0,
+            .schemas = &.{},
+            .last_id = 0,
             .files = &.{},
             .format_version = 0,
             .uuid = "",
@@ -69,8 +80,8 @@ pub const Table = struct {
         table.format_version = format_version;
         table.uuid = stringField(root.object, "table-uuid") orelse "";
         table.sequence = intField(root.object, "last-sequence-number") orelse 0;
-        const schema_id = intField(root.object, "current-schema-id") orelse 0;
-        table.columns = try readSchema(arena, root.object, schema_id);
+        table.schemas = try schemasOf(arena, root.object);
+        table.schema_id = intField(root.object, "current-schema-id") orelse 0;
         const current_id = intField(root.object, "current-snapshot-id") orelse -1;
         const snapshot_id = version orelse current_id;
         table.snapshot_id = snapshot_id;
@@ -90,8 +101,15 @@ pub const Table = struct {
                 .manifest_list = list,
             };
             n += 1;
-            if (id == snapshot_id) manifest_list = list;
+            if (id != snapshot_id) continue;
+            manifest_list = list;
+            // Without a version the table has its newest columns, also if they are
+            // newer than its rows
+            if (version != null) table.schema_id = intField(item.object, "schema-id") orelse table.schema_id;
         }
+        table.columns, table.ids = try readSchema(arena, table.schemas, table.schema_id);
+        table.last_id = std.math.cast(i32, intField(root.object, "last-column-id") orelse 0) orelse return error.Corrupt;
+        for (table.ids) |id| table.last_id = @max(table.last_id, id);
         table.snapshots = kept[0..n];
         table.snapshot_values = snapshots.array.items;
         if (snapshot_id < 0) return table;
@@ -111,6 +129,29 @@ pub fn readMetadata(arena: Allocator, store: storage.Storage, prefix: []const u8
     const bytes = try readAll(arena, store, try findMetadata(arena, store, prefix), max_metadata);
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Corrupt;
     return if (root == .object) root.object else error.Corrupt;
+}
+
+pub const Root = struct { object: std.json.ObjectMap, hint: ?storage.ETag };
+
+/// The metadata of a table or view, to change it. Null if nothing is there.
+pub fn openRoot(arena: Allocator, store: storage.Storage, prefix: []const u8) Error!?Root {
+    // Before the metadata, so that a change in between is noticed
+    const hint: ?storage.ETag = if (store.open(try hintKey(arena, prefix))) |object| blk: {
+        defer object.close();
+        break :blk object.etag;
+    } else |err| switch (err) {
+        error.NotFound => null,
+        else => |e| return e,
+    };
+    const object = readMetadata(arena, store, prefix) catch |err| switch (err) {
+        error.NotIceberg => return null,
+        else => |e| return e,
+    };
+    return .{ .object = object, .hint = hint };
+}
+
+pub fn hintKey(arena: Allocator, prefix: []const u8) Allocator.Error![]const u8 {
+    return join(arena, prefix, "metadata/version-hint.text");
 }
 
 pub fn isView(root: std.json.ObjectMap) bool {
@@ -197,21 +238,32 @@ fn readManifest(arena: Allocator, store: storage.Storage, prefix: []const u8, ke
     }
 }
 
-fn readSchema(arena: Allocator, root: std.json.ObjectMap, schema_id: i64) Error![]const DataType.Field {
-    const schemas = root.get("schemas") orelse root.get("schema") orelse return error.Corrupt;
-    var schema_obj: ?std.json.ObjectMap = null;
-    if (schemas == .array) {
-        for (schemas.array.items) |item| {
-            if (item != .object) return error.Corrupt;
-            if ((intField(item.object, "schema-id") orelse 0) == schema_id) schema_obj = item.object;
-        }
-    } else if (schemas == .object) schema_obj = schemas.object;
-    const schema = schema_obj orelse return error.Corrupt;
+pub fn schemasOf(arena: Allocator, root: std.json.ObjectMap) Error![]const std.json.Value {
+    const schemas = root.get("schemas") orelse {
+        // Of format version 1
+        const only = root.get("schema") orelse return error.Corrupt;
+        return arena.dupe(std.json.Value, &.{only});
+    };
+    return if (schemas == .array) schemas.array.items else error.Corrupt;
+}
+
+pub fn findSchema(schemas: []const std.json.Value, schema_id: i64) error{Corrupt}!std.json.ObjectMap {
+    for (schemas) |item| {
+        if (item != .object) return error.Corrupt;
+        if ((intField(item.object, "schema-id") orelse 0) == schema_id) return item.object;
+    }
+    return error.Corrupt;
+}
+
+fn readSchema(arena: Allocator, schemas: []const std.json.Value, schema_id: i64) Error!struct { []const DataType.Field, []const i32 } {
+    const schema = try findSchema(schemas, schema_id);
     const fields_json = schema.get("fields") orelse return error.Corrupt;
     if (fields_json != .array) return error.Corrupt;
     const fields = try arena.alloc(DataType.Field, fields_json.array.items.len);
-    for (fields_json.array.items, fields) |item, *field| {
+    const ids = try arena.alloc(i32, fields.len);
+    for (fields_json.array.items, fields, ids) |item, *field, *id| {
         if (item != .object) return error.Corrupt;
+        id.* = std.math.cast(i32, intField(item.object, "id") orelse return error.Corrupt) orelse return error.Corrupt;
         const name = stringField(item.object, "name") orelse return error.Corrupt;
         const required = switch (item.object.get("required") orelse std.json.Value{ .bool = false }) {
             .bool => |b| b,
@@ -223,7 +275,7 @@ fn readSchema(arena: Allocator, root: std.json.ObjectMap, schema_id: i64) Error!
             .nullable = !required,
         };
     }
-    return fields;
+    return .{ fields, ids };
 }
 
 fn icebergType(arena: Allocator, value: std.json.Value) Error!DataType {

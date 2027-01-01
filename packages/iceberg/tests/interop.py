@@ -74,6 +74,93 @@ def compare_views(env: dict[str, str], ref: duckdb.DuckDBPyConnection) -> None:
                     raise SystemExit(f"{sql}\n scalake {got}\n duckdb {expected}")
 
 
+def compare_schema_evolution(
+    env: dict[str, str], con: duckdb.DuckDBPyConnection, written: Path
+) -> None:
+    def run(sql: str, threads: int = 1) -> list[dict]:
+        ran = subprocess.run(
+            [str(SCALAKE), "sql", "--rows", "0", "--threads", str(threads), "--format", "json", sql],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if ran.returncode != 0:
+            raise SystemExit(f"{sql}\n{ran.stderr or ran.stdout}")
+        return [json.loads(line) for line in ran.stdout.splitlines() if line]
+
+    def snap() -> int:
+        table = written / "evolved"
+        hint = (table / "metadata" / "version-hint.text").read_text().strip()
+        return json.loads((table / "metadata" / f"{hint}.metadata.json").read_text())[
+            "current-snapshot-id"
+        ]
+
+    ref = duckdb.connect()
+    steps = [
+        [
+            "create table evolved (id int, label text, note text)",
+            "insert into evolved values (1, 'a', 'first'), (2, 'b', 'second')",
+        ],
+        [
+            "alter table evolved add column score int",
+            "insert into evolved values (3, 'c', 'third', 300), (4, 'd', null, null)",
+        ],
+        [
+            "alter table evolved rename column label to tag",
+            "alter table evolved drop column note",
+            "insert into evolved values (5, 'e', 500)",
+        ],
+        [
+            "alter table evolved add column note text",
+            "alter table evolved rename column id to item_id",
+            "update evolved set score = 99 where score is null",
+            "delete from evolved where item_id = 2",
+        ],
+    ]
+    versions: list[tuple[int, list[str], list[tuple]]] = []
+    for i, stmts in enumerate(steps):
+        for stmt in stmts:
+            run(stmt)
+            ref.execute(stmt)
+        order_col = "item_id" if i == 3 else "id"
+        cols = [d[0] for d in ref.execute("select * from evolved limit 0").description]
+        rows = ref.execute(f"select * from evolved order by {order_col}").fetchall()
+        versions.append((snap(), cols, rows))
+
+    table = written / "evolved"
+    latest_cols, latest_rows = versions[-1][1], versions[-1][2]
+    duck_latest = con.execute(
+        f"SELECT {', '.join(latest_cols)} FROM iceberg_scan('{table}') ORDER BY item_id"
+    ).fetchall()
+    if duck_latest != latest_rows:
+        raise SystemExit(f"duckdb iceberg_scan differs:\n duckdb {duck_latest}\n expected {latest_rows}")
+
+    for threads in (1, 4):
+        got = [
+            tuple(row[c] for c in latest_cols)
+            for row in run("select * from evolved order by item_id", threads=threads)
+        ]
+        if got != latest_rows:
+            raise SystemExit(f"evolved rows differ (threads={threads}):\n scalake {got}\n expected {latest_rows}")
+
+        filtered = [
+            row["item_id"]
+            for row in run("select item_id from evolved where score = 300 order by item_id", threads=threads)
+        ]
+        if filtered != [3]:
+            raise SystemExit(f"filtered evolved rows differ (threads={threads}): {filtered}")
+
+    for sid, cols, expected in versions:
+        order_col = cols[0]
+        got = [
+            tuple(row[c] for c in cols)
+            for row in run(f"select * from evolved version as of {sid} order by {order_col}")
+        ]
+        if got != expected:
+            raise SystemExit(f"version {sid} differs:\n scalake {got}\n expected {expected}")
+
+
 def main() -> None:
     if not SCALAKE.exists():
         raise SystemExit(f"build the binary first: {SCALAKE}")
@@ -271,7 +358,8 @@ def main() -> None:
                 f"dml rows differ:\n scalake {scalake_dml}\n duckdb {duck_dml}\n expected {expect_dml}"
             )
         compare_views(env, ref)
-    print("iceberg rows and views match DuckDB")
+        compare_schema_evolution(env, con, written)
+    print("iceberg rows, views and schema evolution match DuckDB")
 
 
 if __name__ == "__main__":
