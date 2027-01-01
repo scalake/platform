@@ -348,6 +348,46 @@ test "explain analyze runs the query and counts" {
     try expectRun(&.{ "sql", "explain analyze select 1 / 0 + cast('x' as int)" }, .{ .code = 1, .stderr = "x" });
 }
 
+test "optimize compacts small files while keeping time travel and refusing unsupported cases" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const program = buffer[0..try std.Io.Dir.cwd().realPathFile(testing.io, exe, &buffer)];
+
+    const setup =
+        \\"$0" sql "create table t (a int, b text); insert into t values (1, 'one'); insert into t values (2, 'two'); insert into t values (3, 'three')" &&
+        \\id=$(sed 's/.*"current-snapshot-id":\([0-9]*\).*/\1/' "warehouse/t/metadata/$(cat warehouse/t/metadata/version-hint.text).metadata.json") &&
+        \\before_files=$(ls -1 warehouse/t/data/*.parquet | wc -l | tr -d ' ') &&
+        \\"$0" sql "alter table t add column c int; alter table t rename column b to label; insert into t values (4, 'four', 40)" &&
+        \\"$0" sql "optimize t; optimize table t" &&
+        \\after_snap=$(cat warehouse/t/metadata/version-hint.text) &&
+        \\"$0" sql --format csv "select * from t order by a; select * from t version as of $id order by a" &&
+        \\echo "before=$before_files"
+    ;
+    const result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "sh", "-c", setup, program }, .cwd = .{ .dir = tmp.dir } });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    try testing.expectEqualStrings("", result.stderr);
+    try testing.expectEqualStrings("a,label,c\n1,one,\n2,two,\n3,three,\n4,four,40\na,b\n1,one\n2,two\n3,three\nbefore=3\n", result.stdout);
+
+    // Check current snapshot points to 1 data file (manifest count / summary)
+    const meta_name = try tmp.dir.readFileAlloc(testing.io, "warehouse/t/metadata/version-hint.text", testing.allocator, .limited(256));
+    defer testing.allocator.free(meta_name);
+    const meta_path = try std.fmt.allocPrint(testing.allocator, "warehouse/t/metadata/{s}.metadata.json", .{std.mem.trim(u8, meta_name, " \t\r\n")});
+    defer testing.allocator.free(meta_path);
+    const meta_json = try tmp.dir.readFileAlloc(testing.io, meta_path, testing.allocator, .limited(1024 * 1024));
+    defer testing.allocator.free(meta_json);
+    try expectStream("\"operation\":\"replace\"", meta_json);
+    try expectStream("\"total-data-files\":\"1\"", meta_json);
+
+    // Refusals
+    try expectScript(two_rows ++ "explain optimize t", .{ .code = 1, .stderr = "EXPLAIN is for queries" });
+    try expectScript(two_rows ++ "optimize t where a = 1", .{ .code = 1, .stderr = "WHERE" });
+    try expectScript(two_rows ++ "optimize s.t", .{ .code = 1, .stderr = "a table name of more than one part is not supported yet" });
+    try expectScript(two_rows ++ "optimize missing_table", .{ .code = 1, .stderr = "there is no table missing_table" });
+    try expectScript(two_rows ++ "create view v as select a from t; optimize v", .{ .code = 1, .stderr = "v is a view" });
+}
+
 test "only pages from this computer get the token of the server" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});

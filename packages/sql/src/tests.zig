@@ -75,6 +75,11 @@ test "definitions and changes" {
         .{ "select * from notes version", "SELECT * FROM notes AS version" },
         .{ "select * from a version join b on true", "SELECT * FROM (a AS version JOIN b ON TRUE)" },
         .{ "select row_number() ignore nulls over w, first(a ignore nulls) from t", "SELECT row_number() IGNORE NULLS OVER w, first(a IGNORE NULLS) FROM t" },
+        .{ "optimize notes", "OPTIMIZE notes" },
+        .{ "optimize table s.notes", "OPTIMIZE s.notes" },
+        .{ "optimize table notes where id > 1", "OPTIMIZE notes WHERE id > 1" },
+        .{ "explain optimize notes", "EXPLAIN OPTIMIZE notes" },
+        .{ "select optimize from optimize", "SELECT \"optimize\" FROM \"optimize\"" },
     });
 }
 

@@ -161,6 +161,97 @@ def compare_schema_evolution(
             raise SystemExit(f"version {sid} differs:\n scalake {got}\n expected {expected}")
 
 
+def compare_compaction(
+    env: dict[str, str], con: duckdb.DuckDBPyConnection, written: Path
+) -> None:
+    def run(sql: str) -> list[dict]:
+        ran = subprocess.run(
+            [str(SCALAKE), "sql", "--rows", "0", "--format", "json", sql],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if ran.returncode != 0:
+            raise SystemExit(f"{sql}\n{ran.stderr or ran.stdout}")
+        return [json.loads(line) for line in ran.stdout.splitlines() if line]
+
+    def metadata() -> dict:
+        table = written / "compact_test"
+        hint = (table / "metadata" / "version-hint.text").read_text().strip()
+        return json.loads((table / "metadata" / f"{hint}.metadata.json").read_text())
+
+    ref = duckdb.connect()
+    for stmt in (
+        "create table compact_test (id int, label text)",
+        "insert into compact_test values (1, 'one'), (2, 'two')",
+        "insert into compact_test values (3, 'three')",
+        "insert into compact_test values (4, 'four')",
+    ):
+        run(stmt)
+        ref.execute(stmt)
+
+    pre_snap = metadata()["current-snapshot-id"]
+    pre_cols = [d[0] for d in ref.execute("select * from compact_test limit 0").description]
+    pre_rows = ref.execute("select * from compact_test order by id").fetchall()
+
+    for stmt in (
+        "alter table compact_test add column score int",
+        "alter table compact_test rename column label to tag",
+        "insert into compact_test values (5, 'five', 50)",
+    ):
+        run(stmt)
+        ref.execute(stmt)
+
+    before_meta = metadata()
+    before_snap = next(
+        s for s in before_meta["snapshots"] if s["snapshot-id"] == before_meta["current-snapshot-id"]
+    )
+    if int(before_snap["summary"]["total-data-files"]) <= 1:
+        raise SystemExit(f"expected multiple data files before compaction: {before_snap['summary']}")
+
+    run("optimize compact_test")
+
+    after_meta = metadata()
+    after_snap = next(
+        s for s in after_meta["snapshots"] if s["snapshot-id"] == after_meta["current-snapshot-id"]
+    )
+    if after_snap["summary"].get("operation") != "replace":
+        raise SystemExit(f"expected replace operation after compaction: {after_snap['summary']}")
+    if after_snap["summary"].get("total-data-files") != "1":
+        raise SystemExit(f"expected 1 data file after compaction: {after_snap['summary']}")
+
+    table = written / "compact_test"
+    latest_cols = [d[0] for d in ref.execute("select * from compact_test limit 0").description]
+    latest_rows = ref.execute("select * from compact_test order by id").fetchall()
+
+    duck_latest = con.execute(
+        f"SELECT {', '.join(latest_cols)} FROM iceberg_scan('{table}') ORDER BY id"
+    ).fetchall()
+    if duck_latest != latest_rows:
+        raise SystemExit(f"duckdb compacted rows differ:\n duckdb {duck_latest}\n expected {latest_rows}")
+
+    got_latest = [
+        tuple(row[c] for c in latest_cols)
+        for row in run("select * from compact_test order by id")
+    ]
+    if got_latest != latest_rows:
+        raise SystemExit(f"scalake compacted rows differ:\n scalake {got_latest}\n expected {latest_rows}")
+
+    got_pre = [
+        tuple(row[c] for c in pre_cols)
+        for row in run(f"select * from compact_test version as of {pre_snap} order by id")
+    ]
+    if got_pre != pre_rows:
+        raise SystemExit(f"scalake pre-compact snapshot {pre_snap} differs:\n scalake {got_pre}\n expected {pre_rows}")
+
+    duck_pre = con.execute(
+        f"SELECT {', '.join(pre_cols)} FROM iceberg_scan('{table}', snapshot_from_id = {pre_snap}) ORDER BY id"
+    ).fetchall()
+    if duck_pre != pre_rows:
+        raise SystemExit(f"duckdb pre-compact snapshot {pre_snap} differs:\n duckdb {duck_pre}\n expected {pre_rows}")
+
+
 def main() -> None:
     if not SCALAKE.exists():
         raise SystemExit(f"build the binary first: {SCALAKE}")
@@ -359,7 +450,8 @@ def main() -> None:
             )
         compare_views(env, ref)
         compare_schema_evolution(env, con, written)
-    print("iceberg rows, views and schema evolution match DuckDB")
+        compare_compaction(env, con, written)
+    print("iceberg rows, views, schema evolution and compaction match DuckDB")
 
 
 if __name__ == "__main__":

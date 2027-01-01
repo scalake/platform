@@ -75,6 +75,11 @@ pub fn statement(w: *Writer, s: ast.Statement) Error!void {
             try w.writeAll("TRUNCATE TABLE ");
             try path(w, t);
         },
+        .optimize => |o| {
+            try w.writeAll("OPTIMIZE ");
+            try path(w, o.table);
+            try clause(w, " WHERE ", o.where);
+        },
     }
 }
 

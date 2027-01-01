@@ -132,6 +132,24 @@ pub const Files = struct {
     }
 
     pub const Change = iceberg.write.Change;
+    pub const CompactOptions = iceberg.write.CompactOptions;
+    pub const CompactResult = iceberg.write.CompactResult;
+
+    pub fn compactTable(f: *Files, name: []const u8, options: CompactOptions, now_ms: i64) !CompactResult {
+        const folder = try std.fmt.allocPrint(f.gpa, "{s}/{s}", .{ f.warehouse, name });
+        defer f.gpa.free(folder);
+        const place = f.places.table(folder) catch |err| return switch (err) {
+            error.NotFound => error.NoSuchTable,
+            else => error.CatalogFailed,
+        };
+        const location = absoluteLocation(f, folder) catch return error.NoSuchTable;
+        defer f.gpa.free(location);
+        return iceberg.write.compact(f.gpa, f.io, place.store, place.pattern, location, options, now_ms) catch |err| return switch (err) {
+            error.NotIceberg, error.MissingFile => error.NoSuchTable,
+            error.IsView, error.Changed, error.UnsupportedVersion, error.UnsupportedPartition, error.UnsupportedDeletes, error.UnsupportedFormat, error.UnsupportedType, error.SchemaMismatch, error.OutOfMemory => |e| e,
+            else => error.CatalogFailed,
+        };
+    }
 
     pub fn alterTable(f: *Files, name: []const u8, change: Change, now_ms: i64) !void {
         const folder = try std.fmt.allocPrint(f.gpa, "{s}/{s}", .{ f.warehouse, name });

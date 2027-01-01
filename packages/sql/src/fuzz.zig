@@ -14,7 +14,7 @@ const pieces = [_][]const u8{
     "date", "timestamp", "time", "zone", "at", "collate", "array", "row", "map", "struct", "lambda", "over", "partition by", "rows", "range", "unbounded", "preceding", "current row", "following",
     "filter", "within group", "ignore nulls", "nulls first", "desc", "grouping sets", "rollup", "cube", "window", "qualify", "exclude", "replace", "rename", "fetch first", "only",
     "create table", "create view", "create schema", "if not exists", "drop table", "alter table", "add column", "rename column", "to", "type", "set", "default", "not null", "primary key", "references", "check", "constraint",
-    "insert into", "overwrite", "update", "delete from", "merge into", "matched", "do nothing", "truncate", "explain", "analyze", "partitioned by", "comment",
+    "insert into", "overwrite", "update", "delete from", "merge into", "matched", "do nothing", "truncate", "optimize", "explain", "analyze", "partitioned by", "comment",
     "a", "b", "t", "u", "f", "int", "varchar", "\"q q\"", "`b`", "é", "1", "2.5", "1e3", "0x1F", "'x'", "'it''s'", "E'\\n'", "$$d$$", "x'0f'", "?", "$1", "day", "'1 day'",
     "(", ")", "(", ")", "(", ")", "[", "]", "{", "}", ",", ",", ",", ";", ".", ":", "::", "=>", "=", "<>", "<", ">=", "+", "-", "*", "*", "/", "//", "%", "^", "**", "||", "|", "&", "<<", "~", "!~", "->", "->>",
     "-- c\n", "/* c */", "/*", "'", "\"", "#", "\\", "\x00", "\n",

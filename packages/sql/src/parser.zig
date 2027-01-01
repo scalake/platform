@@ -1811,6 +1811,7 @@ const Parser = struct {
                 _ = p.accept(.table);
                 break :blk .{ .truncate = try p.readPath() };
             },
+            .optimize => try p.optimize(),
             else => return p.unexpected("a statement"),
         };
         return .{ .span = p.since(start), .kind = kind };
@@ -2066,6 +2067,14 @@ const Parser = struct {
         if (clauses.items.len == 0) return p.unexpected("WHEN");
         return .{ .merge = .{ .table = target, .alias = target_alias, .source = source, .on = on, .clauses = clauses.items } };
     }
+
+    fn optimize(p: *Parser) Failure!ast.Statement.Kind {
+        _ = p.advance();
+        _ = p.accept(.table);
+        const target = try p.readPath();
+        const where: ?*const ast.Expr = if (p.accept(.where)) try p.new(try p.expression()) else null;
+        return .{ .optimize = .{ .table = target, .where = where } };
+    }
 };
 
 /// The keyword that `t` is one or two typing errors away from.
@@ -2073,7 +2082,7 @@ fn likeKeyword(t: Token, source: []const u8) ?[]const u8 {
     if (t.kind != .word or t.keyword != null) return null;
     const text = t.text(source);
     if (text.len < 3 or text.len > 10) return null;
-    const words = [_][]const u8{ "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "QUALIFY", "JOIN", "INNER", "LEFT", "USING", "CREATE", "INSERT", "UPDATE", "DELETE", "TABLE", "VALUES", "BETWEEN", "DISTINCT", "WITH", "ALTER", "TRUNCATE", "EXPLAIN" };
+    const words = [_][]const u8{ "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "QUALIFY", "JOIN", "INNER", "LEFT", "USING", "CREATE", "INSERT", "UPDATE", "DELETE", "TABLE", "VALUES", "BETWEEN", "DISTINCT", "WITH", "ALTER", "TRUNCATE", "EXPLAIN", "OPTIMIZE" };
     var best: ?[]const u8 = null;
     var least: usize = if (text.len <= 5) 2 else 3;
     for (words) |word| {

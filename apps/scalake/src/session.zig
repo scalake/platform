@@ -106,12 +106,12 @@ pub const Session = struct {
     fn rows(s: *Session, arena: Allocator, source: []const u8, statement: sql.ast.Statement, ctx: *exec.Context, progress: *Progress, started: Io.Timestamp) RunError!void {
         const explains = statement.kind == .explain;
         const inner = if (explains) statement.kind.explain.statement.* else statement;
-        if (inner.kind == .create_table or inner.kind == .insert or inner.kind == .update or inner.kind == .delete or inner.kind == .merge or inner.kind == .create_view or inner.kind == .drop or inner.kind == .alter_table) {
+        if (inner.kind == .create_table or inner.kind == .insert or inner.kind == .update or inner.kind == .delete or inner.kind == .merge or inner.kind == .create_view or inner.kind == .drop or inner.kind == .alter_table or inner.kind == .optimize) {
             if (explains) return ctx.fail(statement.span, "EXPLAIN is for queries", .{});
             return s.writeTable(arena, source, inner, ctx);
         }
         if (inner.kind != .query) {
-            return ctx.fail(statement.span, "only queries, CREATE TABLE, ALTER TABLE, INSERT, UPDATE, DELETE, MERGE, CREATE VIEW, DROP VIEW and EXPLAIN can run yet", .{});
+            return ctx.fail(statement.span, "only queries, CREATE TABLE, ALTER TABLE, INSERT, UPDATE, DELETE, MERGE, CREATE VIEW, DROP VIEW, OPTIMIZE and EXPLAIN can run yet", .{});
         }
         var files: Files = .init(s.gpa, s.io, s.environ);
         defer files.deinit();
@@ -302,6 +302,24 @@ pub const Session = struct {
             },
             .alter_table => {
                 try alterTable(arena, &files, statement, now_ms, ctx);
+            },
+            .optimize => |opt| {
+                if (opt.table.len != 1) return ctx.fail(opt.table[0].span, "a table name of more than one part is not supported yet", .{});
+                if (opt.where != null) return ctx.fail(statement.span, "OPTIMIZE ... WHERE is not supported yet", .{});
+                const name = opt.table[0];
+                _ = files.compactTable(name.text, .{}, now_ms) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.NoSuchTable => ctx.fail(name.span, "there is no table {s}", .{name.text}),
+                    error.IsView => ctx.fail(name.span, "{s} is a view, and only tables can be optimized", .{name.text}),
+                    error.Changed => ctx.fail(name.span, "the table {s} was changed by somebody else in the meantime", .{name.text}),
+                    error.UnsupportedPartition => ctx.fail(statement.span, "partitioned tables cannot be compacted yet", .{}),
+                    error.UnsupportedDeletes => ctx.fail(statement.span, "tables with delete files cannot be compacted yet", .{}),
+                    error.UnsupportedVersion => ctx.fail(statement.span, "only Iceberg v2 tables can be compacted yet", .{}),
+                    error.UnsupportedFormat => ctx.fail(statement.span, "only Parquet data files can be compacted yet", .{}),
+                    error.UnsupportedType => ctx.fail(statement.span, "this column type is not supported yet", .{}),
+                    error.SchemaMismatch => ctx.fail(statement.span, "the files do not match the table schema", .{}),
+                    else => ctx.fail(statement.span, "cannot compact the table", .{}),
+                };
             },
             .drop => |drop| {
                 if (drop.what != .view) return ctx.fail(statement.span, "only DROP VIEW can run yet", .{});

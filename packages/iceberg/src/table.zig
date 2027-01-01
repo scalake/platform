@@ -255,7 +255,7 @@ pub fn findSchema(schemas: []const std.json.Value, schema_id: i64) error{Corrupt
     return error.Corrupt;
 }
 
-fn readSchema(arena: Allocator, schemas: []const std.json.Value, schema_id: i64) Error!struct { []const DataType.Field, []const i32 } {
+pub fn readSchema(arena: Allocator, schemas: []const std.json.Value, schema_id: i64) Error!struct { []const DataType.Field, []const i32 } {
     const schema = try findSchema(schemas, schema_id);
     const fields_json = schema.get("fields") orelse return error.Corrupt;
     if (fields_json != .array) return error.Corrupt;
@@ -306,7 +306,7 @@ fn icebergType(arena: Allocator, value: std.json.Value) Error!DataType {
     return error.UnsupportedType;
 }
 
-fn resolve(arena: Allocator, prefix: []const u8, path: []const u8) Error![]const u8 {
+pub fn resolve(arena: Allocator, prefix: []const u8, path: []const u8) Error![]const u8 {
     var rest = path;
     if (std.mem.startsWith(u8, rest, "file:")) {
         rest = rest[5..];

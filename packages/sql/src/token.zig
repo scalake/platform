@@ -105,7 +105,7 @@ const free = [_][]const u8{
     "action", "add", "alter", "always", "analyze", "array", "between", "cascade", "column", "columns", "comment", "cube", "current", "data", "date",
     "day", "delete", "do", "drop", "escape", "exclude", "exists", "explain", "extract", "filter", "first", "following", "groups",
     "grouping", "if", "ignore", "insert", "interval", "key", "last", "local", "matched", "materialized", "merge", "name", "next", "no",
-    "nothing", "nulls", "others", "over", "overwrite", "partition", "partitioned", "position", "preceding", "precision", "range", "recursive",
+    "nothing", "nulls", "optimize", "others", "over", "overwrite", "partition", "partitioned", "position", "preceding", "precision", "range", "recursive",
     "rename", "replace", "respect", "restrict", "rollup", "row", "rows", "schema", "set", "sets", "source", "substring", "target", "temp", "temporary",
     "ties", "time", "timestamp", "trim", "truncate", "type", "unbounded", "unknown", "update", "values", "varying", "view", "within",
     "without", "zone",

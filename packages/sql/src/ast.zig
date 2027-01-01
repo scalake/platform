@@ -246,6 +246,7 @@ pub const Statement = struct {
         delete: struct { table: Path, alias: ?Name, using: []const Table, where: ?*const Expr },
         merge: Merge,
         truncate: Path,
+        optimize: struct { table: Path, where: ?*const Expr = null },
     };
 };
 
