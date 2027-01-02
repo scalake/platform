@@ -48,10 +48,29 @@ fn writeToken(io: Io, path: []const u8, token: []const u8) !void {
     try file.writeStreamingAll(io, token);
 }
 
+pub fn validToken(identity: Identity, token: []const u8) bool {
+    if (token.len == 0 or token.len != identity.token.len) return false;
+    var diff: u8 = 0;
+    for (token, identity.token) |a, b| diff |= a ^ b;
+    return diff == 0;
+}
+
 pub fn authorized(identity: Identity, header: ?[]const u8) bool {
     const value = header orelse return false;
     const prefix = "Bearer ";
     if (value.len <= prefix.len) return false;
     if (!std.ascii.startsWithIgnoreCase(value, prefix)) return false;
-    return std.mem.eql(u8, value[prefix.len..], identity.token);
+    return validToken(identity, value[prefix.len..]);
+}
+
+test validToken {
+    const id: Identity = .{ .user = "eva", .token = "0123456789abcdef0123456789abcdef" };
+    try std.testing.expect(validToken(id, "0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!validToken(id, ""));
+    try std.testing.expect(!validToken(id, "0123456789abcdef"));
+    try std.testing.expect(!validToken(id, "0123456789abcdef0123456789abcdee"));
+    try std.testing.expect(authorized(id, "Bearer 0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(authorized(id, "bearer 0123456789abcdef0123456789abcdef"));
+    try std.testing.expect(!authorized(id, null));
+    try std.testing.expect(!authorized(id, "Bearer wrong"));
 }

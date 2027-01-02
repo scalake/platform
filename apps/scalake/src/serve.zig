@@ -9,6 +9,7 @@ const sql_text = @import("sql");
 const storage = @import("storage");
 const types = @import("types");
 const dml = @import("dml.zig");
+const postgres = @import("postgres.zig");
 const Files = @import("files").Files;
 const Settings = @import("caching.zig").Settings;
 const Session = @import("session.zig").Session;
@@ -34,6 +35,7 @@ pub const usage =
     \\Options:
     \\  --bind ADDRESS   Address to listen on. Otherwise 127.0.0.1
     \\  --port PORT      Port to listen on. Otherwise 8080
+    \\  --pg-port PORT   PostgreSQL wire port. Also spoken on --port
     \\  --config FILE    Read bind, data directory, memory and storage keys
     \\  -h, --help       Print this text
     \\
@@ -48,9 +50,11 @@ pub const usage =
 pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, stderr: *Writer) Writer.Error!Exit {
     var bind: []const u8 = "127.0.0.1";
     var port: u16 = 8080;
+    var pg_port: ?u16 = null;
     var config_path: ?[]const u8 = null;
     var bind_set = false;
     var port_set = false;
+    var pg_port_set = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
@@ -72,6 +76,13 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
             port_set = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--pg-port")) {
+            i += 1;
+            if (i == args.len) return refuse(stderr, "--pg-port needs a number");
+            pg_port = std.fmt.parseInt(u16, args[i], 10) catch return refuse(stderr, "--pg-port is not a number");
+            pg_port_set = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--config")) {
             i += 1;
             if (i == args.len) return refuse(stderr, "--config needs a file");
@@ -91,6 +102,9 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
         };
         if (!port_set) if (loaded.port) |value| {
             port = value;
+        };
+        if (!pg_port_set) if (loaded.pg_port) |value| {
+            pg_port = value;
         };
         if (loaded.data_dir) |value| init.environ_map.put("SCALAKE_WAREHOUSE", value) catch return refuse(stderr, "out of memory");
         if (loaded.aws_access_key_id) |value| init.environ_map.put("AWS_ACCESS_KEY_ID", value) catch return refuse(stderr, "out of memory");
@@ -125,6 +139,19 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
         return .failure;
     };
     defer listener.deinit(init.io);
+
+    var pg_listener: ?Io.net.Server = null;
+    if (pg_port) |p| {
+        var pg_address = Io.net.IpAddress.parse(bind, p) catch {
+            try stderr.print("scalake serve: cannot read {s}:{d}\n", .{ bind, p });
+            return .usage;
+        };
+        pg_listener = pg_address.listen(init.io, .{}) catch {
+            try stderr.print("scalake serve: cannot listen on {s}:{d}\n", .{ bind, p });
+            return .failure;
+        };
+    }
+    defer if (pg_listener) |*l| l.deinit(init.io);
     if (init.environ_map.get("SCALAKE_ENGINE")) |value| if (value.len > 0 and std.meta.stringToEnum(Engine, value) == null) {
         return refuse(stderr, "SCALAKE_ENGINE can be scalake, auto or scaupdb");
     };
@@ -153,25 +180,125 @@ pub fn run(init: std.process.Init, args: []const []const u8, stdout: *Writer, st
             return .failure;
         };
     }
-    try stdout.print("scalake serve on http://{s}:{d} as {s}\n", .{ bind, listener.socket.address.getPort(), identity.user });
+    if (pg_listener) |*l| {
+        try stdout.print("scalake serve on http://{s}:{d} and postgres://{s}:{d} as {s}\n", .{ bind, listener.socket.address.getPort(), bind, l.socket.address.getPort(), identity.user });
+    } else {
+        try stdout.print("scalake serve on http://{s}:{d} as {s}\n", .{ bind, listener.socket.address.getPort(), identity.user });
+    }
     try stdout.flush();
 
+    var state: ServerState = .{
+        .init = init,
+        .cache = &cache,
+        .memory_limit = memory_limit,
+        .identity = identity,
+        .authdog_client = if (authdog_client) |*client| client else null,
+        .is_local = isLocal(bind),
+        .engine = std.meta.stringToEnum(Engine, init.environ_map.get("SCALAKE_ENGINE") orelse "") orelse .scalake,
+    };
+
+    var pg_thread: ?std.Thread = null;
+    if (pg_listener) |*l| {
+        pg_thread = std.Thread.spawn(.{ .stack_size = 512 << 10 }, acceptLoop, .{ &state, l, true }) catch {
+            try stderr.writeAll("scalake serve: cannot start the PostgreSQL listener thread\n");
+            return .failure;
+        };
+    }
+    defer {
+        if (pg_listener) |*l| {
+            l.deinit(init.io);
+            pg_listener = null;
+        }
+        if (pg_thread) |t| t.join();
+        for (0..max_connections) |_| state.slots.waitUncancelable(init.io);
+    }
+
+    acceptLoop(&state, &listener, false);
+    return .failure;
+}
+
+const max_connections: usize = 64;
+
+const ServerState = struct {
+    init: std.process.Init,
+    cache: *storage.Cache,
+    memory_limit: ?u64,
+    identity: identity_mod.Identity,
+    authdog_client: ?*authdog.AuthdogClient,
+    is_local: bool,
+    engine: Engine,
+    engine_mutex: Io.Mutex = .init,
+    auth_mutex: Io.Mutex = .init,
+    slots: Io.Semaphore = .{ .permits = max_connections },
+
+    fn authorizeToken(ctx: *anyopaque, token: []const u8) bool {
+        const self: *ServerState = @ptrCast(@alignCast(ctx));
+        if (self.authdog_client) |client| {
+            self.auth_mutex.lockUncancelable(self.init.io);
+            defer self.auth_mutex.unlock(self.init.io);
+            const info = client.getUserInfo(token) catch return false;
+            info.deinit();
+            return true;
+        }
+        return identity_mod.validToken(self.identity, token);
+    }
+
+    fn pgBackend(self: *ServerState) postgres.Backend {
+        return .{
+            .gpa = self.init.gpa,
+            .io = self.init.io,
+            .environ = self.init.environ_map,
+            .cache = self.cache,
+            .memory_limit = self.memory_limit,
+            .engine = self.engine,
+            .mutex = &self.engine_mutex,
+            .auth_ctx = self,
+            .authorize = authorizeToken,
+        };
+    }
+};
+
+fn acceptLoop(state: *ServerState, server: *Io.net.Server, pg_only: bool) void {
     while (true) {
-        const stream = listener.accept(init.io) catch return .failure;
-        defer stream.close(init.io);
-        handle(init, &cache, memory_limit, stream, identity, if (authdog_client) |*client| client else null, isLocal(bind)) catch {};
+        const stream = server.accept(state.init.io) catch return;
+        state.slots.waitUncancelable(state.init.io);
+        if (std.Thread.spawn(.{ .stack_size = 1 << 20 }, connectionWorker, .{ state, stream, pg_only })) |worker| {
+            worker.detach();
+        } else |_| {
+            connectionWorker(state, stream, pg_only);
+        }
     }
 }
 
-fn handle(init: std.process.Init, cache: *storage.Cache, memory_limit: ?u64, stream: Io.net.Stream, identity: identity_mod.Identity, authdog_client: ?*authdog.AuthdogClient, is_local: bool) !void {
+fn connectionWorker(state: *ServerState, stream: Io.net.Stream, pg_only: bool) void {
+    defer state.slots.post(state.init.io);
+    defer stream.close(state.init.io);
+    handle(state, stream, pg_only) catch {};
+}
+
+fn handle(state: *ServerState, stream: Io.net.Stream, pg_only: bool) !void {
+    const init = state.init;
     var in_buffer: [16 << 10]u8 = undefined;
     var out_buffer: [16 << 10]u8 = undefined;
     var reader = stream.reader(init.io, &in_buffer);
     var writer = stream.writer(init.io, &out_buffer);
+    if (pg_only) {
+        const backend = state.pgBackend();
+        postgres.serveStream(&backend, &reader.interface, &writer.interface);
+        return;
+    }
+    const first = reader.interface.peekByte() catch return;
+    if (first == 0) {
+        const backend = state.pgBackend();
+        postgres.serveStream(&backend, &reader.interface, &writer.interface);
+        return;
+    }
     var server: std.http.Server = .init(&reader.interface, &writer.interface);
     // Until one side wants to close. Waiting then would keep out everybody else.
-    while (server.reader.state == .ready) {
+    var keep_alive = true;
+    while (keep_alive and server.reader.state == .ready) {
         var request = server.receiveHead() catch return;
+        keep_alive = request.head.keep_alive;
         const target = request.head.target;
         // The library takes it for granted that a body says how long it is
         if (request.head.method.requestHasBody() and request.head.content_length == null and request.head.transfer_encoding == .none) {
@@ -184,13 +311,13 @@ fn handle(init: std.process.Init, cache: *storage.Cache, memory_limit: ?u64, str
         var headers: []const std.http.Header = &headers_buffer;
         // Reading a body overwrites the head
         var origin_buffer: [256]u8 = undefined;
-        if (authdog_client == null) {
+        if (state.authdog_client == null) {
             // The token is for whoever can ask, so a page from elsewhere must not
             const others = init.environ_map.get("SCALAKE_ORIGINS") orelse "";
             const origin = headerOf(&request, "origin");
             const wants_token = std.mem.eql(u8, target, "/v1/local-session");
             const is_known_host = isLoopback(headerOf(&request, "host") orelse "");
-            if ((origin != null and !mayAsk(origin.?, others)) or ((is_local or wants_token) and !is_known_host)) {
+            if ((origin != null and !mayAsk(origin.?, others)) or ((state.is_local or wants_token) and !is_known_host)) {
                 try request.respond("{\"error\":\"this page may not ask\"}\n", .{ .status = .forbidden, .extra_headers = headers[0..2] });
                 continue;
             }
@@ -208,7 +335,7 @@ fn handle(init: std.process.Init, cache: *storage.Cache, memory_limit: ?u64, str
             try request.respond("{\"ok\":true}\n", .{ .extra_headers = headers });
             continue;
         }
-        if (authdog_client) |client| {
+        if (state.authdog_client) |client| {
             const header = headerOf(&request, "authorization") orelse {
                 try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = headers });
                 continue;
@@ -218,16 +345,23 @@ fn handle(init: std.process.Init, cache: *storage.Cache, memory_limit: ?u64, str
                 try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = headers });
                 continue;
             }
-            const info = client.getUserInfo(header[prefix.len..]) catch {
+            const maybe_user: ?[]u8 = blk: {
+                state.auth_mutex.lockUncancelable(init.io);
+                defer state.auth_mutex.unlock(init.io);
+                const info = client.getUserInfo(header[prefix.len..]) catch break :blk null;
+                defer info.deinit();
+                break :blk try init.gpa.dupe(u8, info.user.user_name);
+            };
+            const user_name = maybe_user orelse {
                 try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = headers });
                 continue;
             };
-            defer info.deinit();
+            defer init.gpa.free(user_name);
             if (request.head.method == .GET and std.mem.eql(u8, target, "/v1/whoami")) {
                 var body: Writer.Allocating = .init(init.gpa);
                 defer body.deinit();
                 try body.writer.writeAll("{\"user\":");
-                try jsonString(&body.writer, info.user.user_name);
+                try jsonString(&body.writer, user_name);
                 try body.writer.writeAll("}\n");
                 try request.respond(body.written(), .{ .extra_headers = headers });
                 continue;
@@ -237,14 +371,14 @@ fn handle(init: std.process.Init, cache: *storage.Cache, memory_limit: ?u64, str
                 var body: Writer.Allocating = .init(init.gpa);
                 defer body.deinit();
                 try body.writer.writeAll("{\"user\":");
-                try jsonString(&body.writer, identity.user);
+                try jsonString(&body.writer, state.identity.user);
                 try body.writer.writeAll(",\"token\":");
-                try jsonString(&body.writer, identity.token);
+                try jsonString(&body.writer, state.identity.token);
                 try body.writer.writeAll("}\n");
                 try request.respond(body.written(), .{ .extra_headers = headers });
                 continue;
             }
-            if (!identity_mod.authorized(identity, headerOf(&request, "authorization"))) {
+            if (!identity_mod.authorized(state.identity, headerOf(&request, "authorization"))) {
                 try request.respond("{\"error\":\"anonymous access is denied\"}\n", .{ .status = .unauthorized, .extra_headers = headers });
                 continue;
             }
@@ -252,21 +386,30 @@ fn handle(init: std.process.Init, cache: *storage.Cache, memory_limit: ?u64, str
                 var body: Writer.Allocating = .init(init.gpa);
                 defer body.deinit();
                 try body.writer.writeAll("{\"user\":");
-                try jsonString(&body.writer, identity.user);
+                try jsonString(&body.writer, state.identity.user);
                 try body.writer.writeAll("}\n");
                 try request.respond(body.written(), .{ .extra_headers = headers });
                 continue;
             }
         }
         if (request.head.method == .GET and (std.mem.eql(u8, target, "/v1/catalogs") or std.mem.eql(u8, target, "/v1/tables"))) {
-            const body = try catalogJson(init, std.mem.eql(u8, target, "/v1/tables"));
+            const body = blk: {
+                state.engine_mutex.lockUncancelable(init.io);
+                defer state.engine_mutex.unlock(init.io);
+                break :blk try catalogJson(init, std.mem.eql(u8, target, "/v1/tables"));
+            };
             defer init.gpa.free(body);
             try request.respond(body, .{ .extra_headers = headers });
             continue;
         }
         if (request.head.method == .GET and std.mem.startsWith(u8, target, "/v1/tables/")) {
             const name = target["/v1/tables/".len..];
-            const body = tableJson(init, name) catch {
+            const maybe_body: ?[]u8 = blk: {
+                state.engine_mutex.lockUncancelable(init.io);
+                defer state.engine_mutex.unlock(init.io);
+                break :blk tableJson(init, name) catch null;
+            };
+            const body = maybe_body orelse {
                 try request.respond("{\"error\":\"no such table\"}\n", .{ .status = .not_found, .extra_headers = headers });
                 continue;
             };
@@ -286,24 +429,27 @@ fn handle(init: std.process.Init, cache: *storage.Cache, memory_limit: ?u64, str
             defer out.deinit();
             var err: Writer.Allocating = .init(init.gpa);
             defer err.deinit();
-            const engine = std.meta.stringToEnum(Engine, init.environ_map.get("SCALAKE_ENGINE") orelse "") orelse .scalake;
-            var session: Session = .{
-                .gpa = init.gpa,
-                .io = init.io,
-                .environ = init.environ_map,
-                .out = &out.writer,
-                .err = &err.writer,
-                .out_is_terminal = false,
-                .err_is_terminal = false,
-                .interactive = false,
-                .format = .json,
-                .max_rows = 0,
-                .threads = 1,
-                .engine = engine,
-                .cache = cache,
-                .memory_limit = memory_limit,
+            const outcome = blk: {
+                state.engine_mutex.lockUncancelable(init.io);
+                defer state.engine_mutex.unlock(init.io);
+                var session: Session = .{
+                    .gpa = init.gpa,
+                    .io = init.io,
+                    .environ = init.environ_map,
+                    .out = &out.writer,
+                    .err = &err.writer,
+                    .out_is_terminal = false,
+                    .err_is_terminal = false,
+                    .interactive = false,
+                    .format = .json,
+                    .max_rows = 0,
+                    .threads = 1,
+                    .engine = state.engine,
+                    .cache = state.cache,
+                    .memory_limit = state.memory_limit,
+                };
+                break :blk try session.run(sql);
             };
-            const outcome = try session.run(sql);
             if (outcome != .done) {
                 var message: Writer.Allocating = .init(init.gpa);
                 defer message.deinit();

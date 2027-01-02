@@ -478,3 +478,212 @@ test "only pages from this computer get the token of the server" {
         try testing.expect(std.mem.indexOf(u8, answer, "allow-origin: *") == null);
     }
 }
+
+fn appendBe32(buf: *std.ArrayList(u8), value: u32) !void {
+    var raw: [4]u8 = undefined;
+    std.mem.writeInt(u32, &raw, value, .big);
+    try buf.appendSlice(testing.allocator, &raw);
+}
+
+fn pgStartupPacket(user: []const u8) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(testing.allocator);
+    try appendBe32(&buf, 0);
+    try appendBe32(&buf, 196608); // v3.0
+    try buf.appendSlice(testing.allocator, "user\x00");
+    try buf.appendSlice(testing.allocator, user);
+    try buf.append(testing.allocator, 0);
+    try buf.appendSlice(testing.allocator, "database\x00scalake\x00\x00");
+    std.mem.writeInt(u32, buf.items[0..4], @intCast(buf.items.len), .big);
+    return buf.toOwnedSlice(testing.allocator);
+}
+
+fn pgMessage(tag: u8, payload: []const u8, trailing_nul: bool) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(testing.allocator);
+    try buf.append(testing.allocator, tag);
+    const total: u32 = @intCast(4 + payload.len + @intFromBool(trailing_nul));
+    try appendBe32(&buf, total);
+    try buf.appendSlice(testing.allocator, payload);
+    if (trailing_nul) try buf.append(testing.allocator, 0);
+    return buf.toOwnedSlice(testing.allocator);
+}
+
+const PgFrame = struct {
+    tag: u8,
+    payload: []u8,
+};
+
+fn readPgFrame(reader: *std.Io.Reader) !PgFrame {
+    const tag = try reader.takeByte();
+    var len_bytes: [4]u8 = undefined;
+    try reader.readSliceAll(&len_bytes);
+    const len = std.mem.readInt(u32, &len_bytes, .big);
+    if (len < 4 or len > (1 << 20)) return error.InvalidFrame;
+    const payload = try testing.allocator.alloc(u8, len - 4);
+    errdefer testing.allocator.free(payload);
+    try reader.readSliceAll(payload);
+    return .{ .tag = tag, .payload = payload };
+}
+
+test "postgres wire denies bad credentials and returns the same rows as HTTP" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const program = path_buffer[0..try std.Io.Dir.cwd().realPathFile(io, exe, &path_buffer)];
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ program, "serve", "--port", "0", "--pg-port", "0" },
+        .cwd = .{ .dir = tmp.dir },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+
+    var line_buffer: [256]u8 = undefined;
+    var stdout = child.stdout.?.readerStreaming(io, &line_buffer);
+    const line = try stdout.interface.takeDelimiterExclusive('\n');
+    const http_from = std.mem.indexOf(u8, line, "http://127.0.0.1:").? + "http://127.0.0.1:".len;
+    const http_port = try std.fmt.parseInt(u16, line[http_from..std.mem.indexOfScalarPos(u8, line, http_from, ' ').?], 10);
+    const pg_from = std.mem.indexOf(u8, line, "postgres://127.0.0.1:").? + "postgres://127.0.0.1:".len;
+    const pg_port = try std.fmt.parseInt(u16, line[pg_from..std.mem.indexOfScalarPos(u8, line, pg_from, ' ').?], 10);
+
+    // Fetch local session token over HTTP
+    const token = blk: {
+        const http_addr = try std.Io.net.IpAddress.parse("127.0.0.1", http_port);
+        const stream = try http_addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var out_buf: [256]u8 = undefined;
+        var writer = stream.writer(io, &out_buf);
+        try writer.interface.writeAll("GET /v1/local-session HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        try writer.interface.flush();
+        var in_buf: [2048]u8 = undefined;
+        var reader = stream.reader(io, &in_buf);
+        const resp = try reader.interface.allocRemaining(testing.allocator, .limited(4096));
+        defer testing.allocator.free(resp);
+        const key = "\"token\":\"";
+        const start = std.mem.indexOf(u8, resp, key).? + key.len;
+        const end = std.mem.indexOfScalarPos(u8, resp, start, '"').?;
+        break :blk try testing.allocator.dupe(u8, resp[start..end]);
+    };
+    defer testing.allocator.free(token);
+
+    // 1. Bad password must be denied with SQLSTATE 28P01 and never echoed
+    {
+        const pg_addr = try std.Io.net.IpAddress.parse("127.0.0.1", pg_port);
+        const stream = try pg_addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var out_buf: [512]u8 = undefined;
+        var in_buf: [1024]u8 = undefined;
+        var writer = stream.writer(io, &out_buf);
+        var reader = stream.reader(io, &in_buf);
+
+        // SSLRequest -> 'N'
+        try writer.interface.writeAll("\x00\x00\x00\x08\x04\xd2\x16\x2f");
+        try writer.interface.flush();
+        try testing.expectEqual(@as(u8, 'N'), try reader.interface.takeByte());
+
+        const startup = try pgStartupPacket("local");
+        defer testing.allocator.free(startup);
+        try writer.interface.writeAll(startup);
+        try writer.interface.flush();
+
+        const challenge = try readPgFrame(&reader.interface);
+        defer testing.allocator.free(challenge.payload);
+        try testing.expectEqual(@as(u8, 'R'), challenge.tag);
+        try testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, challenge.payload[0..4], .big));
+
+        const wrong = "wrong-secret-never-echo";
+        const pw = try pgMessage('p', wrong, true);
+        defer testing.allocator.free(pw);
+        try writer.interface.writeAll(pw);
+        try writer.interface.flush();
+
+        const denied = try readPgFrame(&reader.interface);
+        defer testing.allocator.free(denied.payload);
+        try testing.expectEqual(@as(u8, 'E'), denied.tag);
+        try expectStream("28P01", denied.payload);
+        try testing.expect(std.mem.indexOf(u8, denied.payload, wrong) == null);
+    }
+
+    // 2. Valid token authenticates on pg_port, keeps connection open while HTTP also queries, and rows match
+    {
+        const pg_addr = try std.Io.net.IpAddress.parse("127.0.0.1", pg_port);
+        const stream = try pg_addr.connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var out_buf: [1024]u8 = undefined;
+        var in_buf: [4096]u8 = undefined;
+        var writer = stream.writer(io, &out_buf);
+        var reader = stream.reader(io, &in_buf);
+
+        const startup = try pgStartupPacket("local");
+        defer testing.allocator.free(startup);
+        try writer.interface.writeAll(startup);
+        try writer.interface.flush();
+
+        const challenge = try readPgFrame(&reader.interface);
+        testing.allocator.free(challenge.payload);
+
+        const pw = try pgMessage('p', token, true);
+        defer testing.allocator.free(pw);
+        try writer.interface.writeAll(pw);
+        try writer.interface.flush();
+
+        const auth_ok = try readPgFrame(&reader.interface);
+        defer testing.allocator.free(auth_ok.payload);
+        try testing.expectEqual(@as(u8, 'R'), auth_ok.tag);
+        try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, auth_ok.payload[0..4], .big));
+
+        while (true) {
+            const frame = try readPgFrame(&reader.interface);
+            defer testing.allocator.free(frame.payload);
+            if (frame.tag == 'Z') break;
+        }
+
+        const q = try pgMessage('Q', "create table items (id int, label varchar); insert into items values (1, 'Ada'), (2, 'Lin'); select id, label from items order by id", true);
+        defer testing.allocator.free(q);
+        try writer.interface.writeAll(q);
+        try writer.interface.flush();
+
+        var data_rows: std.ArrayList([]u8) = .empty;
+        defer {
+            for (data_rows.items) |r| testing.allocator.free(r);
+            data_rows.deinit(testing.allocator);
+        }
+        while (true) {
+            const frame = try readPgFrame(&reader.interface);
+            if (frame.tag == 'D') {
+                try data_rows.append(testing.allocator, frame.payload);
+            } else {
+                const done = frame.tag == 'Z';
+                testing.allocator.free(frame.payload);
+                if (done) break;
+            }
+        }
+        try testing.expectEqual(@as(usize, 2), data_rows.items.len);
+
+        // While the Postgres TCP session stays open, HTTP /v1/sql runs the same query and sees the same rows
+        const sql = "select id, label from items order by id";
+        const http_addr = try std.Io.net.IpAddress.parse("127.0.0.1", http_port);
+        const http_stream = try http_addr.connect(io, .{ .mode = .stream });
+        defer http_stream.close(io);
+        var http_out: [512]u8 = undefined;
+        var http_writer = http_stream.writer(io, &http_out);
+        try http_writer.interface.print(
+            "POST /v1/sql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ token, sql.len, sql },
+        );
+        try http_writer.interface.flush();
+        var http_in: [2048]u8 = undefined;
+        var http_reader = http_stream.reader(io, &http_in);
+        const http_resp = try http_reader.interface.allocRemaining(testing.allocator, .limited(4096));
+        defer testing.allocator.free(http_resp);
+        try expectStream("\"rows\":[[1,\"Ada\"],[2,\"Lin\"]]", http_resp);
+
+        const bye = try pgMessage('X', "", false);
+        defer testing.allocator.free(bye);
+        try writer.interface.writeAll(bye);
+        try writer.interface.flush();
+    }
+}

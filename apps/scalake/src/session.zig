@@ -101,14 +101,192 @@ pub const Session = struct {
         return .done;
     }
 
+    pub const WireTag = union(enum) {
+        select: u64,
+        insert: u64,
+        explain: u64,
+        create_table,
+        update,
+        delete,
+        merge,
+        create_view,
+        drop_view,
+        alter_table,
+        optimize,
+    };
+
+    pub const WireSink = struct {
+        ctx: *anyopaque,
+        onColumns: *const fn (ctx: *anyopaque, columns: []const plan.logical.Column) error{SinkFailed}!void,
+        onBatch: *const fn (ctx: *anyopaque, columns: []const plan.logical.Column, batch: *const columnar.Batch) error{SinkFailed}!void,
+        onExplainLine: *const fn (ctx: *anyopaque, line: []const u8) error{SinkFailed}!void,
+    };
+
     const RunError = exec.Error || output.Error || error{Reported};
+    const WireRunError = RunError || error{SinkFailed};
+
+    fn isWriteKind(kind: sql.ast.Statement.Kind) bool {
+        return switch (kind) {
+            .create_table, .insert, .update, .delete, .merge, .create_view, .drop, .alter_table, .optimize => true,
+            else => false,
+        };
+    }
+
+    pub fn describeStatement(s: *Session, arena: Allocator, source: []const u8, statement: sql.ast.Statement) Writer.Error!?[]const plan.logical.Column {
+        const explains = statement.kind == .explain;
+        const inner = if (explains) statement.kind.explain.statement.* else statement;
+        if (isWriteKind(inner.kind)) {
+            if (explains) {
+                _ = try s.fail("EXPLAIN is for queries", .{});
+                return null;
+            }
+            return &.{};
+        }
+        if (inner.kind != .query) {
+            _ = try s.fail("only queries, CREATE TABLE, ALTER TABLE, INSERT, UPDATE, DELETE, MERGE, CREATE VIEW, DROP VIEW, OPTIMIZE and EXPLAIN can run yet", .{});
+            return null;
+        }
+        var files: Files = .init(s.gpa, s.io, s.environ);
+        defer files.deinit();
+        files.places.cache = s.cache;
+        const bound = plan.bind(arena, files.catalog(), inner.kind.query, .{}) catch |err| {
+            _ = switch (err) {
+                error.OutOfMemory => try s.fail("out of memory", .{}),
+                error.CatalogFailed => try s.fail("the catalog does not answer", .{}),
+            };
+            return null;
+        };
+        const p = switch (bound) {
+            .plan => |p| p,
+            .fault => |fault| {
+                try s.explain(source, fault);
+                return null;
+            },
+        };
+        if (explains) {
+            const cols = arena.alloc(plan.logical.Column, 1) catch {
+                _ = try s.fail("out of memory", .{});
+                return null;
+            };
+            cols[0] = .{ .id = 0, .name = "explain", .type = .string, .nullable = false };
+            return cols;
+        }
+        return p.columns;
+    }
+
+    pub fn executeWire(s: *Session, arena: Allocator, source: []const u8, statement: sql.ast.Statement, sink: WireSink) (Writer.Error || error{SinkFailed})!?WireTag {
+        const started: Io.Timestamp = .now(s.io, .awake);
+        var ctx: exec.Context = .init(s.gpa);
+        defer ctx.deinit();
+        ctx.cancel = &terminal.cancel;
+        ctx.threads = s.threads;
+        var spill: exec.Spill = .{ .io = s.io, .path = s.spill_dir };
+        if (s.spill_quota) |bytes| spill.quota = bytes;
+        if (s.memory_limit) |bytes| {
+            ctx.memory_limit = std.math.cast(usize, bytes) orelse std.math.maxInt(usize);
+            ctx.spill = &spill;
+        }
+        ctx.io = s.io;
+        ctx.now = @intCast(@divFloor(Io.Timestamp.now(s.io, .real).toNanoseconds(), 1000));
+        terminal.start();
+        defer terminal.stop();
+
+        return s.wireRows(arena, source, statement, &ctx, started, sink) catch |err| {
+            switch (err) {
+                error.SinkFailed => return error.SinkFailed,
+                error.WriteFailed => return error.WriteFailed,
+                error.Canceled => try s.err.print("Cancelled after {f}\n", .{Seconds.since(started, s.io)}),
+                error.Failed => try s.explain(source, ctx.fault.?),
+                error.Reported => {},
+                error.OutOfMemory => _ = try s.fail("out of memory", .{}),
+                error.SameNames => _ = try s.fail("two columns have the same name, which this format does not allow: rename one with AS", .{}),
+                error.UnsupportedType => _ = try s.fail("Parquet has no type for a column of this query", .{}),
+                else => _ = try s.fail("cannot write the rows: {t}", .{err}),
+            }
+            return null;
+        };
+    }
+
+    fn wireRows(s: *Session, arena: Allocator, source: []const u8, statement: sql.ast.Statement, ctx: *exec.Context, started: Io.Timestamp, sink: WireSink) WireRunError!WireTag {
+        const explains = statement.kind == .explain;
+        const inner = if (explains) statement.kind.explain.statement.* else statement;
+        if (isWriteKind(inner.kind)) {
+            if (explains) return ctx.fail(statement.span, "EXPLAIN is for queries", .{});
+            const affected = try s.writeTable(arena, source, inner, ctx);
+            return switch (inner.kind) {
+                .create_table => .create_table,
+                .insert => .{ .insert = affected },
+                .update => .update,
+                .delete => .delete,
+                .merge => .merge,
+                .create_view => .create_view,
+                .drop => .drop_view,
+                .alter_table => .alter_table,
+                .optimize => .optimize,
+                else => unreachable,
+            };
+        }
+        if (inner.kind != .query) {
+            return ctx.fail(statement.span, "only queries, CREATE TABLE, ALTER TABLE, INSERT, UPDATE, DELETE, MERGE, CREATE VIEW, DROP VIEW, OPTIMIZE and EXPLAIN can run yet", .{});
+        }
+        var files: Files = .init(s.gpa, s.io, s.environ);
+        defer files.deinit();
+        files.places.cache = s.cache;
+        const bound = plan.bind(arena, files.catalog(), inner.kind.query, .{}) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.CatalogFailed => ctx.fail(statement.span, "the catalog does not answer", .{}),
+        };
+        const p = switch (bound) {
+            .plan => |p| p,
+            .fault => |fault| {
+                ctx.fault = fault;
+                return error.Failed;
+            },
+        };
+        if (explains) {
+            var text: Writer.Allocating = .init(arena);
+            if (statement.kind.explain.analyze) {
+                ctx.analyze = true;
+                var query: exec.Query = try .open(ctx, p);
+                defer query.close();
+                var count: u64 = 0;
+                while (try query.next()) |chunk| count += chunk.length;
+                plan.explain(&text.writer, query.plan) catch return error.OutOfMemory;
+                text.writer.print("{f} in {f}\n", .{ Rows{ .n = count }, Seconds.since(started, s.io) }) catch return error.OutOfMemory;
+            } else plan.explain(&text.writer, try exec.optimize(ctx, arena, p)) catch return error.OutOfMemory;
+            const explain_cols = [_]plan.logical.Column{.{ .id = 0, .name = "explain", .type = .string, .nullable = false }};
+            try sink.onColumns(sink.ctx, &explain_cols);
+            const trimmed = std.mem.trimEnd(u8, text.written(), "\n");
+            var line_count: u64 = 0;
+            if (trimmed.len > 0) {
+                var it = std.mem.splitScalar(u8, trimmed, '\n');
+                while (it.next()) |line| {
+                    try sink.onExplainLine(sink.ctx, line);
+                    line_count += 1;
+                }
+            }
+            return .{ .explain = line_count };
+        }
+
+        var query: Running = try s.start(arena, source[statement.span.start..statement.span.end], &files, ctx, p, statement.span);
+        defer query.close();
+        try sink.onColumns(sink.ctx, p.columns);
+        var total: u64 = 0;
+        while (try query.nextBatch(p.columns)) |batch| {
+            defer batch.release();
+            total += batch.length;
+            try sink.onBatch(sink.ctx, p.columns, batch);
+        }
+        return .{ .select = total };
+    }
 
     fn rows(s: *Session, arena: Allocator, source: []const u8, statement: sql.ast.Statement, ctx: *exec.Context, progress: *Progress, started: Io.Timestamp) RunError!void {
         const explains = statement.kind == .explain;
         const inner = if (explains) statement.kind.explain.statement.* else statement;
-        if (inner.kind == .create_table or inner.kind == .insert or inner.kind == .update or inner.kind == .delete or inner.kind == .merge or inner.kind == .create_view or inner.kind == .drop or inner.kind == .alter_table or inner.kind == .optimize) {
+        if (isWriteKind(inner.kind)) {
             if (explains) return ctx.fail(statement.span, "EXPLAIN is for queries", .{});
-            return s.writeTable(arena, source, inner, ctx);
+            _ = try s.writeTable(arena, source, inner, ctx);
+            return;
         }
         if (inner.kind != .query) {
             return ctx.fail(statement.span, "only queries, CREATE TABLE, ALTER TABLE, INSERT, UPDATE, DELETE, MERGE, CREATE VIEW, DROP VIEW, OPTIMIZE and EXPLAIN can run yet", .{});
@@ -203,7 +381,7 @@ pub const Session = struct {
         return .{ .scalake = try .open(ctx, p) };
     }
 
-    fn writeTable(s: *Session, arena: Allocator, source: []const u8, statement: sql.ast.Statement, ctx: *exec.Context) RunError!void {
+    fn writeTable(s: *Session, arena: Allocator, source: []const u8, statement: sql.ast.Statement, ctx: *exec.Context) RunError!u64 {
         var files: Files = .init(s.gpa, s.io, s.environ);
         defer files.deinit();
         files.places.cache = s.cache;
@@ -228,11 +406,10 @@ pub const Session = struct {
                     };
                     for (p.columns) |column| try columns.append(arena, .{ .name = column.name, .type = column.type, .nullable = column.nullable });
                     files.createTable(create.name[0].text, columns.items, now_ms) catch |err| {
-                        if (err == error.TableExists and create.if_not_exists) return;
+                        if (err == error.TableExists and create.if_not_exists) return 0;
                         return failWrite(ctx, statement.span, err);
                     };
-                    try s.insertQuery(arena, &files, create.name[0].text, query, false, ctx);
-                    return;
+                    return s.insertQuery(arena, &files, create.name[0].text, query, false, ctx);
                 }
                 if (create.columns.len == 0) return ctx.fail(statement.span, "CREATE TABLE needs columns or a query", .{});
                 for (create.columns) |column| {
@@ -250,7 +427,7 @@ pub const Session = struct {
                     try columns.append(arena, .{ .name = column.name.text, .type = t, .nullable = !column.not_null });
                 }
                 files.createTable(create.name[0].text, columns.items, now_ms) catch |err| {
-                    if (err == error.TableExists and create.if_not_exists) return;
+                    if (err == error.TableExists and create.if_not_exists) return 0;
                     return failWrite(ctx, statement.span, err);
                 };
             },
@@ -265,7 +442,7 @@ pub const Session = struct {
                 errdefer pointAt(ctx, statement.span);
                 const parsed = sql.parse(arena, text) catch return error.OutOfMemory;
                 if (parsed.errors.len > 0 or parsed.statements.len != 1 or parsed.statements[0].kind != .query) return ctx.fail(statement.span, "this INSERT is not supported yet", .{});
-                try s.insertQuery(arena, &files, insert.table[0].text, parsed.statements[0].kind.query, insert.overwrite, ctx);
+                return s.insertQuery(arena, &files, insert.table[0].text, parsed.statements[0].kind.query, insert.overwrite, ctx);
             },
             .update => |update| {
                 if (update.table.len != 1) return ctx.fail(statement.span, "a table name of more than one part is not supported yet", .{});
@@ -342,6 +519,7 @@ pub const Session = struct {
             },
             else => unreachable,
         }
+        return 0;
     }
 
     fn createView(arena: Allocator, files: *Files, source: []const u8, statement: sql.ast.Statement, now_ms: i64, ctx: *exec.Context) RunError!void {
@@ -647,7 +825,7 @@ pub const Session = struct {
         files.replaceTable(name, batches.items, now_ms) catch |err| return failWrite(ctx, span, err);
     }
 
-    fn insertQuery(s: *Session, arena: Allocator, files: *Files, name: []const u8, query: *const sql.ast.Query, overwrite: bool, ctx: *exec.Context) RunError!void {
+    fn insertQuery(s: *Session, arena: Allocator, files: *Files, name: []const u8, query: *const sql.ast.Query, overwrite: bool, ctx: *exec.Context) RunError!u64 {
         const bound = plan.bind(arena, files.catalog(), query, .{}) catch return error.OutOfMemory;
         const p = switch (bound) {
             .plan => |p| p,
@@ -663,9 +841,14 @@ pub const Session = struct {
             for (batches.items) |batch| batch.release();
             batches.deinit(s.gpa);
         }
-        while (try q.nextBatch(p.columns)) |batch| try batches.append(s.gpa, batch);
+        var total: u64 = 0;
+        while (try q.nextBatch(p.columns)) |batch| {
+            total += batch.length;
+            try batches.append(s.gpa, batch);
+        }
         const now_ms: i64 = @intCast(@divFloor(Io.Timestamp.now(s.io, .real).toNanoseconds(), 1_000_000));
         (if (overwrite) files.replaceTable(name, batches.items, now_ms) else files.appendTable(name, batches.items, now_ms)) catch |err| return failWrite(ctx, query.span, err);
+        return total;
     }
 
     fn failWrite(ctx: *exec.Context, span: sql.Span, err: anyerror) RunError {

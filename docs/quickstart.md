@@ -86,6 +86,12 @@ curl -s http://127.0.0.1:8080/health
 
 Anonymous requests are denied. The console catalog and SQL editor fetch a local session, then call this server. From a clone, `moon run console:dev` opens the console on `localhost:5174`. A bind off localhost needs Authdog.
 
+`psql` and other PostgreSQL clients speak to the same port (or a dedicated `--pg-port 5432`) with the session token as the password:
+
+```sh
+PGPASSWORD=$(cat warehouse/.scalake/session) psql -h 127.0.0.1 -p 8080 -U "$USER" -d scalake -c "select owner, count(*) as open from notes where status = 'open' group by owner order by owner"
+```
+
 ## 6. Go on
 
 - `scalake sql` without a query opens a shell. `.help` says what it can do.

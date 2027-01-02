@@ -41,7 +41,8 @@ tasks:
       uv run --no-project --with duckdb==2.0.1 python tests/syntax.py &&
       uv run --no-project --with duckdb==2.0.1 --with pyarrow==27.0.0 python tests/engines.py &&
       uv run --no-project --with duckdb==2.0.1 --with pyarrow==27.0.0 --with botocore==1.45.8 python tests/pruning.py &&
-      uv run --no-project --with pyarrow==27.0.0 --with botocore==1.45.8 python tests/caching.py
+      uv run --no-project --with pyarrow==27.0.0 --with botocore==1.45.8 python tests/caching.py &&
+      uv run --no-project --with 'psycopg[binary]==3.2.6' python tests/postgres.py
     toolchains: system
     inputs:
       - /packages/exec/tests/interop.py
