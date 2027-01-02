@@ -2,9 +2,12 @@ $schema: 'https://moonrepo.dev/schemas/toolchains.json'
 
 # Versions come from .prototools. moon has no Zig toolchain, so Zig tasks run
 # the `zig` on PATH; see tasks/zig.yml.
+# moon 2.6.10 still defaults to ghcr.io/moonrepo, which moved to ghcr.io/titon.
 javascript:
+  plugin: 'registry://ghcr.io/titon/javascript_toolchain:1.3.2'
   packageManager: bun
   # bun has no dedupe command
   dedupeOnLockfileChange: false
 
-bun: {}
+bun:
+  plugin: 'registry://ghcr.io/titon/bun_toolchain:1.0.5'
