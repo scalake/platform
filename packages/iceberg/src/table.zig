@@ -17,6 +17,7 @@ pub const Error = error{
     UnsupportedFormat,
     UnsupportedType,
     MissingFile,
+    NoSnapshot,
     TooLong,
 } || storage.Error || avro.Error;
 
@@ -83,6 +84,7 @@ pub const Table = struct {
         table.schemas = try schemasOf(arena, root.object);
         table.schema_id = intField(root.object, "current-schema-id") orelse 0;
         const current_id = intField(root.object, "current-snapshot-id") orelse -1;
+        if (version) |v| if (v < 0) return error.NoSnapshot;
         const snapshot_id = version orelse current_id;
         table.snapshot_id = snapshot_id;
         const snapshots = root.object.get("snapshots") orelse return error.Corrupt;
@@ -113,7 +115,7 @@ pub const Table = struct {
         table.snapshots = kept[0..n];
         table.snapshot_values = snapshots.array.items;
         if (snapshot_id < 0) return table;
-        const list_path = manifest_list orelse return error.Corrupt;
+        const list_path = manifest_list orelse return if (version != null) error.NoSnapshot else error.Corrupt;
         const list_key = try resolve(arena, prefix, list_path);
         table.files = try readDataFiles(arena, store, prefix, list_key);
         return table;

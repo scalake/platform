@@ -301,7 +301,7 @@ pub const Session = struct {
                 try createView(arena, &files, source, statement, now_ms, ctx);
             },
             .alter_table => {
-                try alterTable(arena, &files, statement, now_ms, ctx);
+                try s.alterTable(arena, &files, statement, now_ms, ctx);
             },
             .optimize => |opt| {
                 if (opt.table.len != 1) return ctx.fail(opt.table[0].span, "a table name of more than one part is not supported yet", .{});
@@ -395,10 +395,57 @@ pub const Session = struct {
         };
     }
 
-    fn alterTable(arena: Allocator, files: *Files, statement: sql.ast.Statement, now_ms: i64, ctx: *exec.Context) RunError!void {
+    fn alterTable(s: *Session, arena: Allocator, files: *Files, statement: sql.ast.Statement, now_ms: i64, ctx: *exec.Context) RunError!void {
         const alter = statement.kind.alter_table;
         if (alter.name.len != 1) return ctx.fail(alter.name[0].span, "a table name of more than one part is not supported yet", .{});
         const name = alter.name[0];
+        if (alter.change == .expire_snapshots) {
+            const exp = alter.change.expire_snapshots;
+            var retain_last: usize = 1;
+            if (exp.retain_last) |retain_expr| {
+                const got = try s.evalScalar(arena, retain_expr, ctx);
+                if (got.type.integerRange() == null or got.value != .int or got.value.int < 1) {
+                    return ctx.fail(retain_expr.span, "RETAIN LAST needs a whole number of at least 1", .{});
+                }
+                retain_last = std.math.cast(usize, got.value.int) orelse return ctx.fail(retain_expr.span, "RETAIN LAST needs a whole number of at least 1", .{});
+            }
+            var older_than_ms: ?i64 = if (exp.retain_last == null) now_ms else null;
+            if (exp.older_than) |older_expr| {
+                const got = try s.evalScalar(arena, older_expr, ctx);
+                if (got.value == .null) return ctx.fail(older_expr.span, "OLDER THAN needs a timestamp", .{});
+                switch (got.type) {
+                    .timestamp_tz, .timestamp, .date, .string => {},
+                    else => return ctx.fail(older_expr.span, "OLDER THAN needs a timestamp", .{}),
+                }
+                const instant = types.cast(arena, got.value, got.type, .timestamp_tz, ctx.zone) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return if (got.type == .string)
+                        ctx.fail(older_expr.span, "'{s}' is no timestamp", .{got.value.bytes})
+                    else
+                        ctx.fail(older_expr.span, "OLDER THAN needs a timestamp", .{}),
+                };
+                older_than_ms = @divFloor(instant.micros, 1000);
+            }
+            const found = files.catalog().table(arena, &.{name.text}) catch return error.OutOfMemory;
+            if (found) |table| {
+                if (table.view != null) return ctx.fail(name.span, "{s} is a view, and only tables can be altered", .{name.text});
+            } else {
+                if (alter.if_exists) return;
+                return ctx.fail(name.span, "there is no table {s}", .{name.text});
+            }
+            _ = files.expireSnapshots(name.text, .{ .older_than_ms = older_than_ms, .retain_last = retain_last }, now_ms) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.NoSuchTable => if (alter.if_exists) {} else ctx.fail(name.span, "there is no table {s}", .{name.text}),
+                error.IsView => ctx.fail(name.span, "{s} is a view, and only tables can be altered", .{name.text}),
+                error.Changed => ctx.fail(name.span, "the table {s} was changed by somebody else in the meantime", .{name.text}),
+                error.InvalidRetainCount => ctx.fail(statement.span, "RETAIN LAST needs a whole number of at least 1", .{}),
+                error.UnsupportedRefs => ctx.fail(statement.span, "tables with branches or tags cannot expire snapshots yet", .{}),
+                error.UnsupportedVersion => ctx.fail(statement.span, "only Iceberg v2 tables can expire snapshots yet", .{}),
+                error.UnsupportedDeletes => ctx.fail(statement.span, "tables with delete files cannot expire snapshots yet", .{}),
+                else => ctx.fail(statement.span, "cannot expire snapshots of the table", .{}),
+            };
+            return;
+        }
         const change: Files.Change = switch (alter.change) {
             .add_column => |add| blk: {
                 if (add.column.default != null) return ctx.fail(add.column.name.span, "DEFAULT is not supported yet", .{});
@@ -417,7 +464,7 @@ pub const Session = struct {
             },
             .drop_column => |drop| .{ .drop = drop.name.text },
             .rename_column => |ren| .{ .rename = .{ .from = ren.from.text, .to = ren.to.text } },
-            else => return ctx.fail(statement.span, "only ADD, DROP and RENAME COLUMN can run yet", .{}),
+            else => return ctx.fail(statement.span, "only ADD, DROP and RENAME COLUMN and EXPIRE SNAPSHOTS can run yet", .{}),
         };
         const found = files.catalog().table(arena, &.{name.text}) catch return error.OutOfMemory;
         if (found) |table| {
@@ -470,6 +517,39 @@ pub const Session = struct {
     fn findColumn(columns: []const types.DataType.Field, name: []const u8) ?types.DataType.Field {
         for (columns) |column| if (std.ascii.eqlIgnoreCase(column.name, name)) return column;
         return null;
+    }
+
+    const Scalar = struct {
+        value: types.Value,
+        type: types.DataType,
+    };
+
+    fn evalScalar(s: *Session, arena: Allocator, expr: *const sql.ast.Expr, ctx: *exec.Context) RunError!Scalar {
+        var empty: plan.catalog.Memory = .init(s.gpa);
+        defer empty.deinit();
+        const select_node: sql.ast.Select = .{
+            .items = &.{.{ .expr = expr.* }},
+        };
+        const query: sql.ast.Query = .{
+            .span = expr.span,
+            .body = .{ .select = &select_node },
+        };
+        const bound = plan.bind(arena, empty.catalog(), &query, .{ .zone = ctx.zone }) catch return error.OutOfMemory;
+        const p = switch (bound) {
+            .plan => |p| p,
+            .fault => |fault| {
+                ctx.fault = fault;
+                return error.Failed;
+            },
+        };
+        if (p.columns.len != 1) return ctx.fail(expr.span, "expected a single scalar value", .{});
+        var q: exec.Query = try .open(ctx, p);
+        defer q.close();
+        const batch = (try q.nextBatch(p.columns)) orelse return .{ .value = .null, .type = p.columns[0].type };
+        defer batch.release();
+        var val = try batch.columns[0].get(arena, 0);
+        if (val == .bytes) val = .{ .bytes = try arena.dupe(u8, val.bytes) };
+        return .{ .value = val, .type = p.columns[0].type };
     }
 
     /// It becomes the name of a folder.

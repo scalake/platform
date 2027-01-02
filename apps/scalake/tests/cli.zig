@@ -289,8 +289,8 @@ test "alter table refuses what it cannot keep" {
         .{ "alter table t drop column a; alter table t drop column b", "the only column" },
         .{ "alter table t rename column c to d", "the table has no column c" },
         .{ "alter table t rename column a to B", "the table already has a column b" },
-        .{ "alter table t rename to u", "only ADD, DROP and RENAME COLUMN can run yet" },
-        .{ "alter table t alter column a type bigint", "only ADD, DROP and RENAME COLUMN can run yet" },
+        .{ "alter table t rename to u", "only ADD, DROP and RENAME COLUMN and EXPIRE SNAPSHOTS can run yet" },
+        .{ "alter table t alter column a type bigint", "only ADD, DROP and RENAME COLUMN and EXPIRE SNAPSHOTS can run yet" },
         .{ "alter table u add column c int", "there is no table u" },
         .{ "create view v as select 1 as a; alter table v add column c int", "v is a view" },
         .{ "explain alter table t add column c int", "EXPLAIN is for queries" },
@@ -386,6 +386,53 @@ test "optimize compacts small files while keeping time travel and refusing unsup
     try expectScript(two_rows ++ "optimize s.t", .{ .code = 1, .stderr = "a table name of more than one part is not supported yet" });
     try expectScript(two_rows ++ "optimize missing_table", .{ .code = 1, .stderr = "there is no table missing_table" });
     try expectScript(two_rows ++ "create view v as select a from t; optimize v", .{ .code = 1, .stderr = "v is a view" });
+}
+
+test "expire snapshots removes expired versions and files while keeping retained versions readable" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const program = buffer[0..try std.Io.Dir.cwd().realPathFile(testing.io, exe, &buffer)];
+
+    const script =
+        \\"$0" sql "create table t (a int, b text); insert into t values (1, 'first')" &&
+        \\s1=$(sed 's/.*"current-snapshot-id":\([0-9]*\).*/\1/' "warehouse/t/metadata/$(cat warehouse/t/metadata/version-hint.text).metadata.json") &&
+        \\"$0" sql "insert overwrite t values (2, 'second')" &&
+        \\s2=$(sed 's/.*"current-snapshot-id":\([0-9]*\).*/\1/' "warehouse/t/metadata/$(cat warehouse/t/metadata/version-hint.text).metadata.json") &&
+        \\"$0" sql "insert into t values (3, 'third')" &&
+        \\before_files=$(ls -1 warehouse/t/data/*.parquet | wc -l | tr -d ' ') &&
+        \\"$0" sql "alter table t expire snapshots retain last 2; alter table if exists missing_t expire snapshots" &&
+        \\after_two=$(ls -1 warehouse/t/data/*.parquet | wc -l | tr -d ' ') &&
+        \\"$0" sql --format csv "select * from t order by a; select * from t version as of $s2 order by a" &&
+        \\if "$0" sql "select * from t version as of $s1" 2>err.txt; then exit 1; fi &&
+        \\grep -q "has no snapshot" err.txt &&
+        \\"$0" sql "alter table t expire snapshots older than '2099-01-01T00:00:00Z'" &&
+        \\if "$0" sql "select * from t version as of $s2" 2>err2.txt; then exit 1; fi &&
+        \\grep -q "has no snapshot" err2.txt &&
+        \\"$0" sql --format csv "select * from t order by a" &&
+        \\echo "files=$before_files->$after_two"
+    ;
+    const result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ "sh", "-c", script, program }, .cwd = .{ .dir = tmp.dir } });
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    try testing.expectEqualStrings("", result.stderr);
+    try testing.expectEqualStrings("a,b\n2,second\n3,third\na,b\n2,second\na,b\n2,second\n3,third\nfiles=3->2\n", result.stdout);
+
+    for ([_][2][]const u8{
+        .{ "explain alter table t expire snapshots", "EXPLAIN is for queries" },
+        .{ "alter table t expire snapshots retain last 0", "RETAIN LAST needs a whole number of at least 1" },
+        .{ "alter table t expire snapshots retain last -1", "RETAIN LAST needs a whole number of at least 1" },
+        .{ "alter table t expire snapshots retain last 'two'", "RETAIN LAST needs a whole number of at least 1" },
+        .{ "alter table t expire snapshots older than 123", "OLDER THAN needs a timestamp" },
+        .{ "alter table t expire snapshots older than 'not-a-timestamp'", "not-a-timestamp" },
+        .{ "alter table s.t expire snapshots", "a table name of more than one part is not supported yet" },
+        .{ "alter table missing_table expire snapshots", "there is no table missing_table" },
+        .{ "create view v as select a from t; alter table v expire snapshots", "v is a view" },
+    }) |case| {
+        const full = try std.mem.concat(testing.allocator, u8, &.{ two_rows, case[0] });
+        defer testing.allocator.free(full);
+        try expectScript(full, .{ .code = 1, .stderr = case[1] });
+    }
 }
 
 test "only pages from this computer get the token of the server" {

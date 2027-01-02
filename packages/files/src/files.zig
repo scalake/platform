@@ -134,6 +134,22 @@ pub const Files = struct {
     pub const Change = iceberg.write.Change;
     pub const CompactOptions = iceberg.write.CompactOptions;
     pub const CompactResult = iceberg.write.CompactResult;
+    pub const ExpireOptions = iceberg.write.ExpireOptions;
+    pub const ExpireResult = iceberg.write.ExpireResult;
+
+    pub fn expireSnapshots(f: *Files, name: []const u8, options: ExpireOptions, now_ms: i64) !ExpireResult {
+        const folder = try std.fmt.allocPrint(f.gpa, "{s}/{s}", .{ f.warehouse, name });
+        defer f.gpa.free(folder);
+        const place = f.places.table(folder) catch |err| return switch (err) {
+            error.NotFound => error.NoSuchTable,
+            else => error.CatalogFailed,
+        };
+        return iceberg.write.expireSnapshots(f.gpa, f.io, place.store, place.pattern, options, now_ms) catch |err| return switch (err) {
+            error.NotIceberg, error.MissingFile => error.NoSuchTable,
+            error.IsView, error.Changed, error.InvalidRetainCount, error.UnsupportedRefs, error.UnsupportedVersion, error.UnsupportedDeletes, error.OutOfMemory => |e| e,
+            else => error.CatalogFailed,
+        };
+    }
 
     pub fn compactTable(f: *Files, name: []const u8, options: CompactOptions, now_ms: i64) !CompactResult {
         const folder = try std.fmt.allocPrint(f.gpa, "{s}/{s}", .{ f.warehouse, name });
@@ -653,6 +669,7 @@ fn describeIceberg(err: anyerror) ?[]const u8 {
         error.UnsupportedFormat => "Iceberg data files other than Parquet are not supported yet",
         error.UnsupportedType => "this Iceberg column type is not supported yet",
         error.MissingFile => "an Iceberg metadata or data file is missing",
+        error.NoSnapshot => "the Iceberg table has no such snapshot",
         error.TooLong => "the Iceberg metadata is too large",
         error.Corrupt => "the Iceberg metadata is damaged",
         error.Unsupported => "this Iceberg metadata is not supported yet",

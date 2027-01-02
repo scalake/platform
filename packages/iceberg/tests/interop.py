@@ -252,6 +252,84 @@ def compare_compaction(
         raise SystemExit(f"duckdb pre-compact snapshot {pre_snap} differs:\n duckdb {duck_pre}\n expected {pre_rows}")
 
 
+def compare_expire_snapshots(env: dict[str, str], con: duckdb.DuckDBPyConnection, written: Path) -> None:
+    def run(sql: str) -> list[dict]:
+        ran = subprocess.run(
+            [str(SCALAKE), "sql", "--format", "json", sql],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if ran.returncode != 0:
+            raise SystemExit(f"{sql}\n{ran.stderr or ran.stdout}")
+        return [json.loads(line) for line in ran.stdout.splitlines() if line]
+
+    def metadata() -> dict:
+        table = written / "expire_test"
+        hint = (table / "metadata" / "version-hint.text").read_text().strip()
+        return json.loads((table / "metadata" / f"{hint}.metadata.json").read_text())
+
+    run("create table expire_test (id int, label text)")
+    run("insert into expire_test values (1, 'old')")
+    snap1 = metadata()["current-snapshot-id"]
+
+    run("insert overwrite expire_test values (10, 'kept'), (20, 'twenty')")
+    snap2 = metadata()["current-snapshot-id"]
+
+    run("insert into expire_test values (30, 'thirty')")
+    snap3 = metadata()["current-snapshot-id"]
+
+    table = written / "expire_test"
+    files_before = set((table / "data").glob("*.parquet"))
+    if len(files_before) != 3:
+        raise SystemExit(f"expected 3 parquet files before expiration, got {len(files_before)}")
+
+    run("alter table expire_test expire snapshots retain last 2")
+
+    after_meta = metadata()
+    kept_ids = [s["snapshot-id"] for s in after_meta["snapshots"]]
+    if kept_ids != [snap2, snap3]:
+        raise SystemExit(f"expected kept snapshots {[snap2, snap3]}, got {kept_ids}")
+    log_ids = [e["snapshot-id"] for e in after_meta["snapshot-log"]]
+    if snap1 in log_ids:
+        raise SystemExit(f"expired snapshot {snap1} still in snapshot-log: {log_ids}")
+
+    files_after = set((table / "data").glob("*.parquet"))
+    if len(files_after) != 2:
+        raise SystemExit(f"expected 2 parquet files after expiring snap1, got {len(files_after)}")
+
+    failed = subprocess.run(
+        [str(SCALAKE), "sql", f"select * from expire_test version as of {snap1}"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if failed.returncode == 0 or "has no snapshot" not in failed.stderr:
+        raise SystemExit(f"expected expired snapshot {snap1} to be refused, got: {failed.stderr}")
+
+    expected_kept = [(10, "kept"), (20, "twenty")]
+    expected_latest = [(10, "kept"), (20, "twenty"), (30, "thirty")]
+
+    got_kept = [(r["id"], r["label"]) for r in run(f"select id, label from expire_test version as of {snap2} order by id")]
+    if got_kept != expected_kept:
+        raise SystemExit(f"scalake kept snapshot rows differ: {got_kept} != {expected_kept}")
+
+    duck_kept = con.execute(
+        f"SELECT id, label FROM iceberg_scan('{table}', snapshot_from_id = {snap2}) ORDER BY id"
+    ).fetchall()
+    if duck_kept != expected_kept:
+        raise SystemExit(f"duckdb kept snapshot rows differ: {duck_kept} != {expected_kept}")
+
+    got_latest = [(r["id"], r["label"]) for r in run("select id, label from expire_test order by id")]
+    duck_latest = con.execute(
+        f"SELECT id, label FROM iceberg_scan('{table}') ORDER BY id"
+    ).fetchall()
+    if got_latest != expected_latest or duck_latest != expected_latest:
+        raise SystemExit(f"latest rows after expiration differ:\n scalake {got_latest}\n duckdb {duck_latest}")
+
+
 def main() -> None:
     if not SCALAKE.exists():
         raise SystemExit(f"build the binary first: {SCALAKE}")
@@ -451,7 +529,8 @@ def main() -> None:
         compare_views(env, ref)
         compare_schema_evolution(env, con, written)
         compare_compaction(env, con, written)
-    print("iceberg rows, views, schema evolution and compaction match DuckDB")
+        compare_expire_snapshots(env, con, written)
+    print("iceberg rows, views, schema evolution, compaction and snapshot expiration match DuckDB")
 
 
 if __name__ == "__main__":

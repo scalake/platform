@@ -1966,7 +1966,26 @@ const Parser = struct {
             if (p.acceptAll(&.{ .set, .not, .null })) break :blk .{ .set_not_null = target_column };
             if (p.acceptAll(&.{ .drop, .not, .null })) break :blk .{ .drop_not_null = target_column };
             return p.unexpected("TYPE, SET or DROP");
-        } else return p.unexpected("ADD, DROP, RENAME or ALTER");
+        } else if (p.isWord(0, "expire")) blk: {
+            _ = p.advance();
+            if (!p.isWord(0, "snapshots")) return p.unexpected("SNAPSHOTS");
+            _ = p.advance();
+            var older_than: ?*const Expr = null;
+            var retain_last: ?*const Expr = null;
+            while (true) {
+                if (older_than == null and p.isWord(0, "older")) {
+                    _ = p.advance();
+                    if (!p.isWord(0, "than")) return p.unexpected("THAN");
+                    _ = p.advance();
+                    older_than = try p.new(try p.expression());
+                } else if (retain_last == null and p.isWord(0, "retain")) {
+                    _ = p.advance();
+                    try p.expect(.last);
+                    retain_last = try p.new(try p.expression());
+                } else break;
+            }
+            break :blk .{ .expire_snapshots = .{ .older_than = older_than, .retain_last = retain_last } };
+        } else return p.unexpected("ADD, DROP, RENAME, ALTER or EXPIRE SNAPSHOTS");
         return .{ .alter_table = .{ .name = target, .if_exists = if_exists, .change = change } };
     }
 

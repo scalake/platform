@@ -80,6 +80,11 @@ test "definitions and changes" {
         .{ "optimize table notes where id > 1", "OPTIMIZE notes WHERE id > 1" },
         .{ "explain optimize notes", "EXPLAIN OPTIMIZE notes" },
         .{ "select optimize from optimize", "SELECT \"optimize\" FROM \"optimize\"" },
+        .{ "alter table notes expire snapshots", "ALTER TABLE notes EXPIRE SNAPSHOTS" },
+        .{ "alter table if exists s.notes expire snapshots older than '2026-01-01T00:00:00Z'", "ALTER TABLE IF EXISTS s.notes EXPIRE SNAPSHOTS OLDER THAN '2026-01-01T00:00:00Z'" },
+        .{ "alter table notes expire snapshots retain last 3", "ALTER TABLE notes EXPIRE SNAPSHOTS RETAIN LAST 3" },
+        .{ "alter table notes expire snapshots retain last 2 older than timestamp '2026-01-01 00:00:00'", "ALTER TABLE notes EXPIRE SNAPSHOTS OLDER THAN timestamp '2026-01-01 00:00:00' RETAIN LAST 2" },
+        .{ "select expire, snapshots, older, than, retain from t", "SELECT expire, snapshots, older, than, retain FROM t" },
     });
 }
 

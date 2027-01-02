@@ -294,6 +294,10 @@ pub const Change = union(enum) {
     drop_default: Name,
     set_not_null: Name,
     drop_not_null: Name,
+    expire_snapshots: struct {
+        older_than: ?*const Expr = null,
+        retain_last: ?*const Expr = null,
+    },
 };
 
 pub const Assignment = struct { column: Path, value: Expr };

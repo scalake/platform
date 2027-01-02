@@ -23,6 +23,8 @@ pub const Error = error{
     ColumnExists,
     /// Something of the table is made of the column, or there is no other
     ColumnUsed,
+    InvalidRetainCount,
+    UnsupportedRefs,
 } || table_mod.Error || parquet.writer.Error || avro_write.Error || std.Io.Writer.Error;
 
 const manifest_list_schema =
@@ -802,6 +804,260 @@ pub fn alter(gpa: Allocator, io: std.Io, store: storage.Storage, prefix: []const
     try publish(arena, io, store, prefix, bytes, opened.hint);
 }
 
+pub const ExpireOptions = struct {
+    older_than_ms: ?i64 = null,
+    retain_last: usize = 1,
+};
+
+pub const ExpireResult = struct {
+    snapshots_expired: usize = 0,
+    snapshots_kept: usize = 0,
+    data_files_deleted: usize = 0,
+    manifests_deleted: usize = 0,
+    manifest_lists_deleted: usize = 0,
+};
+
+/// Removes expired snapshots from table metadata and deletes unreferenced data and manifest files.
+pub fn expireSnapshots(
+    gpa: Allocator,
+    io: std.Io,
+    store: storage.Storage,
+    prefix: []const u8,
+    options: ExpireOptions,
+    now_ms: i64,
+) Error!ExpireResult {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const opened = try table_mod.openRoot(arena, store, prefix) orelse return error.NotIceberg;
+    var root = opened.object;
+    if (table_mod.isView(root)) return error.IsView;
+    const format_version = table_mod.intField(root, "format-version") orelse return error.Corrupt;
+    if (format_version < 1) return error.Corrupt;
+    if (format_version != 2) return error.UnsupportedVersion;
+
+    const current_snapshot_id = table_mod.intField(root, "current-snapshot-id") orelse -1;
+    if (root.get("refs")) |refs| {
+        if (refs != .object) return error.Corrupt;
+        var it = refs.object.iterator();
+        while (it.next()) |entry| {
+            if (!std.mem.eql(u8, entry.key_ptr.*, "main")) return error.UnsupportedRefs;
+            if (entry.value_ptr.* != .object) return error.Corrupt;
+            if (table_mod.intField(entry.value_ptr.object, "snapshot-id")) |ref_snap| {
+                if (ref_snap != current_snapshot_id) return error.UnsupportedRefs;
+            }
+        }
+    }
+    if (options.retain_last < 1) return error.InvalidRetainCount;
+
+    const snapshots_val = root.get("snapshots") orelse return error.Corrupt;
+    if (snapshots_val != .array) return error.Corrupt;
+    const items = snapshots_val.array.items;
+    if (current_snapshot_id < 0 or items.len == 0) return .{};
+
+    const SnapInfo = struct {
+        id: i64,
+        parent_id: ?i64,
+        timestamp_ms: i64,
+        manifest_list: []const u8,
+        keep: bool = false,
+    };
+
+    const snaps = try arena.alloc(SnapInfo, items.len);
+    var by_id: std.AutoHashMapUnmanaged(i64, usize) = .empty;
+    for (items, 0..) |item, i| {
+        if (item != .object) return error.Corrupt;
+        const id = table_mod.intField(item.object, "snapshot-id") orelse return error.Corrupt;
+        const list_path = table_mod.stringField(item.object, "manifest-list") orelse return error.Corrupt;
+        snaps[i] = .{
+            .id = id,
+            .parent_id = table_mod.intField(item.object, "parent-snapshot-id"),
+            .timestamp_ms = table_mod.intField(item.object, "timestamp-ms") orelse 0,
+            .manifest_list = list_path,
+        };
+        try by_id.put(arena, id, i);
+    }
+
+    const current_idx = by_id.get(current_snapshot_id) orelse return error.Corrupt;
+    var kept_count: usize = 0;
+
+    // Retain up to `retain_last` snapshots along the active lineage from current_snapshot_id.
+    var walk: ?usize = current_idx;
+    while (walk) |idx| {
+        if (kept_count >= options.retain_last or snaps[idx].keep) break;
+        snaps[idx].keep = true;
+        kept_count += 1;
+        walk = if (snaps[idx].parent_id) |pid| by_id.get(pid) else null;
+    }
+
+    // If lineage ended before `retain_last`, retain newest remaining snapshots by timestamp/order.
+    const target_keep = @min(options.retain_last, snaps.len);
+    while (kept_count < target_keep) {
+        var best: ?usize = null;
+        for (snaps, 0..) |s, i| {
+            if (s.keep) continue;
+            if (best == null or s.timestamp_ms >= snaps[best.?].timestamp_ms) best = i;
+        }
+        snaps[best.?].keep = true;
+        kept_count += 1;
+    }
+
+    if (options.older_than_ms) |cutoff| {
+        for (snaps) |*s| {
+            if (!s.keep and s.timestamp_ms >= cutoff) {
+                s.keep = true;
+                kept_count += 1;
+            }
+        }
+    }
+
+    const expired_count = snaps.len - kept_count;
+    if (expired_count == 0) return .{ .snapshots_expired = 0, .snapshots_kept = kept_count };
+
+    var kept_lists: std.StringHashMapUnmanaged(void) = .empty;
+    var kept_manifests: std.StringHashMapUnmanaged(void) = .empty;
+    var kept_data_files: std.StringHashMapUnmanaged(void) = .empty;
+
+    for (snaps) |s| {
+        if (!s.keep) continue;
+        const list_key = try table_mod.resolve(arena, prefix, s.manifest_list);
+        try kept_lists.put(arena, list_key, {});
+        const list_bytes = try readAllLimit(arena, store, list_key, 16 * 1024 * 1024);
+        var list = try avro.File.open(arena, list_bytes);
+        defer list.deinit();
+        var manifests: usize = 0;
+        while (try list.next()) |record| {
+            manifests += 1;
+            if (manifests > 10_000) return error.TooLong;
+            if (record.field("content")) |c| if (c.asLong()) |n| if (n != 0) return error.UnsupportedDeletes;
+            const path = (record.field("manifest_path") orelse return error.Corrupt).asString() orelse return error.Corrupt;
+            const manifest_key = try table_mod.resolve(arena, prefix, path);
+            const gop = try kept_manifests.getOrPut(arena, manifest_key);
+            if (gop.found_existing) continue;
+            const manifest_bytes = try readAllLimit(arena, store, manifest_key, 16 * 1024 * 1024);
+            var manifest = try avro.File.open(arena, manifest_bytes);
+            defer manifest.deinit();
+            var entries: usize = 0;
+            while (try manifest.next()) |entry| {
+                entries += 1;
+                if (entries > 10_000) return error.TooLong;
+                const code = (entry.field("status") orelse return error.Corrupt).asLong() orelse return error.Corrupt;
+                if (code != 0 and code != 1 and code != 2) return error.Corrupt;
+                var data = entry.field("data_file") orelse return error.Corrupt;
+                if (data == .@"union") data = data.@"union".value.*;
+                if (data.field("content")) |c| if (c.asLong()) |n| if (n != 0) return error.UnsupportedDeletes;
+                if (code == 2) continue;
+                const file_path = (data.field("file_path") orelse return error.Corrupt).asString() orelse return error.Corrupt;
+                const data_key = try table_mod.resolve(arena, prefix, file_path);
+                try kept_data_files.put(arena, data_key, {});
+            }
+        }
+    }
+
+    var delete_lists: std.ArrayList([]const u8) = .empty;
+    var seen_lists: std.StringHashMapUnmanaged(void) = .empty;
+    var delete_manifests: std.ArrayList([]const u8) = .empty;
+    var seen_manifests: std.StringHashMapUnmanaged(void) = .empty;
+    var delete_data_files: std.ArrayList([]const u8) = .empty;
+    var seen_data_files: std.StringHashMapUnmanaged(void) = .empty;
+
+    for (snaps) |s| {
+        if (s.keep) continue;
+        const list_key = try table_mod.resolve(arena, prefix, s.manifest_list);
+        if (!kept_lists.contains(list_key)) {
+            const gop = try seen_lists.getOrPut(arena, list_key);
+            if (!gop.found_existing) try delete_lists.append(arena, list_key);
+        }
+        const list_bytes = try readAllLimit(arena, store, list_key, 16 * 1024 * 1024);
+        var list = try avro.File.open(arena, list_bytes);
+        defer list.deinit();
+        var manifests: usize = 0;
+        while (try list.next()) |record| {
+            manifests += 1;
+            if (manifests > 10_000) return error.TooLong;
+            if (record.field("content")) |c| if (c.asLong()) |n| if (n != 0) return error.UnsupportedDeletes;
+            const path = (record.field("manifest_path") orelse return error.Corrupt).asString() orelse return error.Corrupt;
+            const manifest_key = try table_mod.resolve(arena, prefix, path);
+            if (kept_manifests.contains(manifest_key)) continue;
+            const mgop = try seen_manifests.getOrPut(arena, manifest_key);
+            if (mgop.found_existing) continue;
+            try delete_manifests.append(arena, manifest_key);
+            const manifest_bytes = try readAllLimit(arena, store, manifest_key, 16 * 1024 * 1024);
+            var manifest = try avro.File.open(arena, manifest_bytes);
+            defer manifest.deinit();
+            var entries: usize = 0;
+            while (try manifest.next()) |entry| {
+                entries += 1;
+                if (entries > 10_000) return error.TooLong;
+                const code = (entry.field("status") orelse return error.Corrupt).asLong() orelse return error.Corrupt;
+                if (code != 0 and code != 1 and code != 2) return error.Corrupt;
+                var data = entry.field("data_file") orelse return error.Corrupt;
+                if (data == .@"union") data = data.@"union".value.*;
+                if (data.field("content")) |c| if (c.asLong()) |n| if (n != 0) return error.UnsupportedDeletes;
+                const file_path = (data.field("file_path") orelse return error.Corrupt).asString() orelse return error.Corrupt;
+                const data_key = try table_mod.resolve(arena, prefix, file_path);
+                if (!kept_data_files.contains(data_key)) {
+                    const dgop = try seen_data_files.getOrPut(arena, data_key);
+                    if (!dgop.found_existing) try delete_data_files.append(arena, data_key);
+                }
+            }
+        }
+    }
+
+    var kept_ids: std.AutoHashMapUnmanaged(i64, void) = .empty;
+    var new_snapshots: std.json.Array = .init(arena);
+    for (items, snaps) |item, s| {
+        if (!s.keep) continue;
+        try kept_ids.put(arena, s.id, {});
+        try new_snapshots.append(item);
+    }
+
+    if (root.get("snapshot-log")) |log_val| {
+        if (log_val != .array) return error.Corrupt;
+        var new_log: std.json.Array = .init(arena);
+        for (log_val.array.items) |entry| {
+            if (entry != .object) return error.Corrupt;
+            const sid = table_mod.intField(entry.object, "snapshot-id") orelse return error.Corrupt;
+            if (kept_ids.contains(sid)) try new_log.append(entry);
+        }
+        try root.put(arena, "snapshot-log", .{ .array = new_log });
+    }
+
+    try root.put(arena, "snapshots", .{ .array = new_snapshots });
+    try root.put(arena, "last-updated-ms", .{ .integer = @max(now_ms, table_mod.intField(root, "last-updated-ms") orelse 0) });
+
+    const meta_bytes = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = root }, .{});
+    try publish(arena, io, store, prefix, meta_bytes, opened.hint);
+
+    var data_deleted: usize = 0;
+    for (delete_data_files.items) |key| {
+        if (store.delete(key)) |_| {
+            data_deleted += 1;
+        } else |err| if (err != error.NotFound) return err;
+    }
+    var manifests_deleted: usize = 0;
+    for (delete_manifests.items) |key| {
+        if (store.delete(key)) |_| {
+            manifests_deleted += 1;
+        } else |err| if (err != error.NotFound) return err;
+    }
+    var lists_deleted: usize = 0;
+    for (delete_lists.items) |key| {
+        if (store.delete(key)) |_| {
+            lists_deleted += 1;
+        } else |err| if (err != error.NotFound) return err;
+    }
+
+    return .{
+        .snapshots_expired = expired_count,
+        .snapshots_kept = kept_count,
+        .data_files_deleted = data_deleted,
+        .manifests_deleted = manifests_deleted,
+        .manifest_lists_deleted = lists_deleted,
+    };
+}
+
 fn find(fields: []const std.json.Value, name: []const u8) ?usize {
     for (fields, 0..) |field, i| {
         if (std.ascii.eqlIgnoreCase(table_mod.stringField(field.object, "name") orelse continue, name)) return i;
@@ -1267,4 +1523,149 @@ test "compact detects concurrent writes and cleans up unlinked objects" {
     var after = try table_mod.Table.open(gpa, store, "r");
     defer after.deinit();
     try testing.expectEqual(@as(usize, 3), after.columns.len);
+}
+
+test "expireSnapshots prunes old snapshots and unreferenced files while keeping retained snapshots and surviving races" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var local: storage.Local = try .init(gpa, io, tmp.dir, .{});
+    defer local.deinit();
+    const store = local.storage();
+
+    const cols = [_]DataType.Field{
+        .{ .name = "id", .type = .int32, .nullable = true },
+        .{ .name = "name", .type = .string, .nullable = true },
+    };
+    try create(gpa, io, store, "e", "file:///e", &cols, 100);
+
+    // Empty table is a no-op
+    const empty_res = try expireSnapshots(gpa, io, store, "e", .{}, 105);
+    try testing.expectEqual(@as(usize, 0), empty_res.snapshots_expired);
+    try testing.expectEqual(@as(usize, 0), empty_res.snapshots_kept);
+    try testing.expectError(error.InvalidRetainCount, expireSnapshots(gpa, io, store, "e", .{ .retain_last = 0 }, 105));
+
+    // Snapshot 1 at t=1000 (replaced later)
+    const b1 = try testBatch(gpa, &cols, &.{1}, &.{"one"});
+    defer b1.release();
+    try append(gpa, io, store, "e", "file:///e", &.{b1}, 1000);
+    const snap1 = blk: {
+        var t = try table_mod.Table.open(gpa, store, "e");
+        defer t.deinit();
+        break :blk t.snapshot_id;
+    };
+
+    // Single snapshot never expires even with future older_than_ms
+    const single_res = try expireSnapshots(gpa, io, store, "e", .{ .older_than_ms = 999999 }, 1500);
+    try testing.expectEqual(@as(usize, 0), single_res.snapshots_expired);
+    try testing.expectEqual(@as(usize, 1), single_res.snapshots_kept);
+
+    // Snapshot 2 at t=2000 replaces snapshot 1's file
+    const b2 = try testBatch(gpa, &cols, &.{2}, &.{"two"});
+    defer b2.release();
+    try replace(gpa, io, store, "e", "file:///e", &.{b2}, 2000);
+    const snap2 = blk: {
+        var t = try table_mod.Table.open(gpa, store, "e");
+        defer t.deinit();
+        break :blk t.snapshot_id;
+    };
+
+    // Snapshot 3 at t=3000 appends to snapshot 2 (shares snapshot 2's file!)
+    const b3 = try testBatch(gpa, &cols, &.{3}, &.{"three"});
+    defer b3.release();
+    try append(gpa, io, store, "e", "file:///e", &.{b3}, 3000);
+    const snap3 = blk: {
+        var t = try table_mod.Table.open(gpa, store, "e");
+        defer t.deinit();
+        break :blk t.snapshot_id;
+    };
+
+    // Snapshot 4 at t=4000 compacts snapshot 3's two files into one file
+    const comp = try compact(gpa, io, store, "e", "file:///e", .{ .target_file_bytes = 1024 * 1024 }, 4000);
+    try testing.expect(comp.compacted);
+    const snap4 = comp.snapshot_id.?;
+
+    // Concurrent race before publish must not delete any files
+    const ExpireRacer = struct {
+        inner: storage.Storage,
+        io: std.Io,
+        gpa: Allocator,
+        raced: bool = false,
+        deletes: usize = 0,
+
+        fn asStorage(self: *@This()) storage.Storage {
+            return .{
+                .context = self,
+                .vtable = &.{ .open = openFn, .put = putFn, .list = listFn, .delete = deleteFn },
+            };
+        }
+        fn openFn(ctx: *anyopaque, key: []const u8) storage.Error!storage.Object {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.open(key);
+        }
+        fn listFn(ctx: *anyopaque, arena: Allocator, options: storage.storage.ListOptions) storage.Error!storage.storage.Page {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.inner.list(arena, options);
+        }
+        fn deleteFn(ctx: *anyopaque, key: []const u8) storage.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!std.mem.endsWith(u8, key, ".metadata.json")) self.deletes += 1;
+            return self.inner.delete(key);
+        }
+        fn putFn(ctx: *anyopaque, key: []const u8, bytes: []const u8, cond: storage.storage.Condition) storage.Error!storage.ETag {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.raced and std.mem.endsWith(u8, key, ".metadata.json")) {
+                self.raced = true;
+                alter(self.gpa, self.io, self.inner, "e", .{ .add = .{ .name = "extra", .type = .int32, .nullable = true } }, 4100) catch return error.IoFailed;
+            }
+            return self.inner.put(key, bytes, cond);
+        }
+    };
+    var racer: ExpireRacer = .{ .inner = store, .io = io, .gpa = gpa };
+    try testing.expectError(error.Changed, expireSnapshots(gpa, io, racer.asStorage(), "e", .{ .retain_last = 2 }, 4200));
+    try testing.expectEqual(@as(usize, 0), racer.deletes);
+
+    // Expire older than 3500 while retaining last 2 -> keeps snap3 and snap4, expires snap1 and snap2!
+    // snap1's data file is unreferenced and deleted, while snap2's data file is still shared with snap3 and kept!
+    const res1 = try expireSnapshots(gpa, io, store, "e", .{ .older_than_ms = 3500, .retain_last = 2 }, 4500);
+    try testing.expectEqual(@as(usize, 2), res1.snapshots_expired);
+    try testing.expectEqual(@as(usize, 2), res1.snapshots_kept);
+    try testing.expectEqual(@as(usize, 1), res1.data_files_deleted);
+    try testing.expectEqual(@as(usize, 2), res1.manifests_deleted);
+    try testing.expectEqual(@as(usize, 2), res1.manifest_lists_deleted);
+
+    try testing.expectError(error.NoSnapshot, table_mod.Table.openAt(gpa, store, "e", snap1));
+    try testing.expectError(error.NoSnapshot, table_mod.Table.openAt(gpa, store, "e", snap2));
+    {
+        var kept3 = try table_mod.Table.openAt(gpa, store, "e", snap3);
+        defer kept3.deinit();
+        try testing.expectEqual(@as(usize, 2), kept3.files.len);
+        for (kept3.files) |key| {
+            const obj = try store.open(key);
+            obj.close();
+        }
+    }
+
+    // Now expire retaining only the last 1 snapshot -> expires snap3, deleting the 2 pre-compact files!
+    const res2 = try expireSnapshots(gpa, io, store, "e", .{ .retain_last = 1 }, 5000);
+    try testing.expectEqual(@as(usize, 1), res2.snapshots_expired);
+    try testing.expectEqual(@as(usize, 1), res2.snapshots_kept);
+    try testing.expectEqual(@as(usize, 2), res2.data_files_deleted);
+
+    try testing.expectError(error.NoSnapshot, table_mod.Table.openAt(gpa, store, "e", snap3));
+    {
+        var kept4 = try table_mod.Table.openAt(gpa, store, "e", snap4);
+        defer kept4.deinit();
+        try testing.expectEqual(@as(usize, 1), kept4.files.len);
+        try testing.expectEqual(@as(usize, 1), kept4.snapshots.len);
+        const obj = try store.open(kept4.files[0]);
+        obj.close();
+    }
+
+    var list_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer list_arena.deinit();
+    const remaining_data = try store.list(list_arena.allocator(), .{ .prefix = "e/data/" });
+    try testing.expectEqual(@as(usize, 1), remaining_data.entries.len);
 }

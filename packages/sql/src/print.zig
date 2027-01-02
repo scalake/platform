@@ -205,6 +205,11 @@ fn change(w: *Writer, c: ast.Change) Error!void {
         .drop_default => |n| try alterColumn(w, n, " DROP DEFAULT"),
         .set_not_null => |n| try alterColumn(w, n, " SET NOT NULL"),
         .drop_not_null => |n| try alterColumn(w, n, " DROP NOT NULL"),
+        .expire_snapshots => |e| {
+            try w.writeAll(" EXPIRE SNAPSHOTS");
+            try clause(w, " OLDER THAN ", e.older_than);
+            try clause(w, " RETAIN LAST ", e.retain_last);
+        },
     }
 }
 

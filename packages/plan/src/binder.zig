@@ -2618,6 +2618,10 @@ const Binder = struct {
                     };
                 }
                 const found = try b.tables.tableAt(b.arena, parts, version) orelse {
+                    if (version) |v| if (try b.tables.tableAt(b.arena, parts, null)) |latest| {
+                        if (latest.view) |view| return b.bindView(latest.name, view, t, path);
+                        return b.fail(t.version.?.span, "the table {s} has no snapshot {d}", .{ try b.pathText(path), v });
+                    };
                     var names: std.ArrayList([]const u8) = .empty;
                     try names.appendSlice(b.arena, try b.tables.names(b.arena));
                     for (b.ctes.items) |c| try names.append(b.arena, c.name);
