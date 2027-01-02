@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
+	import BrandMark from '#lib/BrandMark.svelte';
 	import PlusMarker from '#lib/PlusMarker.svelte';
 
 	interface Props {
@@ -70,28 +71,8 @@
 	<div class="frame-gutter">
 		<div class="frame-box header-box">
 			<a class="brand" href={home} onclick={closeMenu}>
-				<span class="brand-mark" aria-hidden="true">
-					<svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-						<rect x="1.5" y="1.5" width="21" height="21" rx="6" fill="#130f0c" />
-						<path
-							d="M7 9.25L12 6.5L17 9.25L12 12L7 9.25Z"
-							fill="#266df0"
-						/>
-						<path
-							d="M7 13L12 15.75L17 13"
-							stroke="#fdfcfc"
-							stroke-width="1.6"
-							stroke-linecap="round"
-							stroke-linejoin="round"
-						/>
-						<path
-							d="M7 16.25L12 19L17 16.25"
-							stroke="#d4f1ff"
-							stroke-width="1.6"
-							stroke-linecap="round"
-							stroke-linejoin="round"
-						/>
-					</svg>
+				<span class="brand-mark">
+					<BrandMark size={26} />
 				</span>
 				<span class="brand-name">Scalake</span>
 			</a>

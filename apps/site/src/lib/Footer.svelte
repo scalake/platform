@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { resolve } from '$app/paths';
+	import BrandMark from '#lib/BrandMark.svelte';
 	import DotField from '#lib/DotField.svelte';
 	import PlusMarker from '#lib/PlusMarker.svelte';
 
@@ -18,35 +19,18 @@
 			<div class="footer-top">
 				<div class="footer-brand-col">
 					<a class="brand" href={home}>
-						<span class="brand-mark" aria-hidden="true">
-							<svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-								<rect x="1.5" y="1.5" width="21" height="21" rx="6" fill="#130f0c" />
-								<path d="M7 9.25L12 6.5L17 9.25L12 12L7 9.25Z" fill="#266df0" />
-								<path
-									d="M7 13L12 15.75L17 13"
-									stroke="#fdfcfc"
-									stroke-width="1.6"
-									stroke-linecap="round"
-									stroke-linejoin="round"
-								/>
-								<path
-									d="M7 16.25L12 19L17 16.25"
-									stroke="#d4f1ff"
-									stroke-width="1.6"
-									stroke-linecap="round"
-									stroke-linejoin="round"
-								/>
-							</svg>
+						<span class="brand-mark">
+							<BrandMark size={26} />
 						</span>
 						<span class="brand-name">Scalake</span>
 					</a>
 					<p class="footer-tagline">
-						The open-source lakehouse you run yourself. One Zig binary, Apache Iceberg tables in
-						storage you own, and a Svelte 5 console.
+						The open-source lakehouse you run yourself. Query your files and Apache Iceberg tables
+						on storage you own.
 					</p>
 					<div class="footer-meta-pill">
 						<span class="status-dot" aria-hidden="true"></span>
-						<span>Apache-2.0 · Zig 0.16 · Svelte 5</span>
+						<span>Free and Open source (Apache-2.0)</span>
 					</div>
 				</div>
 

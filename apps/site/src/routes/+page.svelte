@@ -11,7 +11,7 @@
 
 	const title = 'Scalake: Iceberg tables and SQL, in one binary you run yourself';
 	const description =
-		'Query Parquet, CSV, JSON and Markdown, keep named Iceberg tables in storage you own, and answer SQL on localhost. Apache 2.0. Pipelines, dashboards and a cluster come next.';
+		'Query your files and Apache Iceberg tables on storage you own, in one binary with no lock-in. Free and Open source (Apache-2.0).';
 	const canonical = $derived(
 		page.url.pathname.startsWith('/platform')
 			? 'https://scalake.github.io/platform/'
@@ -21,16 +21,16 @@
 	/* Hero flow ticker */
 	const heroSteps = [
 		{
-			label: '01 · Ask files in place',
-			text: 'Query Parquet, CSV, JSON, and Markdown folders on local disk or S3 without importing first.'
+			label: '01 · Query files in place',
+			text: 'Run SQL directly on Parquet, CSV, JSON, and Markdown folders on local disk or S3.'
 		},
 		{
-			label: '02 · Name Iceberg tables',
-			text: 'Write transactional Apache Iceberg tables under warehouse/ that DuckDB and PyIceberg read directly.'
+			label: '02 · Keep open Iceberg tables',
+			text: 'Save named Apache Iceberg tables in your own storage, readable directly by scaupDB and PyIceberg.'
 		},
 		{
-			label: '03 · Serve SQL on localhost',
-			text: 'Start scalake serve on 127.0.0.1:8080 for scripts, the catalog, and the Svelte 5 SQL editor.'
+			label: '03 · Serve SQL & web console',
+			text: 'Start the local server for your scripts, table catalog, and browser SQL editor.'
 		}
 	];
 
@@ -66,9 +66,9 @@
 	/* Verification marquee items */
 	const proofSuites = [
 		{ metric: '22 / 22', label: 'TPC-H reference queries' },
-		{ metric: '43 / 43', label: 'ClickBench rows vs DuckDB' },
-		{ metric: '4,160', label: 'Recorded DuckDB type casts' },
-		{ metric: '14 / 14', label: 'DuckDB Iceberg interop' },
+		{ metric: '43 / 43', label: 'ClickBench rows vs scaupDB' },
+		{ metric: '4,160', label: 'Recorded scaupDB type casts' },
+		{ metric: '14 / 14', label: 'scaupDB Iceberg interop' },
 		{ metric: '13 / 13', label: 'PyIceberg interop' },
 		{ metric: '230+', label: 'SQL functions & RE2 regex' },
 		{ metric: '83 zones', label: 'IANA tzdata timestamps' },
@@ -123,7 +123,7 @@
 			version: 'v3',
 			op: 'MERGE INTO notes',
 			summary: '1 updated · 1 inserted · 2 Parquet files active',
-			sql: 'SELECT owner, status FROM notes VERSION AS OF 3 ORDER BY owner;',
+			sql: `SELECT owner, status\nFROM notes VERSION AS OF 3\nORDER BY owner;`,
 			rows: [
 				['Eva', 'done'],
 				['Jun', 'open'],
@@ -134,7 +134,7 @@
 			version: 'v2',
 			op: 'UPDATE notes SET status = ...',
 			summary: 'Position delete + data manifest written atomically',
-			sql: 'SELECT owner, status FROM notes VERSION AS OF 2 ORDER BY owner;',
+			sql: `SELECT owner, status\nFROM notes VERSION AS OF 2\nORDER BY owner;`,
 			rows: [
 				['Eva', 'done'],
 				['Lin', 'open']
@@ -144,7 +144,7 @@
 			version: 'v1',
 			op: 'CREATE TABLE notes AS SELECT ...',
 			summary: 'Initial snapshot under warehouse/notes/metadata/',
-			sql: 'SELECT owner, status FROM notes VERSION AS OF 1 ORDER BY owner;',
+			sql: `SELECT owner, status\nFROM notes VERSION AS OF 1\nORDER BY owner;`,
 			rows: [
 				['Eva', 'open'],
 				['Lin', 'open']
@@ -365,7 +365,7 @@ SELECT path, status, owner, body FROM 'notes/*.md';
 UPDATE notes SET status = 'done' WHERE owner = 'Eva';
 OPTIMIZE notes;
 
--- Read an earlier snapshot (also readable directly by DuckDB)
+-- Read an earlier snapshot (also readable directly by scaupDB)
 SELECT owner, status
 FROM notes VERSION AS OF 1
 ORDER BY owner;`,
@@ -403,7 +403,7 @@ ORDER BY owner;`,
 					{ k: 'plain', t: ' notes;' }
 				],
 				[{ k: 'plain', t: '' }],
-				[{ k: 'cm', t: '-- Read an earlier snapshot (also readable directly by DuckDB)' }],
+				[{ k: 'cm', t: '-- Read an earlier snapshot (also readable directly by scaupDB)' }],
 				[
 					{ k: 'kw', t: 'SELECT' },
 					{ k: 'plain', t: ' owner, status' }
@@ -527,7 +527,7 @@ const { columns, rows } = await res.json();`,
 			replaces: 'Delta Lake · Auto Loader',
 			title: 'Apache Iceberg Warehouse',
 			copy: 'Transactional CREATE, INSERT, UPDATE, DELETE, MERGE, OPTIMIZE, ALTER TABLE, and VERSION AS OF time travel in folders you own. Delta Lake comes later.',
-			detail: 'Readable by DuckDB & PyIceberg'
+			detail: 'Readable by scaupDB & PyIceberg'
 		},
 		{
 			status: 'Works from source',
@@ -607,8 +607,8 @@ const { columns, rows } = await res.json();`,
 			a: 'Not yet. Until the first packaged release ships, you clone the repository and build with moon, Bun, and Zig 0.16.0 (pinned in .prototools). Once built, apps/scalake/zig-out/bin/scalake is a single standalone executable.'
 		},
 		{
-			q: 'Can DuckDB, PyIceberg, or other engines read the tables Scalake writes?',
-			a: 'Yes. Named tables are standard Apache Iceberg in a warehouse folder you own, backed by Parquet data files and Avro/JSON metadata. Every commit runs interoperability suites verifying that DuckDB and PyIceberg read Scalake tables directly—leaving Scalake never requires an export.'
+			q: 'Can scaupDB, PyIceberg, or other engines read the tables Scalake writes?',
+			a: 'Yes. Named tables are standard Apache Iceberg in a warehouse folder you own, backed by Parquet data files and Avro/JSON metadata. Every commit runs interoperability suites verifying that scaupDB and PyIceberg read Scalake tables directly—leaving Scalake never requires an export.'
 		},
 		{
 			q: 'Why write the platform in Zig and Svelte instead of Java or Python?',
@@ -616,7 +616,7 @@ const { columns, rows } = await res.json();`,
 		},
 		{
 			q: 'How does Scalake check that SQL answers are right?',
-			a: 'Correctness comes before speed. Every operator is tested against an independent oracle: all 22 TPC-H queries match reference answers, all 43 ClickBench queries match DuckDB, and 4,160 type casts are verified against recorded DuckDB outputs. Unsupported SQL features are refused with an explicit error rather than approximated silently.'
+			a: 'Correctness comes before speed. Every operator is tested against an independent oracle: all 22 TPC-H queries match reference answers, all 43 ClickBench queries match scaupDB, and 4,160 type casts are verified against recorded scaupDB outputs. Unsupported SQL features are refused with an explicit error rather than approximated silently.'
 		},
 		{
 			q: 'How does authentication work when running scalake serve?',
@@ -654,7 +654,7 @@ const { columns, rows } = await res.json();`,
 					<div class="eyebrow-row">
 						<span class="eyebrow-pill">
 							<span class="eyebrow-dot" aria-hidden="true"></span>
-							<span>Apache-2.0 · Zig 0.16 &amp; Svelte 5</span>
+							<span>Free and Open source (Apache-2.0)</span>
 						</span>
 						<span class="eyebrow-note">Open-source alternative to Databricks</span>
 					</div>
@@ -662,9 +662,8 @@ const { columns, rows } = await res.json();`,
 					<h1 class="heading-h1 hero-title">The lakehouse you run yourself</h1>
 
 					<p class="hero-subtitle">
-						Today Scalake is one binary that queries Parquet, CSV, JSON, and Markdown with SQL,
-						keeps named Apache Iceberg tables in a warehouse you own, and serves SQL on localhost.
-						Pipelines, dashboards, and a cluster come next.
+						Query your files and Apache Iceberg tables on storage you own, in one binary with no
+						lock-in.
 					</p>
 
 					<div class="hero-cta-row">
@@ -907,7 +906,7 @@ const { columns, rows } = await res.json();`,
 
 						<div class="card-footnote">
 							<span class="interop-badge">Interop verified</span>
-							<span>14/14 DuckDB · 13/13 PyIceberg read the same folder</span>
+							<span>14/14 scaupDB · 13/13 PyIceberg read the same folder</span>
 						</div>
 					</div>
 
@@ -1257,7 +1256,7 @@ const { columns, rows } = await res.json();`,
 							</li>
 							<li>
 								<span class="check-icon" aria-hidden="true">✓</span>
-								<span>DuckDB and PyIceberg read your warehouse whether Scalake is running or not.</span>
+								<span>scaupDB and PyIceberg read your warehouse whether Scalake is running or not.</span>
 							</li>
 							<li>
 								<span class="check-icon" aria-hidden="true">✓</span>
@@ -1466,7 +1465,7 @@ const { columns, rows } = await res.json();`,
 		font-size: var(--text-body-lg);
 		line-height: 1.55;
 		color: var(--muted-foreground);
-		max-width: 60ch;
+		max-width: 50ch;
 	}
 
 	.hero-cta-row {
@@ -1753,7 +1752,8 @@ const { columns, rows } = await res.json();`,
 		color: var(--color-ink);
 		background: var(--color-pure);
 		border-bottom: 1px solid var(--line);
-		overflow-x: auto;
+		white-space: pre-wrap;
+		overflow-wrap: anywhere;
 	}
 
 	.result-grid-wrap {
@@ -1789,8 +1789,9 @@ const { columns, rows } = await res.json();`,
 
 	.card-footnote {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
-		gap: 0.5rem;
+		gap: 0.4rem 0.5rem;
 		padding: 0.65rem 1.125rem;
 		border-top: 1px solid var(--line);
 		background: var(--color-offwhite);
@@ -1814,6 +1815,7 @@ const { columns, rows } = await res.json();`,
 
 	.snapshot-op {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.5rem;
 		font-size: 0.8rem;

@@ -6,115 +6,202 @@
 	let { activeStep = 0 }: Props = $props();
 </script>
 
-<div class="hero-flow" role="img" aria-label="Files on local disk or S3 flow into the single Scalake Zig binary and branch out to SQL shell queries, named Apache Iceberg tables in your warehouse, and the localhost HTTP server for the web console">
-	<svg viewBox="0 0 1040 272" fill="none" xmlns="http://www.w3.org/2000/svg" class="flow-svg">
+<div
+	class="hero-flow"
+	role="img"
+	aria-label="Files on local disk or S3 flow into the single Scalake binary and out to the SQL shell, open Iceberg tables readable by scaupDB, and the local server and web console"
+>
+	<svg viewBox="0 0 1040 252" fill="none" xmlns="http://www.w3.org/2000/svg" class="flow-svg">
 		<defs>
 			<filter id="card-shadow" x="-8%" y="-8%" width="116%" height="124%">
 				<feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#130f0c" flood-opacity="0.05" />
 				<feDropShadow dx="0" dy="0" stdDeviation="0.5" flood-color="#130f0c" flood-opacity="0.1" />
 			</filter>
-			<linearGradient id="beam-in" x1="210" y1="0" x2="386" y2="0" gradientUnits="userSpaceOnUse">
+			<linearGradient id="beam-in" x1="256" y1="0" x2="396" y2="0" gradientUnits="userSpaceOnUse">
 				<stop offset="0%" stop-color="#266df0" stop-opacity="0.25" />
 				<stop offset="100%" stop-color="#266df0" stop-opacity="1" />
 			</linearGradient>
-			<linearGradient id="beam-out" x1="654" y1="0" x2="824" y2="0" gradientUnits="userSpaceOnUse">
+			<linearGradient id="beam-out" x1="644" y1="0" x2="784" y2="0" gradientUnits="userSpaceOnUse">
 				<stop offset="0%" stop-color="#266df0" stop-opacity="1" />
 				<stop offset="100%" stop-color="#266df0" stop-opacity="0.3" />
 			</linearGradient>
 		</defs>
 
-		<!-- Base architectural tracks (left inputs -> center binary) -->
-		<path d="M 224 52 C 304 52, 314 118, 386 118" class={['rail', { lit: activeStep === 0 || activeStep === 1 }]} />
-		<path d="M 224 136 L 386 136" class={['rail', { lit: activeStep === 0 || activeStep === 1 }]} />
-		<path d="M 224 220 C 304 220, 314 154, 386 154" class={['rail', { lit: activeStep === 0 || activeStep === 2 }]} />
+		<!-- Column labels -->
+		<text x="24" y="18" class="col-heading">YOUR DATA</text>
+		<text x="520" y="18" text-anchor="middle" class="col-heading">ENGINE</text>
+		<text x="784" y="18" class="col-heading">HOW YOU USE IT</text>
 
-		<!-- Base architectural tracks (center binary -> right outputs) -->
-		<path d="M 654 118 C 726 118, 736 52, 816 52" class={['rail-out', { lit: activeStep === 0 }]} />
-		<path d="M 654 136 L 816 136" class={['rail-out', { lit: activeStep === 1 }]} />
-		<path d="M 654 154 C 726 154, 736 220, 816 220" class={['rail-out', { lit: activeStep === 2 }]} />
+		<!-- Tracks: left inputs -> center binary -->
+		<path
+			d="M 256 58 C 324 58, 332 116, 396 116"
+			class={['rail', { lit: activeStep === 0 || activeStep === 1 }]}
+		/>
+		<path
+			d="M 256 132 L 396 132"
+			class={['rail', { lit: activeStep === 0 || activeStep === 1 }]}
+		/>
+		<path
+			d="M 256 206 C 324 206, 332 148, 396 148"
+			class={['rail', { lit: activeStep === 0 || activeStep === 2 }]}
+		/>
 
-		<!-- Left Input Nodes -->
+		<!-- Tracks: center binary -> right outputs -->
+		<path d="M 644 116 C 708 116, 716 58, 784 58" class={['rail-out', { lit: activeStep === 0 }]} />
+		<path d="M 644 132 L 784 132" class={['rail-out', { lit: activeStep === 1 }]} />
+		<path
+			d="M 644 148 C 708 148, 716 206, 784 206"
+			class={['rail-out', { lit: activeStep === 2 }]}
+		/>
+
+		<!-- Left Input 1: Data files -->
 		<g filter="url(#card-shadow)">
-			<rect x="16" y="24" width="208" height="56" rx="10" fill="#ffffff" stroke={activeStep === 0 ? '#266df0' : '#e6e4e3'} />
-			<rect x="28" y="38" width="28" height="28" rx="6" fill="#f8f8f8" stroke="#f0efef" />
-			<text x="42" y="56" text-anchor="middle" class="mono-badge">.pq</text>
-			<text x="68" y="48" class="node-title">Parquet · CSV · JSON</text>
-			<text x="68" y="64" class="node-sub">year=2024/ partition pruning</text>
+			<rect
+				x="24"
+				y="30"
+				width="232"
+				height="56"
+				rx="10"
+				fill="#ffffff"
+				stroke={activeStep === 0 ? '#266df0' : '#e6e4e3'}
+			/>
+			<rect x="36" y="44" width="28" height="28" rx="7" fill="#f8f8f8" stroke="#f0efef" />
+			<rect x="43" y="51" width="14" height="14" rx="2" stroke="#130f0c" stroke-width="1.3" />
+			<line x1="43" y1="56" x2="57" y2="56" stroke="#130f0c" stroke-width="1.2" />
+			<line x1="50" y1="56" x2="50" y2="65" stroke="#130f0c" stroke-width="1.2" />
+			<text x="76" y="53" class="node-title">Parquet, CSV &amp; JSON</text>
+			<text x="76" y="70" class="node-sub">Query files in place</text>
 		</g>
 
+		<!-- Left Input 2: Markdown folders -->
 		<g filter="url(#card-shadow)">
-			<rect x="16" y="108" width="208" height="56" rx="10" fill="#ffffff" stroke={activeStep === 0 || activeStep === 1 ? '#266df0' : '#e6e4e3'} />
-			<rect x="28" y="122" width="28" height="28" rx="6" fill="#f8f8f8" stroke="#f0efef" />
-			<text x="42" y="140" text-anchor="middle" class="mono-badge">.md</text>
-			<text x="68" y="132" class="node-title">Markdown folders</text>
-			<text x="68" y="148" class="node-sub">Front matter as columns</text>
+			<rect
+				x="24"
+				y="104"
+				width="232"
+				height="56"
+				rx="10"
+				fill="#ffffff"
+				stroke={activeStep === 0 || activeStep === 1 ? '#266df0' : '#e6e4e3'}
+			/>
+			<rect x="36" y="118" width="28" height="28" rx="7" fill="#f8f8f8" stroke="#f0efef" />
+			<rect x="44" y="124" width="12" height="16" rx="2" stroke="#130f0c" stroke-width="1.3" />
+			<line x1="47" y1="129" x2="53" y2="129" stroke="#130f0c" stroke-width="1.2" stroke-linecap="round" />
+			<line x1="47" y1="133" x2="53" y2="133" stroke="#130f0c" stroke-width="1.2" stroke-linecap="round" />
+			<text x="76" y="127" class="node-title">Markdown folders</text>
+			<text x="76" y="144" class="node-sub">Notes as table rows</text>
 		</g>
 
+		<!-- Left Input 3: Local disk & S3 -->
 		<g filter="url(#card-shadow)">
-			<rect x="16" y="192" width="208" height="56" rx="10" fill="#ffffff" stroke={activeStep === 2 ? '#266df0' : '#e6e4e3'} />
-			<rect x="28" y="206" width="28" height="28" rx="6" fill="#f8f8f8" stroke="#f0efef" />
-			<text x="42" y="224" text-anchor="middle" class="mono-badge">S3</text>
-			<text x="68" y="216" class="node-title">Local disk &amp; S3</text>
-			<text x="68" y="232" class="node-sub">Memory &amp; --cache-dir</text>
+			<rect
+				x="24"
+				y="178"
+				width="232"
+				height="56"
+				rx="10"
+				fill="#ffffff"
+				stroke={activeStep === 2 ? '#266df0' : '#e6e4e3'}
+			/>
+			<rect x="36" y="192" width="28" height="28" rx="7" fill="#f8f8f8" stroke="#f0efef" />
+			<ellipse cx="50" cy="202" rx="6.5" ry="3" stroke="#130f0c" stroke-width="1.3" />
+			<path d="M43.5 202V209C43.5 210.66 46.41 212 50 212C53.59 212 56.5 210.66 56.5 209V202" stroke="#130f0c" stroke-width="1.3" />
+			<text x="76" y="201" class="node-title">Local disk &amp; S3</text>
+			<text x="76" y="218" class="node-sub">Your own storage</text>
 		</g>
 
-		<!-- Center Engine Hub: Single Zig Binary -->
+		<!-- Center Hub: Single Scalake Binary -->
 		<g filter="url(#card-shadow)">
-			<rect x="386" y="54" width="268" height="164" rx="15" fill="#ffffff" stroke="#130f0c" stroke-width="1.2" />
-			<!-- Top bar inside hub -->
-			<rect x="398" y="66" width="244" height="34" rx="8" fill="#130f0c" />
-			<circle cx="415" cy="83" r="5" fill="#266df0" />
-			<text x="428" y="87" class="hub-brand">scalake</text>
-			<text x="628" y="87" text-anchor="end" class="hub-tag">ZIG 0.16 · 1 BINARY</text>
+			<rect
+				x="396"
+				y="52"
+				width="248"
+				height="160"
+				rx="15"
+				fill="#ffffff"
+				stroke="#130f0c"
+				stroke-width="1.2"
+			/>
+			<!-- Top bar -->
+			<rect x="410" y="66" width="220" height="36" rx="9" fill="#130f0c" />
+			<!-- Mini Scalake refracted-iceberg mark -->
+			<g transform="translate(419, 73) scale(0.92)">
+				<path d="M6.25 10.75L13.25 4.5V10.75H6.25Z" fill="#fdfcfc" />
+				<path d="M13.25 4.5L18.25 10.75H13.25V4.5Z" fill="#93c5fd" />
+				<path d="M5.75 12.25H10.75V15.15H7.75L5.75 12.25Z" fill="#5b9bff" />
+				<path d="M10.75 12.25H17.75L14.95 15.15H10.75V12.25Z" fill="#266df0" />
+				<path d="M8.75 16.6H13.55L10.75 19.5L8.75 16.6Z" fill="#266df0" />
+			</g>
+			<text x="446" y="89" class="hub-brand">scalake</text>
+			<text x="616" y="88" text-anchor="end" class="hub-tag">One binary</text>
 
-			<!-- Internal pipeline stages -->
-			<rect x="398" y="110" width="76" height="46" rx="7" fill="#f8f8f8" stroke="#f0efef" />
-			<text x="436" y="130" text-anchor="middle" class="stage-name">Parser</text>
-			<text x="436" y="145" text-anchor="middle" class="stage-meta">230+ fns</text>
+			<!-- Plain-language capability rows -->
+			<rect x="410" y="112" width="220" height="38" rx="8" fill="#f8f8f8" stroke="#f0efef" />
+			<circle cx="426" cy="131" r="3.5" fill="#266df0" />
+			<text x="438" y="135" class="hub-row">SQL engine</text>
+			<text x="616" y="135" text-anchor="end" class="hub-row-sub">No setup</text>
 
-			<rect x="482" y="110" width="76" height="46" rx="7" fill="#f8f8f8" stroke="#f0efef" />
-			<text x="520" y="130" text-anchor="middle" class="stage-name">Planner</text>
-			<text x="520" y="145" text-anchor="middle" class="stage-meta">Typed SQL</text>
-
-			<rect x="566" y="110" width="76" height="46" rx="7" fill="#eff6ff" stroke="#bfdbfe" />
-			<text x="604" y="130" text-anchor="middle" class="stage-name-accent">Arrow</text>
-			<text x="604" y="145" text-anchor="middle" class="stage-meta-accent">Columns</text>
-
-			<!-- Bottom verification bar -->
-			<rect x="398" y="166" width="244" height="38" rx="7" fill="#f8f8f8" stroke="#f0efef" />
-			<circle cx="413" cy="185" r="3.5" fill="#48c651" />
-			<text x="424" y="189" class="verify-copy">22/22 TPC-H · 43/43 ClickBench</text>
+			<rect x="410" y="158" width="220" height="38" rx="8" fill="#eff6ff" stroke="#dbeafe" />
+			<circle cx="426" cy="177" r="3.5" fill="#48c651" />
+			<text x="438" y="181" class="hub-row">Open tables</text>
+			<text x="616" y="181" text-anchor="end" class="hub-row-accent">Zero lock-in</text>
 		</g>
 
-		<!-- Right Output Nodes -->
+		<!-- Right Output 1: SQL shell & exports -->
 		<g filter="url(#card-shadow)">
-			<rect x="816" y="24" width="208" height="56" rx="10" fill="#ffffff" stroke={activeStep === 0 ? '#266df0' : '#e6e4e3'} />
-			<circle cx="836" cy="52" r="5" fill={activeStep === 0 ? '#266df0' : '#d4d4d4'} />
-			<text x="850" y="48" class="node-title">scalake sql</text>
-			<text x="850" y="64" class="node-sub">Shell · Table · Parquet · CSV</text>
+			<rect
+				x="784"
+				y="30"
+				width="232"
+				height="56"
+				rx="10"
+				fill="#ffffff"
+				stroke={activeStep === 0 ? '#266df0' : '#e6e4e3'}
+			/>
+			<circle cx="804" cy="58" r="4.5" fill={activeStep === 0 ? '#266df0' : '#d4d4d4'} />
+			<text x="818" y="53" class="node-title">SQL shell &amp; exports</text>
+			<text x="818" y="70" class="node-sub">Terminal, Parquet or CSV</text>
 		</g>
 
+		<!-- Right Output 2: Iceberg tables -->
 		<g filter="url(#card-shadow)">
-			<rect x="816" y="108" width="208" height="56" rx="10" fill="#ffffff" stroke={activeStep === 1 ? '#266df0' : '#e6e4e3'} />
-			<circle cx="836" cy="136" r="5" fill={activeStep === 1 ? '#266df0' : '#d4d4d4'} />
-			<text x="850" y="132" class="node-title">Apache Iceberg</text>
-			<text x="850" y="148" class="node-sub">warehouse/ · DuckDB-readable</text>
+			<rect
+				x="784"
+				y="104"
+				width="232"
+				height="56"
+				rx="10"
+				fill="#ffffff"
+				stroke={activeStep === 1 ? '#266df0' : '#e6e4e3'}
+			/>
+			<circle cx="804" cy="132" r="4.5" fill={activeStep === 1 ? '#266df0' : '#d4d4d4'} />
+			<text x="818" y="127" class="node-title">Iceberg tables</text>
+			<text x="818" y="144" class="node-sub">Readable by scaupDB</text>
 		</g>
 
+		<!-- Right Output 3: Local server & UI -->
 		<g filter="url(#card-shadow)">
-			<rect x="816" y="192" width="208" height="56" rx="10" fill="#ffffff" stroke={activeStep === 2 ? '#266df0' : '#e6e4e3'} />
-			<circle cx="836" cy="220" r="5" fill={activeStep === 2 ? '#266df0' : '#d4d4d4'} />
-			<text x="850" y="216" class="node-title">scalake serve</text>
-			<text x="850" y="232" class="node-sub">127.0.0.1:8080 · Web console</text>
+			<rect
+				x="784"
+				y="178"
+				width="232"
+				height="56"
+				rx="10"
+				fill="#ffffff"
+				stroke={activeStep === 2 ? '#266df0' : '#e6e4e3'}
+			/>
+			<circle cx="804" cy="206" r="4.5" fill={activeStep === 2 ? '#266df0' : '#d4d4d4'} />
+			<text x="818" y="201" class="node-title">Local server &amp; UI</text>
+			<text x="818" y="218" class="node-sub">HTTP API &amp; web console</text>
 		</g>
 
-		<!-- Intersection dots at hub ports -->
-		<circle cx="386" cy="118" r="3" fill="#266df0" />
-		<circle cx="386" cy="136" r="3" fill="#266df0" />
-		<circle cx="386" cy="154" r="3" fill="#266df0" />
-		<circle cx="654" cy="118" r="3" fill={activeStep === 0 ? '#266df0' : '#a59f97'} />
-		<circle cx="654" cy="136" r="3" fill={activeStep === 1 ? '#266df0' : '#a59f97'} />
-		<circle cx="654" cy="154" r="3" fill={activeStep === 2 ? '#266df0' : '#a59f97'} />
+		<!-- Hub port markers -->
+		<circle cx="396" cy="116" r="3" fill="#266df0" />
+		<circle cx="396" cy="132" r="3" fill="#266df0" />
+		<circle cx="396" cy="148" r="3" fill="#266df0" />
+		<circle cx="644" cy="116" r="3" fill={activeStep === 0 ? '#266df0' : '#a59f97'} />
+		<circle cx="644" cy="132" r="3" fill={activeStep === 1 ? '#266df0' : '#a59f97'} />
+		<circle cx="644" cy="148" r="3" fill={activeStep === 2 ? '#266df0' : '#a59f97'} />
 	</svg>
 </div>
 
@@ -132,8 +219,16 @@
 	.flow-svg {
 		display: block;
 		width: 100%;
-		min-width: 740px;
+		min-width: 720px;
 		height: auto;
+	}
+
+	.col-heading {
+		font-family: var(--font-mono);
+		font-size: 9.5px;
+		font-weight: 600;
+		letter-spacing: 0.08em;
+		fill: #a59f97;
 	}
 
 	.rail,
@@ -158,23 +253,16 @@
 		stroke-dasharray: none;
 	}
 
-	.mono-badge {
-		font-family: var(--font-mono);
-		font-size: 10px;
-		font-weight: 600;
-		fill: #130f0c;
-	}
-
 	.node-title {
 		font-family: var(--font-sans);
-		font-size: 12.5px;
-		font-weight: 500;
+		font-size: 13px;
+		font-weight: 550;
 		fill: #130f0c;
 	}
 
 	.node-sub {
-		font-family: var(--font-mono);
-		font-size: 10.5px;
+		font-family: var(--font-sans);
+		font-size: 11.5px;
 		fill: #6b6560;
 	}
 
@@ -186,41 +274,29 @@
 	}
 
 	.hub-tag {
-		font-family: var(--font-mono);
-		font-size: 9.5px;
-		letter-spacing: 0.05em;
-		fill: #a59f97;
+		font-family: var(--font-sans);
+		font-size: 10.5px;
+		font-weight: 500;
+		fill: #c7c2bc;
 	}
 
-	.stage-name {
+	.hub-row {
 		font-family: var(--font-sans);
-		font-size: 11.5px;
-		font-weight: 500;
+		font-size: 12px;
+		font-weight: 550;
 		fill: #130f0c;
 	}
 
-	.stage-meta {
-		font-family: var(--font-mono);
-		font-size: 9.5px;
+	.hub-row-sub {
+		font-family: var(--font-sans);
+		font-size: 11px;
 		fill: #6b6560;
 	}
 
-	.stage-name-accent {
+	.hub-row-accent {
 		font-family: var(--font-sans);
-		font-size: 11.5px;
+		font-size: 11px;
 		font-weight: 600;
 		fill: #266df0;
-	}
-
-	.stage-meta-accent {
-		font-family: var(--font-mono);
-		font-size: 9.5px;
-		fill: #266df0;
-	}
-
-	.verify-copy {
-		font-family: var(--font-mono);
-		font-size: 10.5px;
-		fill: #130f0c;
 	}
 </style>

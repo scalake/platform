@@ -22,6 +22,7 @@
 		if (!ctx) return;
 
 		const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+		const interactive = (variant === 'hero' || variant === 'footer') && !reduced;
 		const cell = 7;
 		const arm = 2;
 		const rgb = '38, 109, 240';
@@ -37,6 +38,8 @@
 		let pointerY = -9999;
 		let targetX = -9999;
 		let targetY = -9999;
+		let hoverMix = 0;
+		let targetHover = 0;
 		let rafId = 0;
 
 		function buildWordmarkMask(w: number, h: number, label: string) {
@@ -82,7 +85,7 @@
 			return Math.max(0, base + 0.08 * w);
 		}
 
-		function draw() {
+		function draw(time = 0) {
 			if (!ctx || width <= 0 || height <= 0) return;
 			ctx.clearRect(0, 0, width, height);
 
@@ -91,11 +94,15 @@
 
 			const dotAlpha = variant === 'hero' ? 0.34 : variant === 'footer' ? 0.42 : 0.3;
 			const plusAlpha = variant === 'footer' ? 0.88 : 0.72;
+			const footerActive = variant === 'footer' && hoverMix > 0.006 && pointerX > -1000;
+			const hoverRadius = 160;
 
 			ctx.fillStyle = `rgba(${rgb}, ${dotAlpha})`;
 			ctx.beginPath();
 
-			const plusCells: Array<[number, number, boolean]> = [];
+			const staticPluses: Array<[number, number]> = [];
+			const haloPluses: Array<[number, number, number, number]> = [];
+			const corePluses: Array<[number, number, number, number]> = [];
 
 			for (let gy = 0; gy < rows; gy++) {
 				const py = gy * cell;
@@ -108,27 +115,59 @@
 					const h1 = hash2d(gx, gy, 1);
 					const h2 = hash2d(gx, gy, 7);
 
-					if (variant === 'footer' && wordmark) {
-						if (inWordmark(px, py)) {
-							if (h1 < 0.78) {
-								plusCells.push([px, py, true]);
-							} else {
-								ctx.rect(px, py, 1.2, 1.2);
-							}
-							continue;
+					let influence = 0;
+					let dx = 0;
+					let dy = 0;
+					let dist = 9999;
+
+					if (footerActive) {
+						dx = px - pointerX;
+						dy = py - pointerY;
+						dist = Math.hypot(dx, dy);
+						if (dist < hoverRadius) {
+							influence = Math.pow(1 - dist / hoverRadius, 1.35) * hoverMix;
 						}
 					}
 
+					if (variant === 'footer' && wordmark && inWordmark(px, py)) {
+						if (influence > 0.02 && h1 < 0.78 + influence * 0.22) {
+							const wave = Math.sin(dist * 0.075 - time * 5.4);
+							const push = influence * (2.4 + 1.35 * wave);
+							const ux = dist > 0.5 ? dx / dist : 0;
+							const uy = dist > 0.5 ? dy / dist : 0;
+							const cx = px + 0.5 + ux * push;
+							const cy = py + 0.5 + uy * push;
+							const angle =
+								influence * (Math.PI * 0.5 + 0.32 * Math.sin(time * 3.4 + (gx - gy) * 0.24));
+							const armLen = 2.45 + influence * 2.1 + Math.max(0, wave) * influence * 0.45;
+							if (influence > 0.42) {
+								corePluses.push([cx, cy, armLen, angle]);
+							} else {
+								haloPluses.push([cx, cy, armLen, angle]);
+							}
+						} else if (h1 < 0.78) {
+							staticPluses.push([px, py]);
+						} else {
+							ctx.rect(px, py, 1.2, 1.2);
+						}
+						continue;
+					}
+
 					const horizon = 1 - waveHeight(nx);
-					const bandProgress = ny <= horizon ? (ny / Math.max(0.01, horizon)) * 0.18 : 0.18 + ((ny - horizon) / Math.max(0.01, 1 - horizon)) * 0.82;
+					const bandProgress =
+						ny <= horizon
+							? (ny / Math.max(0.01, horizon)) * 0.18
+							: 0.18 + ((ny - horizon) / Math.max(0.01, 1 - horizon)) * 0.82;
 
 					let pointerBoost = 0;
-					if (variant === 'hero' && pointerX > -1000) {
-						const dist = Math.hypot(px - pointerX, py - pointerY);
+					if (variant === 'hero' && hoverMix > 0.006 && pointerX > -1000) {
+						const hDist = Math.hypot(px - pointerX, py - pointerY);
 						const radius = 150;
-						if (dist < radius) {
-							pointerBoost = Math.pow(1 - dist / radius, 1.6) * 0.65;
+						if (hDist < radius) {
+							pointerBoost = Math.pow(1 - hDist / radius, 1.6) * 0.65 * hoverMix;
 						}
+					} else if (influence > 0) {
+						pointerBoost = influence * 0.55;
 					}
 
 					const dotDensity =
@@ -141,7 +180,13 @@
 							: Math.min(0.55, Math.max(0, bandProgress - 0.35) * 0.34 + pointerBoost * 0.75);
 
 					if (h2 < plusDensity) {
-						plusCells.push([px, py, false]);
+						if (influence > 0.06) {
+							const angle = influence * Math.PI * 0.35;
+							const armLen = 2.2 + influence * 1.25;
+							haloPluses.push([px + 0.5, py + 0.5, armLen, angle]);
+						} else {
+							staticPluses.push([px, py]);
+						}
 					} else if (h1 < dotDensity) {
 						ctx.rect(px, py, 1, 1);
 					}
@@ -149,18 +194,49 @@
 			}
 			ctx.fill();
 
-			if (plusCells.length > 0) {
+			if (staticPluses.length > 0) {
 				ctx.fillStyle = `rgba(${rgb}, ${plusAlpha})`;
 				ctx.beginPath();
-				for (const [px, py, strong] of plusCells) {
-					const a = strong ? arm : arm;
+				for (const [px, py] of staticPluses) {
 					ctx.rect(px, py, 1, 1);
-					ctx.rect(px, py - a, 1, a);
-					ctx.rect(px, py + 1, 1, a);
-					ctx.rect(px - a, py, a, 1);
-					ctx.rect(px + 1, py, a, 1);
+					ctx.rect(px, py - arm, 1, arm);
+					ctx.rect(px, py + 1, 1, arm);
+					ctx.rect(px - arm, py, arm, 1);
+					ctx.rect(px + 1, py, arm, 1);
 				}
 				ctx.fill();
+			}
+
+			if (haloPluses.length > 0) {
+				ctx.strokeStyle = `rgba(${rgb}, 0.92)`;
+				ctx.lineWidth = 1.2;
+				ctx.lineCap = 'round';
+				ctx.beginPath();
+				for (const [cx, cy, armLen, angle] of haloPluses) {
+					const c = Math.cos(angle) * armLen;
+					const s = Math.sin(angle) * armLen;
+					ctx.moveTo(cx - c, cy - s);
+					ctx.lineTo(cx + c, cy + s);
+					ctx.moveTo(cx + s, cy - c);
+					ctx.lineTo(cx - s, cy + c);
+				}
+				ctx.stroke();
+			}
+
+			if (corePluses.length > 0) {
+				ctx.strokeStyle = 'rgba(20, 88, 235, 1)';
+				ctx.lineWidth = 1.6;
+				ctx.lineCap = 'round';
+				ctx.beginPath();
+				for (const [cx, cy, armLen, angle] of corePluses) {
+					const c = Math.cos(angle) * armLen;
+					const s = Math.sin(angle) * armLen;
+					ctx.moveTo(cx - c, cy - s);
+					ctx.lineTo(cx + c, cy + s);
+					ctx.moveTo(cx + s, cy - c);
+					ctx.lineTo(cx - s, cy + c);
+				}
+				ctx.stroke();
 			}
 		}
 
@@ -176,48 +252,73 @@
 			if (variant === 'footer' && wordmark) {
 				buildWordmarkMask(width, height, wordmark);
 			}
-			draw();
+			draw(performance.now() * 0.001);
 		}
 
-		function step() {
+		function step(now: number) {
 			rafId = 0;
-			const dx = targetX - pointerX;
-			const dy = targetY - pointerY;
-			pointerX += dx * 0.18;
-			pointerY += dy * 0.18;
-			draw();
-			if (Math.hypot(targetX - pointerX, targetY - pointerY) > 0.75) {
+			if (targetHover > 0) {
+				pointerX += (targetX - pointerX) * 0.22;
+				pointerY += (targetY - pointerY) * 0.22;
+			}
+			const rate = targetHover > hoverMix ? 0.2 : 0.08;
+			hoverMix += (targetHover - hoverMix) * rate;
+			if (hoverMix < 0.005 && targetHover === 0) {
+				hoverMix = 0;
+			}
+
+			draw(now * 0.001);
+
+			const moving =
+				targetHover > 0 &&
+				(variant === 'footer' || Math.hypot(targetX - pointerX, targetY - pointerY) > 0.6);
+			const settling = hoverMix > 0;
+			if (moving || (targetHover === 0 && settling)) {
 				rafId = requestAnimationFrame(step);
 			}
 		}
 
-		function onPointerMove(e: PointerEvent) {
-			if (reduced || variant !== 'hero' || !canvas) return;
-			const rect = canvas.getBoundingClientRect();
-			targetX = e.clientX - rect.left;
-			targetY = e.clientY - rect.top;
-			if (pointerX < -1000) {
-				pointerX = targetX;
-				pointerY = targetY;
-			}
+		function ensureLoop() {
 			if (!rafId) {
 				rafId = requestAnimationFrame(step);
 			}
 		}
 
+		function onPointerMove(e: PointerEvent) {
+			if (!interactive || !canvas) return;
+			const rect = canvas.getBoundingClientRect();
+			const pad = variant === 'footer' ? 90 : 60;
+			const lx = e.clientX - rect.left;
+			const ly = e.clientY - rect.top;
+			const inside = lx >= -pad && lx <= rect.width + pad && ly >= -pad && ly <= rect.height + pad;
+
+			if (inside) {
+				targetX = lx;
+				targetY = ly;
+				if (pointerX < -1000 || hoverMix === 0) {
+					pointerX = lx;
+					pointerY = ly;
+				}
+				targetHover = 1;
+				ensureLoop();
+			} else if (targetHover > 0) {
+				targetHover = 0;
+				ensureLoop();
+			}
+		}
+
 		function onPointerLeave() {
-			targetX = -9999;
-			targetY = -9999;
-			pointerX = -9999;
-			pointerY = -9999;
-			draw();
+			if (targetHover > 0) {
+				targetHover = 0;
+				ensureLoop();
+			}
 		}
 
 		const ro = new ResizeObserver(resize);
 		ro.observe(canvas);
 		resize();
 
-		if (variant === 'hero' && !reduced) {
+		if (interactive) {
 			window.addEventListener('pointermove', onPointerMove, { passive: true });
 			document.addEventListener('mouseleave', onPointerLeave);
 		}

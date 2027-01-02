@@ -276,7 +276,7 @@ apps/scalake/zig-out/bin/scalake sql --format table "select * from 'open.parquet
 							</div>
 							<p class="step-copy">
 								Name the rows once. Scalake writes standard Apache Iceberg under
-								<code>warehouse/</code>, and the table persists after the process exits. DuckDB and
+								<code>warehouse/</code>, and the table persists after the process exits. scaupDB and
 								PyIceberg can read the exact same folder.
 							</p>
 
