@@ -292,11 +292,11 @@
 		position: absolute;
 		top: 0;
 		z-index: 1;
-		padding: 0.4rem 0.6rem;
+		padding: 0.55rem 0.75rem;
 		border: 1px solid var(--rule);
-		border-radius: 4px;
+		border-radius: 8px;
 		background: var(--surface);
-		box-shadow: 0 2px 8px rgb(0 0 0 / 0.12);
+		box-shadow: 0 6px 20px rgb(0 0 0 / 0.1);
 		font-size: 0.75rem;
 		white-space: nowrap;
 		pointer-events: none;

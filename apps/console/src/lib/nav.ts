@@ -20,21 +20,24 @@ export interface Section {
 		| '/models';
 }
 
-export const groups: { label?: string; sections: Section[] }[] = [
+export const groups: { label?: string; switcher?: 'project' | 'branch'; sections: Section[] }[] = [
 	{
+		label: 'Project',
+		switcher: 'project',
 		sections: [
 			{ slug: 'workspace', label: 'Workspace', icon: 'folder', page: '/workspace' },
-			{ slug: 'catalog', label: 'Catalog', icon: 'catalog', page: '/catalog' },
 			{ slug: 'jobs', label: 'Jobs', icon: 'jobs', page: '/jobs' },
 			{ slug: 'compute', label: 'Compute', icon: 'compute', page: '/compute' }
 		]
 	},
 	{
-		label: 'SQL',
+		label: 'Branch',
+		switcher: 'branch',
 		sections: [
-			{ slug: 'sql', label: 'SQL editor', icon: 'sql', page: '/sql' },
+			{ slug: 'dashboards', label: 'Dashboards', icon: 'monitoring', page: '/dashboards' },
+			{ slug: 'sql', label: 'SQL Editor', icon: 'sql', page: '/sql' },
+			{ slug: 'catalog', label: 'Tables', icon: 'table', page: '/catalog' },
 			{ slug: 'queries', label: 'Queries', icon: 'queries', page: '/queries' },
-			{ slug: 'dashboards', label: 'Dashboards', icon: 'dashboards', page: '/dashboards' },
 			{ slug: 'history', label: 'Query history', icon: 'history', page: '/history' }
 		]
 	},

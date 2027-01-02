@@ -4,9 +4,9 @@
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
 	import { isSample } from '#lib/api/index.ts';
-	import { editor } from '#lib/editor.svelte.ts';
 	import Icon from '#lib/Icon.svelte';
 	import { address, groups } from '#lib/nav.ts';
+	import { branches, projects, projectState } from '#lib/project.svelte.ts';
 	import Search from '#lib/Search.svelte';
 	import type { LayoutProps } from './$types';
 
@@ -24,7 +24,8 @@
 
 	function switchTheme() {
 		const root = document.documentElement;
-		const isDark = getComputedStyle(root).colorScheme === 'dark' ||
+		const isDark =
+			getComputedStyle(root).colorScheme === 'dark' ||
 			(!root.dataset.theme && matchMedia('(prefers-color-scheme: dark)').matches);
 		root.dataset.theme = isDark ? 'light' : 'dark';
 		try {
@@ -46,8 +47,14 @@
 			<Icon name="menu" />
 		</button>
 		<a class="brand" href={resolve('/')}>
-			<img src={resolve('/') + 'favicon.svg'} alt="" width="22" height="22" />Scalake
+			<img src={resolve('/') + 'favicon.svg'} alt="" width="20" height="20" />
+			<span>Scalake</span>
 		</a>
+		<span class="divider" aria-hidden="true"></span>
+		<span class="product">
+			<span class="product-mark" aria-hidden="true"></span>
+			Lakehouse
+		</span>
 		<div class="search"><Search /></div>
 		{#if isSample}
 			<span class="sample" title="There is no server yet. Everything shown is made up.">Sample data</span>
@@ -55,24 +62,47 @@
 		<button class="icon-button" type="button" aria-label="Switch between light and dark" onclick={switchTheme}>
 			<Icon name="theme" />
 		</button>
+		<span class="avatar" title="Workspace member" aria-hidden="true"></span>
 	</header>
 
 	<nav aria-label="Main">
-		<a class="button new" href={resolve('/sql')} onclick={() => editor.open()}><Icon name="plus" />New query</a>
-		<a class="link" href={resolve('/')} aria-current={page.url.pathname === resolve('/') ? 'page' : undefined}>
-			<Icon name="home" />Home
-		</a>
 		{#each groups as group, i (i)}
 			{#if group.label}<p class="group">{group.label}</p>{/if}
+
+			{#if group.switcher === 'project'}
+				<div class="switcher">
+					<Icon name="project" />
+					<select aria-label="Project" bind:value={projectState.projectId}>
+						{#each projects as p (p.id)}
+							<option value={p.id}>{p.name}</option>
+						{/each}
+					</select>
+					<span class="chevrons" aria-hidden="true"><Icon name="chevrons" /></span>
+				</div>
+			{:else if group.switcher === 'branch'}
+				<div class="switcher">
+					<Icon name="branch" />
+					<select aria-label="Branch" bind:value={projectState.branchName}>
+						{#each branches as b (b.name)}
+							<option value={b.name}>{b.name}</option>
+						{/each}
+					</select>
+					<span class="chevrons" aria-hidden="true"><Icon name="chevrons" /></span>
+				</div>
+			{/if}
+
 			<ul>
+				{#if i === 0}
+					<li>
+						<a class="link" href={resolve('/')} aria-current={page.url.pathname === resolve('/') ? 'page' : undefined}>
+							<Icon name="dashboards" />Dashboard
+						</a>
+					</li>
+				{/if}
 				{#each group.sections as section (section.slug)}
 					{const href = $derived(address(section))}
 					<li>
-						<a
-							class="link"
-							{href}
-							aria-current={isCurrent(href) ? 'page' : undefined}
-						>
+						<a class="link" {href} aria-current={isCurrent(href) ? 'page' : undefined}>
 							<Icon name={section.icon} />{section.label}
 						</a>
 					</li>
@@ -87,27 +117,54 @@
 <style>
 	.shell {
 		display: grid;
-		grid-template: auto minmax(0, 1fr) / 13.5rem minmax(0, 1fr);
+		grid-template: auto minmax(0, 1fr) / 14.5rem minmax(0, 1fr);
 		height: 100dvh;
+		background: var(--surface);
 	}
 
 	header {
 		grid-column: 1 / -1;
 		display: flex;
 		align-items: center;
-		gap: 0.75rem;
-		padding: 0.5rem 0.75rem;
+		gap: 0.65rem;
+		height: 3.125rem;
+		padding: 0 0.85rem;
+		background: var(--surface);
 	}
 
 	.brand {
 		display: flex;
 		align-items: center;
-		gap: 0.5rem;
+		gap: 0.45rem;
 		color: var(--ink);
-		font-size: 1.05rem;
+		font-size: 1rem;
 		font-weight: 700;
 		letter-spacing: -0.02em;
 		text-decoration: none;
+	}
+
+	.divider {
+		width: 1px;
+		height: 1rem;
+		background: var(--rule);
+		margin: 0 0.15rem;
+	}
+
+	.product {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.4rem;
+		color: var(--ink);
+		font-size: 0.875rem;
+		font-weight: 500;
+	}
+
+	.product-mark {
+		width: 0.875rem;
+		height: 0.875rem;
+		border-radius: 3px;
+		background: linear-gradient(180deg, #ff5f46 0%, #ff5f46 38%, #f8c4b4 38%, #f8c4b4 68%, #f1f5f9 68%);
+		border: 1px solid rgb(0 0 0 / 0.08);
 	}
 
 	.search {
@@ -127,31 +184,89 @@
 		white-space: nowrap;
 	}
 
-	nav {
-		overflow-y: auto;
-		padding: 0.25rem 0.75rem 1rem;
-		background: var(--ground);
+	.avatar {
+		width: 1.75rem;
+		height: 1.75rem;
+		border-radius: 999px;
+		background: var(--sunken);
+		border: 1px solid var(--rule);
+		flex: none;
 	}
 
-	.new {
-		margin-bottom: 0.75rem;
+	nav {
+		overflow-y: auto;
+		padding: 0.65rem 0.85rem 1.25rem;
+		background: var(--surface);
 	}
 
 	.group {
-		margin: 1rem 0 0.25rem;
-		padding-left: 0.5rem;
+		margin: 1rem 0 0.4rem;
+		padding-left: 0.25rem;
 		color: var(--soft);
-		font-size: 0.75rem;
+		font-size: 0.6875rem;
+		font-weight: 600;
+		letter-spacing: 0.05em;
+		text-transform: uppercase;
+	}
+
+	.group:first-child {
+		margin-top: 0.25rem;
+	}
+
+	.switcher {
+		position: relative;
+		display: flex;
+		align-items: center;
+		gap: 0.45rem;
+		margin-bottom: 0.55rem;
+		padding: 0.35rem 0.55rem;
+		border: 1px solid var(--rule);
+		border-radius: 6px;
+		background: var(--surface);
+		color: var(--ink);
+	}
+
+	.switcher:hover {
+		background: var(--hover);
+	}
+
+	.switcher:focus-within {
+		outline: 2px solid var(--accent);
+		outline-offset: 1px;
+	}
+
+	.switcher select {
+		appearance: none;
+		flex: 1;
+		min-width: 0;
+		padding: 0.1rem 1.2rem 0.1rem 0;
+		border: 0;
+		background: transparent;
+		font-size: 0.8125rem;
 		font-weight: 500;
+		cursor: pointer;
+	}
+
+	.switcher select:focus-visible {
+		outline: none;
+	}
+
+	.chevrons {
+		position: absolute;
+		right: 0.5rem;
+		display: inline-flex;
+		color: var(--soft);
+		pointer-events: none;
 	}
 
 	.link {
 		display: flex;
 		align-items: center;
-		gap: 0.6rem;
-		padding: 0.35rem 0.5rem;
-		border-radius: 4px;
-		color: inherit;
+		gap: 0.55rem;
+		padding: 0.38rem 0.55rem;
+		border-radius: 6px;
+		color: var(--ink);
+		font-size: 0.8125rem;
 		text-decoration: none;
 	}
 
@@ -170,7 +285,7 @@
 		min-width: 0;
 		border: 1px solid var(--rule);
 		border-width: 1px 0 0 1px;
-		border-top-left-radius: 8px;
+		border-top-left-radius: 10px;
 		background: var(--surface);
 	}
 
@@ -188,6 +303,11 @@
 			grid-template-columns: minmax(0, 1fr);
 		}
 
+		.product,
+		.divider {
+			display: none;
+		}
+
 		nav {
 			display: none;
 		}
@@ -195,11 +315,11 @@
 		.toggled nav {
 			display: block;
 			position: absolute;
-			inset: 3.25rem auto 0 0;
-			z-index: 1;
-			width: 15rem;
-			border: 1px solid var(--rule);
-			border-left: 0;
+			inset: 3.125rem auto 0 0;
+			z-index: 2;
+			width: 15.5rem;
+			border-right: 1px solid var(--rule);
+			border-top: 1px solid var(--rule);
 		}
 
 		main {

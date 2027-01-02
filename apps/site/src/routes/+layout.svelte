@@ -5,8 +5,11 @@
 	import type { LayoutProps } from './$types';
 
 	let { children }: LayoutProps = $props();
+	let showAnnouncement = $state(true);
 </script>
 
-<Header />
-{@render children()}
-<Footer />
+<div class={['site-shell', { 'has-announcement': showAnnouncement }]}>
+	<Header {showAnnouncement} onDismiss={() => (showAnnouncement = false)} />
+	{@render children()}
+	<Footer />
+</div>

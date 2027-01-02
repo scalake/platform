@@ -4,31 +4,35 @@
 :root {
 	color-scheme: light dark;
 
-	--ground: light-dark(#f4efea, #15181c);
-	--surface: light-dark(#ffffff, #1d2126);
-	--sunken: light-dark(#f8f5f1, #252a30);
-	--ink: light-dark(#2b2b2b, #e8e6e3);
-	--soft: light-dark(#66615c, #a5a9ae);
-	--rule: light-dark(#ddd5cc, #363c44);
-	--hover: light-dark(#ece5dd, #2b3138);
-	--selected: light-dark(#d9eeff, #17384f);
-	--accent: light-dark(#17608f, #97d4ff);
-	--on-accent: light-dark(#ffffff, #10202c);
+	--ground: light-dark(#f8f9fb, #111418);
+	--surface: light-dark(#ffffff, #181c22);
+	--sunken: light-dark(#f3f5f8, #20252d);
+	--ink: light-dark(#111827, #eceff4);
+	--soft: light-dark(#64748b, #94a3b8);
+	--rule: light-dark(#e5e7eb, #2b323c);
+	--hover: light-dark(#f1f5f9, #242a33);
+	--selected: light-dark(#eff6ff, #162b46);
+	--accent: light-dark(#2272d9, #60a5fa);
+	--on-accent: light-dark(#ffffff, #0b192c);
 	--notice: light-dark(#ffde00, #ffde00);
 	--error: light-dark(#a8201a, #ff9d94);
 
 	/* Series of a chart, always in this order: neighbours stay apart for colour-blind readers */
-	--chart-1: light-dark(#257de0, #338ced);
-	--chart-2: light-dark(#f47230, #e76624);
-	--chart-3: light-dark(#00b894, #00a888);
+	--chart-1: light-dark(#2272d9, #3b82f6);
+	--chart-2: light-dark(#16a34a, #22c55e);
+	--chart-3: light-dark(#f47230, #e76624);
 	--chart-4: light-dark(#f2a600, #d28e05);
 	--chart-5: light-dark(#ee7fac, #e24d8b);
-	--chart-6: light-dark(#008a17, #0aac23);
+	--chart-6: light-dark(#00b894, #00a888);
 	/* States, never series. Always next to an icon or a name */
-	--good: #0aac23;
+	--good: #16a34a;
+	--good-bg: light-dark(#ecfdf5, #0e2e20);
+	--good-ink: light-dark(#15803d, #4ade80);
+	--pill-bg: light-dark(#f1f5f9, #272d37);
+	--pill-ink: light-dark(#475569, #cbd5e1);
 	--warning: #fbb315;
 	--critical: #dc3c3d;
-	--grid: light-dark(#e9e4de, #2f353c);
+	--grid: light-dark(#eef1f5, #282e37);
 
 	--sans: 'Inter Variable', system-ui, sans-serif;
 	--mono: 'Spline Sans Mono Variable', ui-monospace, monospace;
@@ -116,14 +120,26 @@ td {
 	display: inline-flex;
 	align-items: center;
 	gap: 0.4rem;
-	padding: 0.4rem 0.8rem;
+	padding: 0.42rem 0.85rem;
 	border: 1px solid var(--accent);
-	border-radius: 4px;
+	border-radius: 6px;
 	background: var(--accent);
 	color: var(--on-accent);
+	font-size: 0.8125rem;
 	font-weight: 500;
 	text-decoration: none;
 	cursor: pointer;
+}
+
+.button.quiet {
+	border-color: var(--rule);
+	background: var(--surface);
+	color: var(--ink);
+}
+
+.button.quiet:hover {
+	background: var(--hover);
+	filter: none;
 }
 
 .button:hover {
@@ -186,14 +202,15 @@ td {
 
 .card {
 	min-width: 0;
-	padding: 1rem;
+	padding: 1.125rem 1.25rem;
 	border: 1px solid var(--rule);
-	border-radius: 6px;
+	border-radius: 8px;
+	background: var(--surface);
 }
 
 .card > h2 {
 	margin-bottom: 0.75rem;
-	font-size: 0.875rem;
+	font-size: 0.9375rem;
 }
 
 .scroll-x {
